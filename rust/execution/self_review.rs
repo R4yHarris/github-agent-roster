@@ -82,7 +82,17 @@ impl Request {
                     .and_then(Value::as_string)
                     .and_then(|t| t.to_utf8().ok())
                 {
-                    let trimmed: String = out_str.trim().chars().take(1200).collect();
+                    let clean = out_str.trim();
+                    let chars: Vec<char> = clean.chars().collect();
+                    let trimmed: String = if chars.len() <= 1200 {
+                        clean.to_owned()
+                    } else {
+                        let marker = "\n...[truncated]...\n";
+                        let head: String = chars.iter().take(400).collect();
+                        let tail: String =
+                            chars.iter().skip(chars.len().saturating_sub(780)).collect();
+                        format!("{head}{marker}{tail}")
+                    };
                     if !trimmed.is_empty() {
                         stdout_snip = format!("Observed test output:\n{trimmed}\n\n");
                     }

@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::fs;
 use std::path::Path;
 
 use super::*;
@@ -199,16 +200,27 @@ pub(crate) async fn run_one(
         } else {
             approval.timeout()
         };
+        let mut args = Vec::new();
+        if target.file.ends_with(".ts")
+            || target.file.ends_with(".mts")
+            || target.file.ends_with(".cts")
+        {
+            args.push("--import".to_owned());
+            args.push(
+                "data:text/javascript,import{registerHooks}from\"node:module\";registerHooks({resolve(specifier,context,next){try{return next(specifier,context);}catch(e){if(specifier.endsWith(\".js\")&&context.parentURL&&context.parentURL.startsWith(\"file:\")){try{return next(specifier.slice(0,-3)+\".ts\",context);}catch{}}throw e;}}});".to_owned(),
+            );
+        }
+        args.extend([
+            "--test".to_owned(),
+            "--test-reporter=tap".to_owned(),
+            format!("--test-timeout={per_test_timeout}"),
+            target.file.clone(),
+        ]);
         return owner
             .run(
                 directory,
                 node,
-                &[
-                    "--test".to_owned(),
-                    "--test-reporter=tap".to_owned(),
-                    format!("--test-timeout={per_test_timeout}"),
-                    target.file.clone(),
-                ],
+                &args,
                 &env,
                 approval.timeout(),
                 evidence::MAX_DIFF_BYTES,
@@ -247,24 +259,33 @@ pub(crate) async fn run_one(
         .ok_or_else(|| {
             unsupported("Rust integration counterfactual requires a direct tests/*.rs target")
         })?;
-    owner
+    let had_lock = directory.join("Cargo.lock").is_file();
+    let mut args = vec!["test".to_owned()];
+    if had_lock {
+        args.push("--locked".to_owned());
+    }
+    args.push("--offline".to_owned());
+    args.push("--test".to_owned());
+    args.push(stem.to_owned());
+    args.push("--".to_owned());
+    for name in &target.names {
+        args.push(name.to_utf8()?);
+    }
+    args.push("--format=pretty".to_owned());
+    let run = owner
         .run(
             directory,
             &cargo.executable,
-            &[
-                "test".to_owned(),
-                "--locked".to_owned(),
-                "--offline".to_owned(),
-                "--test".to_owned(),
-                stem.to_owned(),
-                "--".to_owned(),
-                "--format=pretty".to_owned(),
-            ],
+            &args,
             &env,
             approval.timeout(),
             evidence::MAX_DIFF_BYTES,
         )
-        .await
+        .await;
+    if !had_lock {
+        let _ = fs::remove_file(directory.join("Cargo.lock"));
+    }
+    run
 }
 
 fn value(status: &str, reasons: &[Text], tests: Vec<Value>, runs: Vec<Value>) -> Value {
@@ -335,8 +356,10 @@ pub async fn run(
             || crate::planning::forbidden_read(file)
             || (file.ends_with(".rs")
                 && (!owner.root().join("Cargo.toml").is_file()
+                    || file.starts_with("src/")
                     || file
                         .split_once("/src/")
+                        .or_else(|| file.split_once("/tests/"))
                         .is_some_and(|(sc, _)| owner.root().join(sc).join("Cargo.toml").is_file()))
                 && !file.starts_with("tests/"))
         {
@@ -441,6 +464,16 @@ pub async fn run(
         let head = text(required(&changes.validation, "head")?, "Captured base revision is missing")?;
         let base = scratch.base(&head, approval).await?;
         scratch.overlay_tests(&base, files)?;
+        if targets.iter().any(|target| target.engine == Engine::Cargo)
+            && !base.join("Cargo.lock").is_file()
+        {
+            let source_lock = owner.root().join("Cargo.lock");
+            if let Ok(meta) = fs::symlink_metadata(&source_lock)
+                && meta.is_file()
+            {
+                let _ = fs::copy(&source_lock, base.join("Cargo.lock"));
+            }
+        }
         let mut tests = Vec::new();
         let mut runs = Vec::new();
         let mut unavailable = false;
@@ -456,10 +489,28 @@ pub async fn run(
             let at_candidate = run_one(owner, approval, &scratch, owner.root(), target, false).await?;
             runs.push(observed(&at_base, "base", owner)?);
             runs.push(observed(&at_candidate, "candidate", owner)?);
+            let base_output = at_base.text()?.to_utf8()?;
+            let base_missing_api = target.engine == Engine::Cargo
+                && !at_base.timed_out
+                && !at_base.overflow
+                && at_base.exit.is_some_and(|code| code != 0)
+                && base_output.contains(&target.file)
+                && [
+                    "error[E0599]",
+                    "error[E0425]",
+                    "error[E0412]",
+                    "error[E0432]",
+                    "error[E0433]",
+                ]
+                .iter()
+                .any(|code| base_output.contains(code));
             let mut target_red_count = 0_usize;
             for name in &target.names {
-                let base = verdict(&at_base, name, target.engine)?;
                 let candidate = verdict(&at_candidate, name, target.engine)?;
+                let mut base = verdict(&at_base, name, target.engine)?;
+                if base == Verdict::Missing && candidate == Verdict::Pass && base_missing_api {
+                    base = Verdict::Fail;
+                }
                 unavailable |= base == Verdict::Missing || candidate == Verdict::Missing;
                 if base == Verdict::Fail && candidate == Verdict::Pass {
                     target_red_count += 1;

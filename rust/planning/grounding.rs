@@ -304,12 +304,21 @@ pub fn read_context(root: &Path, files: &[String], ask: &str) -> Result<Context,
             continue;
         }
         let path = root.join(file);
-        paths::ensure_local_path(&path, root)?;
-        let status = std::fs::symlink_metadata(&path)
-            .map_err(|error| secure::io_error("Inspect planning grounding file", &path, error))?;
+        let status = match std::fs::symlink_metadata(&path) {
+            Ok(status) => status,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(secure::io_error(
+                    "Inspect planning grounding file",
+                    &path,
+                    error,
+                ));
+            }
+        };
         if !status.is_file() || secure::linked(&status) || status.len() > 512 * 1024 {
             continue;
         }
+        paths::ensure_local_path(&path, root)?;
         let Some(snapshot) = secure::read(&path, 512 * 1024)? else {
             continue;
         };
@@ -680,7 +689,12 @@ pub fn errors(
         for export in members(Some(item), "exports") {
             let name = text(export, "Design export must be text")?;
             let exported = index.exports(&file);
-            if if exported.is_empty() || file.ends_with(".rs") || file.ends_with(".py") {
+            if if exported.is_empty()
+                || file.ends_with(".rs")
+                || file.ends_with(".py")
+                || file.ends_with(".cs")
+                || file.ends_with(".java")
+            {
                 !index.symbols.contains(&name) && !exported.contains(&name)
             } else {
                 !exported.contains(&name)
@@ -701,6 +715,8 @@ pub fn errors(
         }
         if !file.ends_with(".rs")
             && !file.ends_with(".py")
+            && !file.ends_with(".cs")
+            && !file.ends_with(".java")
             && let Some((owner, _)) = index
                 .exports_by_file
                 .iter()
@@ -760,9 +776,13 @@ pub fn errors(
     }
     let skip_name_check = !files.is_empty()
         && (files.iter().all(|f| f.ends_with(".html"))
-            || files
-                .iter()
-                .all(|f| (f.ends_with(".rs") || f.ends_with(".py")) && !f.starts_with("rust/")));
+            || files.iter().all(|f| {
+                (f.ends_with(".rs")
+                    || f.ends_with(".py")
+                    || f.ends_with(".cs")
+                    || f.ends_with(".java"))
+                    && !f.starts_with("rust/")
+            }));
     if !skip_name_check {
         for name in distinct(names) {
             if index.symbols.contains(&name)

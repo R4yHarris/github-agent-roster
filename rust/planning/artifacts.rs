@@ -115,9 +115,14 @@ pub fn build(ask: &Value, options: BuildOptions<'_>) -> Result<Plan, Error> {
         .iter()
         .all(|file| file.ends_with(".md") || file.ends_with(".html"));
     let rust_only = !files.is_empty()
-        && files
-            .iter()
-            .all(|file| file.ends_with(".rs") || file.ends_with(".toml") || file.ends_with(".py"))
+        && files.iter().all(|file| {
+            file.ends_with(".rs")
+                || file.ends_with(".toml")
+                || file.ends_with(".py")
+                || file.ends_with(".cs")
+                || file.ends_with(".csproj")
+                || file.ends_with(".java")
+        })
         && !ask.contains("node --test");
     let mut checks = task::checked_list(options.checks, "Acceptance checks", 8)?
         .iter()

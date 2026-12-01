@@ -242,6 +242,24 @@ pub fn capture(
 ) -> Result<Snapshot, Error> {
     let root = paths::absolute(root)?;
     secure::check_components(&root)?;
+    let is_dotnet_tree = fs::read_dir(&root)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|entry| {
+            let s = entry.file_name().to_string_lossy().into_owned();
+            s.ends_with(".sln") || s.ends_with(".csproj")
+        })
+        || fs::read_dir(root.join("src"))
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|entry| entry.path().is_dir() && entry.path().join("bin").is_dir());
+    let is_maven_tree = root.join("pom.xml").is_file();
+    let is_gradle_tree =
+        root.join("build.gradle").is_file() || root.join("build.gradle.kts").is_file();
     let root_identity = paths::file_information(&root)?.identity;
     let mut queue = vec![PathBuf::new()];
     let mut entries = BTreeMap::new();
@@ -265,6 +283,15 @@ pub fn capture(
             if name == ".git"
                 || ["RESULT.md", "REVIEW.md"].contains(&name.as_str())
                 || ignored_notebook(&name, memory)
+                || name
+                    .split('/')
+                    .any(|part| matches!(part, "obj" | "__pycache__" | ".pytest_cache"))
+                || (is_dotnet_tree && name.split('/').any(|part| part == "bin"))
+                || (is_maven_tree && name.split('/').any(|part| part == "target"))
+                || (is_gradle_tree
+                    && name
+                        .split('/')
+                        .any(|part| matches!(part, "build" | ".gradle")))
             {
                 continue;
             }

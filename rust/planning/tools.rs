@@ -563,6 +563,11 @@ impl Boundary {
         let mut truncated = false;
         while let Some(path) = pending.pop() {
             self.writer.check()?;
+            let status = fs::symlink_metadata(&path)
+                .map_err(|error| secure::io_error("Inspect planning search path", &path, error))?;
+            if secure::linked(&status) {
+                continue;
+            }
             if paths::absolute(&path)? != paths::absolute(self.writer.root())? {
                 paths::ensure_local_path(&path, self.writer.root())?;
             }
@@ -580,11 +585,6 @@ impl Boundary {
                     .split('/')
                     .any(|part| [".roster", ".git", "node_modules", "vendor"].contains(&part))
             {
-                continue;
-            }
-            let status = fs::symlink_metadata(&path)
-                .map_err(|error| secure::io_error("Inspect planning search path", &path, error))?;
-            if secure::linked(&status) {
                 continue;
             }
             if status.is_dir() {
