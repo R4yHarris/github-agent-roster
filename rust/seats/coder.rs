@@ -1909,15 +1909,24 @@ impl<T: Transport, O: Observer> Driver<'_, T, O> {
                         Value::json,
                     );
                     progress.gate_failures.push(Value::string(&reasons));
-                    messages.push(message(
-                        "user",
-                        Text::from(
-                            format!(
-                                "Current host finalization failed because counterfactual evaluation at base could not link or run the named test before test(...) executed. One bounded red-green correction is available. In JavaScript tests, use a namespace import (`import * as mod from '../src/...'`) for new exports in existing modules or dynamic `await import('../src/...')` inside `test('...', async () => ...)` for newly created modules, re-run `run_test`, and provide a new summary.\n{reasons}"
-                            )
-                            .as_str(),
-                        ),
-                    ));
+                    let guidance_text = if reasons.contains(".rs") {
+                        format!(
+                            "Current host finalization failed because Rust counterfactual evaluation at base could not compile or run the named test. One bounded red-green correction is available. Ensure the new `#[test]` function compiles cleanly against the base crate's existing API and fails an assertion on base (rather than failing to compile), re-run `run_test`, and provide a new summary.\n{reasons}"
+                        )
+                    } else if reasons.contains(".mjs")
+                        || reasons.contains(".cjs")
+                        || reasons.contains(".js")
+                        || reasons.contains(".ts")
+                    {
+                        format!(
+                            "Current host finalization failed because counterfactual evaluation at base could not link or run the named test before test(...) executed. One bounded red-green correction is available. In JavaScript tests, use a namespace import (`import * as mod from '../src/...'`) for new exports in existing modules or dynamic `await import('../src/...')` inside `test('...', async () => ...)` for newly created modules, re-run `run_test`, and provide a new summary.\n{reasons}"
+                        )
+                    } else {
+                        format!(
+                            "Current host finalization failed because counterfactual evaluation at base could not run the named test. One bounded red-green correction is available. Ensure the new test compiles and fails an assertion against base without setup errors, re-run `run_test`, and provide a new summary.\n{reasons}"
+                        )
+                    };
+                    messages.push(message("user", Text::from(guidance_text.as_str())));
                     continue;
                 }
                 return Err(Handoff::Unavailable.error(

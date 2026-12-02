@@ -107,6 +107,24 @@ pub fn declared_test_names(source: &Text) -> Vec<Text> {
     names
 }
 
+fn bounded_output(units: &[u16], limit: usize) -> Vec<u16> {
+    if units.len() <= limit {
+        return units.to_vec();
+    }
+    let marker = Text::from("\n...[truncated]...\n").0;
+    if limit <= marker.len() {
+        return units.iter().copied().take(limit).collect();
+    }
+    let budget = limit - marker.len();
+    let head = budget / 3;
+    let tail = budget - head;
+    let mut out = Vec::with_capacity(limit);
+    out.extend(units.iter().copied().take(head));
+    out.extend_from_slice(&marker);
+    out.extend(units.iter().copied().skip(units.len().saturating_sub(tail)));
+    out
+}
+
 pub fn test_evidence(tests: &Value, changed: &[(String, Vec<Text>)]) -> Result<Text, Error> {
     let output = ["stdout", "stderr"]
         .iter()
@@ -190,8 +208,15 @@ pub fn test_evidence(tests: &Value, changed: &[(String, Vec<Text>)]) -> Result<T
     }
     changed_text.0.truncate(4000);
     let exit = field_text(tests, "exit_code", "undefined")?;
+    let observed_cmd = list(tests, "commands")
+        .last()
+        .and_then(Value::as_string)
+        .and_then(|t| t.to_utf8().ok())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "node --test".to_owned());
     let mut evidence = Text::from(
-        format!("node --test exited {exit}\nCommand: node --test\nExit code: {exit}\n").as_str(),
+        format!("{observed_cmd} exited {exit}\nCommand: {observed_cmd}\nExit code: {exit}\n")
+            .as_str(),
     );
     if !totals.is_empty() {
         evidence.push_str("Totals:\n");
@@ -210,7 +235,8 @@ pub fn test_evidence(tests: &Value, changed: &[(String, Vec<Text>)]) -> Result<T
     evidence.0.extend(if output.is_empty() {
         Text::from("(no output)").0
     } else {
-        output.encode_utf16().take(1200).collect()
+        let units: Vec<u16> = output.encode_utf16().collect();
+        bounded_output(&units, 1200)
     });
     Ok(evidence)
 }
@@ -330,7 +356,7 @@ pub fn render(
             body.push_str("Output:\n");
             for name in ["stdout", "stderr"] {
                 if let Some(source) = tests.get(name).and_then(Value::as_string) {
-                    body.0.extend(source.0.iter().take(1200));
+                    body.0.extend(bounded_output(&source.0, 1200));
                     body.0.push(10);
                 }
             }

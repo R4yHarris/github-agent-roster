@@ -58,6 +58,7 @@ impl Host {
     ) -> Command {
         let mut command = Command::new(executable);
         command.current_dir(root).env_clear();
+        command.env("GIT_OPTIONAL_LOCKS", "0");
         for (name, value) in &self.environment {
             if environment_allowed(name) {
                 command.env(name, value);
@@ -117,6 +118,8 @@ fn environment_allowed(name: &str) -> bool {
     ]
     .contains(&name.to_ascii_lowercase().as_str())
 }
+
+pub(crate) const TS_IMPORT_HOOK: &str = r#"data:text/javascript,import{registerHooks}from"node:module";import*as T from"node:test";import*as A from"node:assert/strict";registerHooks({resolve(s,c,n){try{return n(s,c);}catch(e){if(c.parentURL&&c.parentURL.startsWith("file:")){const xs=s.endsWith(".js")?[s.slice(0,-3)+".ts"]:(s.startsWith(".")&&!/\.[cm]?[jt]s$/.test(s)?[s+".ts",s+"/index.ts"]:[]);for(const x of xs){try{return n(x,c);}catch{}}}throw e;}}});if(!globalThis.describe){const m=(a,neg)=>({toBe:b=>neg?A.notStrictEqual(a,b):A.strictEqual(a,b),toEqual:b=>neg?A.notDeepStrictEqual(a,b):A.deepStrictEqual(a,b),toStrictEqual:b=>neg?A.notDeepStrictEqual(a,b):A.deepStrictEqual(a,b),toBeUndefined:()=>neg?A.notStrictEqual(a,undefined):A.strictEqual(a,undefined),toBeNull:()=>neg?A.notStrictEqual(a,null):A.strictEqual(a,null),toBeTruthy:()=>A.ok(neg?!a:Boolean(a)),toBeFalsy:()=>A.ok(neg?Boolean(a):!a),toContain:b=>{const ok=typeof a==="string"?a.includes(b):Array.isArray(a)&&a.includes(b);A.ok(neg?!ok:ok);},toHaveLength:b=>neg?A.notStrictEqual(a.length,b):A.strictEqual(a.length,b),toMatch:b=>{const ok=b instanceof RegExp?b.test(String(a)):String(a).includes(String(b));A.ok(neg?!ok:ok);},toThrow:b=>neg?A.doesNotThrow(a,b):A.throws(a,b)});Object.assign(globalThis,{describe:T.describe,it:T.it,test:T.test,beforeEach:T.beforeEach,afterEach:T.afterEach,beforeAll:T.before,afterAll:T.after,expect:a=>Object.assign(m(a,false),{not:m(a,true)})});}"#;
 
 pub(crate) fn unverified_cleanup(failure: &process::Failure, descendants_possible: bool) -> bool {
     !failure.cleanup_complete
@@ -285,11 +288,15 @@ impl TestEvidence {
         {
             observed.push("cargo".to_owned());
         }
-        if self
-            .observed_commands
-            .iter()
-            .any(|command| command.starts_with("node --test"))
-        {
+        if self.observed_commands.iter().any(|command| {
+            command.starts_with("node --test")
+                || command.starts_with("python3 ")
+                || command.starts_with("dotnet ")
+                || command.starts_with("mvn ")
+                || command.starts_with("./mvnw ")
+                || command.starts_with("gradle ")
+                || command.starts_with("./gradlew ")
+        }) {
             observed.push("node".to_owned());
         }
         Value::object(vec![
@@ -2657,6 +2664,22 @@ impl Boundary {
                 }
             }
         }
+        let is_dotnet_repo = self.written.iter().any(|file| file.ends_with(".cs"))
+            || self
+                .document
+                .files_allowed
+                .iter()
+                .any(|file| file.ends_with(".cs"))
+            || fs::read_dir(&self.root)
+                .ok()
+                .into_iter()
+                .flatten()
+                .flatten()
+                .any(|entry| {
+                    let name = entry.file_name();
+                    let s = name.to_string_lossy();
+                    s.ends_with(".sln") || s.ends_with(".csproj")
+                });
         let mut queue = vec![self.root.clone()];
         let mut audit = BTreeMap::new();
         let mut visited = 0;
@@ -2682,6 +2705,7 @@ impl Boundary {
                     || file
                         .split('/')
                         .any(|part| matches!(part, "__pycache__" | ".pytest_cache"))
+                    || (is_dotnet_repo && file.split('/').any(|part| matches!(part, "bin" | "obj")))
                     || file.ends_with(".pyc")
                     || [".roster/locks", ".roster/checkpoints"]
                         .iter()
@@ -3244,7 +3268,6 @@ impl Boundary {
             }
         }
         if !test_files.is_empty() {
-            let filter = "not calibration and not parallel and not remote and not adapter and not wide_rows and not strided_destination and not shared_scalar and not device_budget and not discrete and not tuning_races and not integrated_device and not windows_device and not source_mutation and not history_plane and not dense_qwen and not prompt_scoring and not manifest and not verification_keeps and not rectangular_round and not resident and not durations and not protobuf and not vector and not signature_references and not invalid_execution_signature and not export_includes";
             let mut args = vec![
                 "-B".to_owned(),
                 "-m".to_owned(),
@@ -3253,8 +3276,14 @@ impl Boundary {
                 "no:cacheprovider".to_owned(),
             ];
             args.extend(test_files.clone());
-            args.push("-k".to_owned());
-            args.push(filter.to_owned());
+            let has_internal_device_tests = test_files.iter().any(|f| {
+                f.contains("calibration") || f.contains("execution") || f.contains("contract")
+            });
+            if has_internal_device_tests {
+                let filter = "not calibration and not parallel and not remote and not adapter and not wide_rows and not strided_destination and not shared_scalar and not device_budget and not discrete and not tuning_races and not integrated_device and not windows_device and not source_mutation and not history_plane and not dense_qwen and not prompt_scoring and not manifest and not verification_keeps and not rectangular_round and not resident and not durations and not protobuf and not vector and not signature_references and not invalid_execution_signature and not export_includes";
+                args.push("-k".to_owned());
+                args.push(filter.to_owned());
+            }
             result
                 .commands
                 .push(format!("python3 -B -m pytest {}", test_files.join(" ")));
@@ -3291,6 +3320,389 @@ impl Boundary {
         Ok(result)
     }
 
+    async fn dotnet_checks(&self, scope: &[String]) -> Result<NodeChecks, Error> {
+        let bin_name = if cfg!(windows) {
+            "dotnet.exe"
+        } else {
+            "dotnet"
+        };
+        let dotnet = std::env::var_os("ROSTER_DOTNET")
+            .map(PathBuf::from)
+            .filter(|path| path.is_file())
+            .or_else(|| {
+                std::env::var_os("PATH").and_then(|paths| {
+                    std::env::split_paths(&paths).find_map(|dir| {
+                        let cand = dir.join(bin_name);
+                        cand.is_file().then_some(cand)
+                    })
+                })
+            })
+            .ok_or_else(|| {
+                unsupported(
+                    "C#/.NET verification requires an installed dotnet SDK; no runtime was substituted",
+                )
+            })?;
+        let mut environment = BTreeMap::from([
+            ("ROSTER_SEAT".to_owned(), "coder".to_owned()),
+            ("DOTNET_CLI_TELEMETRY_OPTOUT".to_owned(), "1".to_owned()),
+            ("DOTNET_NOLOGO".to_owned(), "1".to_owned()),
+        ]);
+        for var in [
+            "HOME",
+            "USERPROFILE",
+            "APPDATA",
+            "LOCALAPPDATA",
+            "DOTNET_CLI_HOME",
+            "NUGET_PACKAGES",
+            "DOTNET_ROOT",
+            "DOTNET_ROLL_FORWARD",
+        ] {
+            if let Ok(val) = std::env::var(var) {
+                environment.insert(var.to_owned(), val);
+            }
+        }
+        let version = self
+            .process(
+                &dotnet,
+                &["--version".to_owned()],
+                &environment,
+                15_000,
+                4096,
+            )
+            .await?;
+        if version.exit != 0 {
+            let message = format!(
+                "dotnet SDK preflight failed in worktree (check global.json): {}",
+                bytes_text(&version.stderr)?.trim()
+            );
+            return Err(unsupported(&message));
+        }
+        let mut cs_files = scope
+            .iter()
+            .chain(self.written.iter())
+            .filter(|file| !file.contains('*') && file.ends_with(".cs"))
+            .cloned()
+            .collect::<Vec<_>>();
+        cs_files.sort();
+        cs_files.dedup();
+        let mut test_projects = Vec::new();
+        let mut filters = Vec::new();
+        for file in &cs_files {
+            let lower = file.to_ascii_lowercase();
+            let is_test = lower.contains("test");
+            if is_test
+                && let Some(stem) = Path::new(file).file_stem().and_then(|s| s.to_str())
+                && !filters.iter().any(|existing: &String| existing == stem)
+            {
+                filters.push(stem.to_owned());
+            }
+            let mut dir = self.root.join(file);
+            while let Some(parent) = dir.parent() {
+                if !parent.starts_with(&self.root) {
+                    break;
+                }
+                if let Ok(rd) = fs::read_dir(parent) {
+                    let mut found_proj = false;
+                    for entry in rd.flatten() {
+                        let path = entry.path();
+                        if path.extension().and_then(|e| e.to_str()) == Some("csproj") {
+                            found_proj = true;
+                            if is_test
+                                && let Ok(rel) = path.strip_prefix(&self.root)
+                                && let Some(rel_str) = rel.to_str()
+                            {
+                                let norm = rel_str.replace('\\', "/");
+                                if !test_projects.contains(&norm) {
+                                    test_projects.push(norm);
+                                }
+                            }
+                        }
+                    }
+                    if found_proj {
+                        break;
+                    }
+                }
+                dir = parent.to_path_buf();
+            }
+        }
+        let Some(test_proj) = test_projects.first().cloned() else {
+            return Err(unsupported(
+                "No C# test .csproj discovered for the changed .cs files",
+            ));
+        };
+        let proj_path = self.root.join(&test_proj);
+        let proj_text = fs::read_to_string(&proj_path).unwrap_or_default();
+        let tfm = ["net10.0", "net8.0", "net9.0", "net6.0"]
+            .into_iter()
+            .find(|candidate| proj_text.contains(candidate));
+        let use_artifacts = !(proj_text.contains("bin\\$(") || proj_text.contains("bin/$("));
+        let artifacts_dir = std::env::temp_dir().join(format!(
+            "roster-dotnet-artifacts-{}",
+            sha256_hex(self.root.to_string_lossy().as_bytes())
+                .chars()
+                .take(12)
+                .collect::<String>()
+        ));
+        let use_artifacts_arg = "-p:UseArtifactsOutput=true".to_owned();
+        let artifacts_path_arg = format!("-p:ArtifactsPath={}", artifacts_dir.display());
+        let mut commands = Vec::new();
+        let proj_stem = proj_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("test");
+        let assets_file = if use_artifacts {
+            artifacts_dir
+                .join("obj")
+                .join(proj_stem)
+                .join("project.assets.json")
+        } else {
+            proj_path
+                .parent()
+                .map_or_else(PathBuf::new, |p| p.join("obj").join("project.assets.json"))
+        };
+        if !assets_file.is_file() {
+            let nuget_cache = environment
+                .get("NUGET_PACKAGES")
+                .map(PathBuf::from)
+                .or_else(|| {
+                    environment
+                        .get("HOME")
+                        .or_else(|| environment.get("USERPROFILE"))
+                        .map(|h| PathBuf::from(h).join(".nuget").join("packages"))
+                })
+                .filter(|p| p.is_dir());
+            let mut restore_args = vec!["restore".to_owned(), test_proj.clone()];
+            if use_artifacts {
+                restore_args.push(use_artifacts_arg.clone());
+                restore_args.push(artifacts_path_arg.clone());
+            }
+            if let Some(cache) = nuget_cache {
+                restore_args.push("--source".to_owned());
+                restore_args.push(cache.display().to_string());
+            }
+            let restore_out = self
+                .process(
+                    &dotnet,
+                    &restore_args,
+                    &environment,
+                    policy::FULL_TEST_TIMEOUT_MS,
+                    1024 * 1024,
+                )
+                .await?;
+            if restore_out.exit != 0 {
+                return Ok(NodeChecks {
+                    output: restore_out,
+                    skipped: false,
+                    commands: vec![format!("dotnet {}", restore_args.join(" "))],
+                    syntax_file: None,
+                });
+            }
+        }
+        let trx_path =
+            std::env::temp_dir().join(format!("roster-dotnet-{}.trx", std::process::id()));
+        let _ = fs::remove_file(&trx_path);
+        let mut args = vec![
+            "test".to_owned(),
+            test_proj.clone(),
+            "--no-restore".to_owned(),
+        ];
+        if use_artifacts {
+            args.push(use_artifacts_arg);
+            args.push(artifacts_path_arg);
+        }
+        if let Some(framework) = tfm {
+            args.push("-f".to_owned());
+            args.push(framework.to_owned());
+        }
+        if !filters.is_empty() {
+            let filter_expr = filters
+                .iter()
+                .map(|stem| format!("FullyQualifiedName~{stem}"))
+                .collect::<Vec<_>>()
+                .join("|");
+            args.push("--filter".to_owned());
+            args.push(filter_expr);
+        }
+        args.push("--logger".to_owned());
+        args.push(format!("trx;LogFileName={}", trx_path.display()));
+        commands.push(format!("dotnet {}", args.join(" ")));
+        let mut output = self
+            .process(
+                &dotnet,
+                &args,
+                &environment,
+                policy::FULL_TEST_TIMEOUT_MS,
+                4 * 1024 * 1024,
+            )
+            .await?;
+        if output.exit == 0 {
+            let trx = fs::read_to_string(&trx_path).unwrap_or_default();
+            let executed = regex(r#"executed="([0-9]+)""#)?
+                .captures(&trx)
+                .and_then(|c| c.get(1))
+                .and_then(|m| m.as_str().parse::<u64>().ok())
+                .unwrap_or(0);
+            let failed = regex(r#"failed="([0-9]+)""#)?
+                .captures(&trx)
+                .and_then(|c| c.get(1))
+                .and_then(|m| m.as_str().parse::<u64>().ok())
+                .unwrap_or(0);
+            if executed == 0 && !filters.is_empty() {
+                let _ = fs::remove_file(&trx_path);
+                let mut unfiltered_args = vec![
+                    "test".to_owned(),
+                    test_proj.clone(),
+                    "--no-restore".to_owned(),
+                ];
+                if use_artifacts {
+                    unfiltered_args.push("-p:UseArtifactsOutput=true".to_owned());
+                    unfiltered_args.push(format!("-p:ArtifactsPath={}", artifacts_dir.display()));
+                }
+                if let Some(framework) = tfm {
+                    unfiltered_args.push("-f".to_owned());
+                    unfiltered_args.push(framework.to_owned());
+                }
+                unfiltered_args.push("--logger".to_owned());
+                unfiltered_args.push(format!("trx;LogFileName={}", trx_path.display()));
+                commands.push(format!("dotnet {}", unfiltered_args.join(" ")));
+                output = self
+                    .process(
+                        &dotnet,
+                        &unfiltered_args,
+                        &environment,
+                        policy::FULL_TEST_TIMEOUT_MS,
+                        4 * 1024 * 1024,
+                    )
+                    .await?;
+            }
+            if output.exit == 0 {
+                let trx = fs::read_to_string(&trx_path).unwrap_or_default();
+                let executed = regex(r#"executed="([0-9]+)""#)?
+                    .captures(&trx)
+                    .and_then(|c| c.get(1))
+                    .and_then(|m| m.as_str().parse::<u64>().ok())
+                    .unwrap_or(0);
+                let failed = regex(r#"failed="([0-9]+)""#)?
+                    .captures(&trx)
+                    .and_then(|c| c.get(1))
+                    .and_then(|m| m.as_str().parse::<u64>().ok())
+                    .unwrap_or(0);
+                if executed == 0 || failed > 0 {
+                    output.exit = 1;
+                    let msg = format!(
+                        "\nTRX verification failed: executed={executed}, failed={failed} (nonzero executed count required)\n"
+                    );
+                    output.stderr.extend_from_slice(msg.as_bytes());
+                }
+            } else if failed > 0 {
+                output.exit = 1;
+            }
+        }
+        let _ = fs::remove_file(&trx_path);
+        Ok(NodeChecks {
+            output,
+            skipped: false,
+            commands,
+            syntax_file: None,
+        })
+    }
+
+    fn find_javac() -> Option<PathBuf> {
+        let bin_name = if cfg!(windows) { "javac.exe" } else { "javac" };
+        std::env::var_os("ROSTER_JAVAC")
+            .map(PathBuf::from)
+            .filter(|path| path.is_file())
+            .or_else(|| {
+                std::env::var_os("JAVA_HOME")
+                    .map(|home| PathBuf::from(home).join("bin").join(bin_name))
+                    .filter(|path| path.is_file())
+            })
+            .or_else(|| {
+                std::env::var_os("PATH").and_then(|paths| {
+                    std::env::split_paths(&paths).find_map(|dir| {
+                        let cand = dir.join(bin_name);
+                        cand.is_file().then_some(cand)
+                    })
+                })
+            })
+    }
+
+    async fn java_checks(&self, scope: &[String]) -> Result<NodeChecks, Error> {
+        let _javac = Self::find_javac().ok_or_else(|| {
+            unsupported(
+                "Java verification requires an installed JDK (javac); only a JRE or no JDK was found on this host",
+            )
+        })?;
+        let mvn_bin = if cfg!(windows) { "mvn.cmd" } else { "mvn" };
+        let mvn = [self
+            .root
+            .join(if cfg!(windows) { "mvnw.cmd" } else { "mvnw" })]
+        .into_iter()
+        .find(|p| p.is_file())
+        .or_else(|| {
+            std::env::var_os("PATH").and_then(|paths| {
+                std::env::split_paths(&paths).find_map(|dir| {
+                    let cand = dir.join(mvn_bin);
+                    cand.is_file().then_some(cand)
+                })
+            })
+        })
+        .ok_or_else(|| {
+            unsupported("Java verification requires Maven (mvnw/mvn); no Maven tool was found")
+        })?;
+        let mut filters = Vec::new();
+        for file in scope.iter().chain(self.written.iter()) {
+            if file.ends_with(".java")
+                && file.contains("Test")
+                && let Some(stem) = Path::new(file).file_stem().and_then(|s| s.to_str())
+                && !filters.iter().any(|existing: &String| existing == stem)
+            {
+                filters.push(stem.to_owned());
+            }
+        }
+        let mut args = vec![
+            "-B".to_owned(),
+            "-o".to_owned(),
+            "test".to_owned(),
+            "-DfailIfNoTests=false".to_owned(),
+            "-Drat.skip=true".to_owned(),
+        ];
+        if !filters.is_empty() {
+            args.push(format!("-Dtest={}", filters.join(",")));
+        }
+        let mut environment = BTreeMap::from([("ROSTER_SEAT".to_owned(), "coder".to_owned())]);
+        for var in ["HOME", "USERPROFILE", "JAVA_HOME", "M2_HOME"] {
+            if let Ok(val) = std::env::var(var) {
+                environment.insert(var.to_owned(), val);
+            }
+        }
+        if let Ok(java_home) = std::env::var("JAVA_HOME") {
+            let sep = if cfg!(windows) { ';' } else { ':' };
+            let java_bin = Path::new(&java_home).join("bin");
+            let current_path = std::env::var("PATH").unwrap_or_default();
+            environment.insert(
+                "PATH".to_owned(),
+                format!("{}{sep}{current_path}", java_bin.display()),
+            );
+        }
+        let command_str = format!("mvn {}", args.join(" "));
+        let output = self
+            .process(
+                &mvn,
+                &args,
+                &environment,
+                policy::FULL_TEST_TIMEOUT_MS,
+                4 * 1024 * 1024,
+            )
+            .await?;
+        Ok(NodeChecks {
+            output,
+            skipped: false,
+            commands: vec![command_str],
+            syntax_file: None,
+        })
+    }
+
     async fn node_checks(&self, scope: &[String], full: bool) -> Result<NodeChecks, Error> {
         if !self.root.join("package.json").is_file()
             && scope
@@ -3299,6 +3711,22 @@ impl Boundary {
                 .any(|file| file.ends_with(".py"))
         {
             return self.python_checks(scope).await;
+        }
+        if !self.root.join("package.json").is_file()
+            && scope
+                .iter()
+                .chain(self.written.iter())
+                .any(|file| file.ends_with(".cs"))
+        {
+            return self.dotnet_checks(scope).await;
+        }
+        if !self.root.join("package.json").is_file()
+            && scope
+                .iter()
+                .chain(self.written.iter())
+                .any(|file| file.ends_with(".java"))
+        {
+            return self.java_checks(scope).await;
         }
         let mut effective_scope = scope.to_vec();
         for w in &self.written {
@@ -3453,13 +3881,26 @@ impl Boundary {
         } else {
             policy::FULL_TEST_TIMEOUT_MS
         };
-        let mut args = vec![
+        let has_ts_tests = tests
+            .iter()
+            .any(|file| file.ends_with(".ts") || file.ends_with(".mts") || file.ends_with(".cts"));
+        let mut args = Vec::new();
+        if has_ts_tests {
+            args.push("--import".to_owned());
+            args.push(TS_IMPORT_HOOK.to_owned());
+        }
+        args.extend([
             "--test".to_owned(),
             "--test-concurrency".to_owned(),
             jobs.to_string(),
             format!("--test-timeout={per_test_timeout}"),
-        ];
-        if !full || (!tests.is_empty() && (self.root.join("test").is_dir() || available.len() > 20))
+        ]);
+        if !full
+            || (!tests.is_empty()
+                && (has_ts_tests
+                    || self.root.join("test").is_dir()
+                    || self.root.join("src").join("test").is_dir()
+                    || available.len() > 20))
         {
             args.extend(tests);
         }
@@ -3496,7 +3937,7 @@ impl Boundary {
         native_paths.extend(files.iter().cloned());
         let native = policy::requires_native(&native_paths)?;
         let javascript = files.iter().any(|file| {
-            [".mjs", ".cjs", ".js"]
+            [".mjs", ".cjs", ".js", ".ts", ".mts", ".cts"]
                 .iter()
                 .any(|extension| file.ends_with(extension))
         });
@@ -3612,13 +4053,15 @@ impl Boundary {
             }
             let is_roster_self = self.root.join("rust").join("shell.rs").is_file();
             let has_root_cargo = self.root.join("Cargo.toml").is_file();
+            let had_root_lock = self.root.join("Cargo.lock").is_file();
             let workspace_sub_crate = if !is_roster_self {
                 requirements
                     .files
                     .iter()
                     .chain(self.written.iter())
                     .find_map(|f| {
-                        let (prefix, _) = f.split_once("/src/")?;
+                        let (prefix, _) =
+                            f.split_once("/src/").or_else(|| f.split_once("/tests/"))?;
                         self.root
                             .join(prefix)
                             .join("Cargo.toml")
@@ -3673,7 +4116,7 @@ impl Boundary {
                         }
                     }
                 }
-            } else if sub_crate.is_some() && !environment.contains_key("CARGO_TARGET_DIR") {
+            } else if !is_roster_self && !environment.contains_key("CARGO_TARGET_DIR") {
                 if let Ok(repo_paths) = paths::repository_paths(&self.root) {
                     if let Some(main_root) = repo_paths.common_dir.parent() {
                         let shared_target = main_root.join("target");
@@ -3706,13 +4149,39 @@ impl Boundary {
             }
             cargo_version = Some(bytes_text(&version.stdout)?.trim().to_owned());
             let mut completed = 0;
-            let has_integration_test = requirements
-                .files
-                .iter()
-                .chain(self.written.iter())
-                .any(|f| f.starts_with("tests/"));
+            let mut integration_stems = Vec::new();
+            for file in requirements.files.iter().chain(self.written.iter()) {
+                if let Some(rest) = file.strip_prefix("tests/")
+                    && !rest.contains('/')
+                    && let Some(stem) = rest.strip_suffix(".rs")
+                    && !integration_stems
+                        .iter()
+                        .any(|existing: &String| existing == stem)
+                {
+                    integration_stems.push(stem.to_owned());
+                }
+            }
+            let has_integration_test = !integration_stems.is_empty()
+                || requirements
+                    .files
+                    .iter()
+                    .chain(self.written.iter())
+                    .any(|f| f.starts_with("tests/"));
             let cargo_steps: [Vec<String>; 3] = if let Some(ref sc) = sub_crate {
                 let manifest_rel = format!("{sc}/Cargo.toml");
+                let sub_tests_prefix = format!("{sc}/tests/");
+                let mut sub_integration_stems = Vec::new();
+                for file in requirements.files.iter().chain(self.written.iter()) {
+                    if let Some(rest) = file.strip_prefix(&sub_tests_prefix)
+                        && !rest.contains('/')
+                        && let Some(stem) = rest.strip_suffix(".rs")
+                        && !sub_integration_stems
+                            .iter()
+                            .any(|existing: &String| existing == stem)
+                    {
+                        sub_integration_stems.push(stem.to_owned());
+                    }
+                }
                 let target_flag = if self.root.join(sc).join("src").join("lib.rs").is_file() {
                     "--lib"
                 } else {
@@ -3722,16 +4191,27 @@ impl Boundary {
                     "check".to_owned(),
                     "--manifest-path".to_owned(),
                     manifest_rel.clone(),
-                    target_flag.to_owned(),
-                    "--offline".to_owned(),
                 ];
+                if sub_integration_stems.is_empty() {
+                    check_step.push(target_flag.to_owned());
+                } else {
+                    check_step.push("--tests".to_owned());
+                }
+                check_step.push("--offline".to_owned());
                 let mut test_step = vec![
                     "test".to_owned(),
                     "--manifest-path".to_owned(),
                     manifest_rel.clone(),
-                    target_flag.to_owned(),
-                    "--offline".to_owned(),
                 ];
+                if sub_integration_stems.is_empty() {
+                    test_step.push(target_flag.to_owned());
+                } else {
+                    for stem in &sub_integration_stems {
+                        test_step.push("--test".to_owned());
+                        test_step.push(stem.clone());
+                    }
+                }
+                test_step.push("--offline".to_owned());
                 let cargo_toml_text =
                     fs::read_to_string(self.root.join(&manifest_rel)).unwrap_or_default();
                 let touches_server_domain = requirements
@@ -3758,40 +4238,48 @@ impl Boundary {
                     }
                 }
                 let src_prefix = format!("{sc}/src/");
-                let derived_filter = requirements
-                    .files
-                    .iter()
-                    .chain(self.written.iter())
-                    .find_map(|f| {
-                        let rel = f.strip_prefix(&src_prefix)?;
-                        let mod_rel = rel
-                            .strip_suffix("/mod.rs")
-                            .or_else(|| rel.strip_suffix(".rs"))?;
-                        if matches!(mod_rel, "lib" | "main") {
-                            let full_src =
-                                fs::read_to_string(self.root.join(f)).unwrap_or_default();
-                            regex(r"(?m)^\s*mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{")
-                                .ok()
-                                .and_then(|re| {
-                                    re.captures_iter(&full_src).find_map(|cap| {
-                                        let m = cap.get(1)?.as_str();
-                                        (m != "tests" && m.contains("test")).then(|| m.to_owned())
+                let derived_filter = if sub_integration_stems.is_empty() {
+                    requirements
+                        .files
+                        .iter()
+                        .chain(self.written.iter())
+                        .find_map(|f| {
+                            let rel = f.strip_prefix(&src_prefix)?;
+                            let mod_rel = rel
+                                .strip_suffix("/mod.rs")
+                                .or_else(|| rel.strip_suffix(".rs"))?;
+                            if matches!(mod_rel, "lib" | "main") {
+                                let full_src =
+                                    fs::read_to_string(self.root.join(f)).unwrap_or_default();
+                                regex(r"(?m)^\s*mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{")
+                                    .ok()
+                                    .and_then(|re| {
+                                        re.captures_iter(&full_src).find_map(|cap| {
+                                            let m = cap.get(1)?.as_str();
+                                            (m != "tests" && m.contains("test"))
+                                                .then(|| m.to_owned())
+                                        })
                                     })
-                                })
-                        } else if mod_rel == "server" {
-                            Some("metrics_route".to_owned())
-                        } else {
-                            let mod_path = mod_rel.replace('/', "::");
-                            if !mod_path.contains("::") {
-                                Some(format!("{mod_path}::tests"))
+                            } else if mod_rel == "server" {
+                                Some("metrics_route".to_owned())
                             } else {
-                                Some(mod_path)
+                                let mod_path = mod_rel.replace('/', "::");
+                                if !mod_path.contains("::") {
+                                    Some(format!("{mod_path}::tests"))
+                                } else {
+                                    Some(mod_path)
+                                }
                             }
-                        }
-                    });
-                if let Some(filter) = derived_filter {
+                        })
+                } else {
+                    None
+                };
+                if !full && let Some(filter) = derived_filter {
                     test_step.push("--".to_owned());
                     test_step.push(filter);
+                    test_step.push("--test-threads=2".to_owned());
+                } else if sub_integration_stems.is_empty() {
+                    test_step.push("--".to_owned());
                     test_step.push("--test-threads=2".to_owned());
                 }
                 let first_step = if self.root.join("rustfmt.toml").is_file()
@@ -3829,8 +4317,46 @@ impl Boundary {
                     ]
                 };
                 [first_step, check_step, test_step]
+            } else if !is_roster_self && !had_root_lock {
+                let mut test_step = vec!["test".to_owned()];
+                if integration_stems.is_empty() {
+                    test_step.push("--lib".to_owned());
+                    test_step.push("--tests".to_owned());
+                } else {
+                    for stem in &integration_stems {
+                        test_step.push("--test".to_owned());
+                        test_step.push(stem.clone());
+                    }
+                }
+                test_step.push("--offline".to_owned());
+                [
+                    vec![
+                        "metadata".to_owned(),
+                        "--format-version".to_owned(),
+                        "1".to_owned(),
+                        "--no-deps".to_owned(),
+                        "--offline".to_owned(),
+                    ],
+                    vec![
+                        "check".to_owned(),
+                        "--all-targets".to_owned(),
+                        "--offline".to_owned(),
+                    ],
+                    test_step,
+                ]
             } else {
                 let (clippy_args, test_args) = if has_integration_test || !is_roster_self {
+                    let mut t_args = vec!["test".to_owned()];
+                    if !is_roster_self && !integration_stems.is_empty() {
+                        for stem in &integration_stems {
+                            t_args.push("--test".to_owned());
+                            t_args.push(stem.clone());
+                        }
+                    } else {
+                        t_args.push("--all-targets".to_owned());
+                    }
+                    t_args.push("--locked".to_owned());
+                    t_args.push("--offline".to_owned());
                     (
                         vec![
                             "clippy".to_owned(),
@@ -3841,12 +4367,7 @@ impl Boundary {
                             "-D".to_owned(),
                             "warnings".to_owned(),
                         ],
-                        vec![
-                            "test".to_owned(),
-                            "--all-targets".to_owned(),
-                            "--locked".to_owned(),
-                            "--offline".to_owned(),
-                        ],
+                        t_args,
                     )
                 } else {
                     let single_mod = if requirements.files.len() == 1 {
@@ -3895,9 +4416,16 @@ impl Boundary {
             let had_sub_lock = sub_crate
                 .as_ref()
                 .is_some_and(|sc| self.root.join(sc).join("Cargo.lock").is_file());
+            let has_bench_scope = requirements
+                .files
+                .iter()
+                .any(|file| file.starts_with("benches/") || file.contains("/benches/"));
             for args in cargo_steps {
+                let is_metadata = args.first().map(String::as_str) == Some("metadata");
+                let is_all_targets_check = args.first().map(String::as_str) == Some("check")
+                    && args.iter().any(|arg| arg == "--all-targets");
                 commands.push(format!("cargo {}", args.join(" ")));
-                let output = self
+                let mut output = self
                     .process(
                         &approved.executable,
                         &args,
@@ -3906,13 +4434,48 @@ impl Boundary {
                         4 * 1024 * 1024,
                     )
                     .await?;
-                stdout.push_str(&bytes_text(&output.stdout)?);
+                if output.exit != 0 && is_all_targets_check && !has_bench_scope {
+                    let err_text = bytes_text(&output.stderr)?;
+                    if err_text.contains("E0554") && err_text.contains("benches/") {
+                        let fallback_args = args
+                            .iter()
+                            .flat_map(|arg| {
+                                if arg == "--all-targets" {
+                                    vec![
+                                        "--lib".to_owned(),
+                                        "--bins".to_owned(),
+                                        "--tests".to_owned(),
+                                        "--examples".to_owned(),
+                                    ]
+                                } else {
+                                    vec![arg.clone()]
+                                }
+                            })
+                            .collect::<Vec<_>>();
+                        commands.push(format!("cargo {}", fallback_args.join(" ")));
+                        output = self
+                            .process(
+                                &approved.executable,
+                                &fallback_args,
+                                &environment,
+                                policy::FULL_TEST_TIMEOUT_MS,
+                                4 * 1024 * 1024,
+                            )
+                            .await?;
+                    }
+                }
+                if !(is_metadata && output.exit == 0) {
+                    stdout.push_str(&bytes_text(&output.stdout)?);
+                }
                 stderr.push_str(&bytes_text(&output.stderr)?);
                 if output.exit != 0 {
                     exit = output.exit;
                     break;
                 }
                 completed += 1;
+            }
+            if !had_root_lock {
+                let _ = fs::remove_file(self.root.join("Cargo.lock"));
             }
             if !had_sub_lock && let Some(ref sc) = sub_crate {
                 let _ = fs::remove_file(self.root.join(sc).join("Cargo.lock"));
@@ -3978,9 +4541,11 @@ impl Boundary {
             domain::put(&mut result, "syntax_check", Value::Boolean(true))?;
             domain::put(&mut result, "failing_files", strings(&[file]))?;
         }
+        if !commands.is_empty() {
+            domain::put(&mut result, "commands", strings(&commands))?;
+        }
         if native {
             domain::put(&mut result, "native", Value::Boolean(true))?;
-            domain::put(&mut result, "commands", strings(&commands))?;
             if let Some(version) = &cargo_version {
                 domain::put(&mut result, "cargo_version", Value::string(version))?;
             }
@@ -4111,7 +4676,28 @@ impl Boundary {
                 "Required Rust verification has no explicit host-approved Cargo executable and environment",
             ));
         }
-        if required.node && policy::tests_mode(self.task())? != "none" && self.host.node20.is_none()
+        let is_java = !self.root.join("package.json").is_file()
+            && required
+                .files
+                .iter()
+                .chain(self.written.iter())
+                .any(|file| file.ends_with(".java"));
+        if is_java && policy::tests_mode(self.task())? != "none" && Self::find_javac().is_none() {
+            return Err(unsupported(
+                "Java verification requires an installed JDK (javac); only a JRE or no JDK was found on this host",
+            ));
+        }
+        let is_non_node_consumer = is_java
+            || (!self.root.join("package.json").is_file()
+                && required
+                    .files
+                    .iter()
+                    .chain(self.written.iter())
+                    .any(|file| file.ends_with(".py") || file.ends_with(".cs")));
+        if required.node
+            && !is_non_node_consumer
+            && policy::tests_mode(self.task())? != "none"
+            && self.host.node20.is_none()
         {
             return Err(unsupported(
                 "Required consumer verification has no host-approved Node 20 executable",

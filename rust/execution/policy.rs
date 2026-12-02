@@ -117,6 +117,9 @@ pub fn consumer_requires_modern_node(root: &std::path::Path) -> bool {
     if domain::is_text(pkg.get("name"), "github-agent-roster") {
         return false;
     }
+    if root.join("tsconfig.json").is_file() {
+        return true;
+    }
     let Some(engine_str) = pkg
         .get("engines")
         .and_then(|e| e.get("node"))
@@ -132,9 +135,10 @@ pub fn relevant_tests(files: &[String]) -> Result<Vec<String>, Error> {
     if docs_only(files)? {
         return Ok(Vec::new());
     }
-    let pattern =
-        regex(r"(?:^tests?/.+\.[cm]?js$|(?:^|/)(?:test(?:[._-][^/]+)?|[^/]+[._-]test)\.[cm]?js$)")?;
-    let extension = regex(r"\.[cm]?js$")?;
+    let pattern = regex(
+        r"(?:^tests?/.+\.[cm]?[jt]s$|(?:^|/)(?:test(?:[._-][^/]+)?|[^/]+[._-](?:test|spec))\.[cm]?[jt]s$)",
+    )?;
+    let extension = regex(r"\.[cm]?[jt]s$")?;
     let mut tests = Vec::new();
     for file in files {
         let file = file.replace('\\', "/");
@@ -143,9 +147,29 @@ pub fn relevant_tests(files: &[String]) -> Result<Vec<String>, Error> {
         }
         let base = file.rsplit('/').next().unwrap_or("");
         let base = extension.replace(base, "");
-        let candidate = format!("tests/{base}.test.mjs");
-        if !base.is_empty() && file.starts_with("src/") && !tests.contains(&candidate) {
-            tests.push(candidate);
+        if !base.is_empty() && file.starts_with("src/") {
+            if file.ends_with(".ts") || file.ends_with(".mts") || file.ends_with(".cts") {
+                let mut candidates = vec![
+                    format!("src/test/{base}.test.ts"),
+                    format!("src/test/{base}.spec.ts"),
+                    format!("test/{base}.test.ts"),
+                    format!("tests/{base}.test.ts"),
+                ];
+                if let Some((dir, _)) = file.rsplit_once('/') {
+                    candidates.push(format!("{dir}/{base}.test.ts"));
+                    candidates.push(format!("{dir}/{base}.spec.ts"));
+                }
+                for candidate in candidates {
+                    if !tests.contains(&candidate) {
+                        tests.push(candidate);
+                    }
+                }
+            } else {
+                let candidate = format!("tests/{base}.test.mjs");
+                if !tests.contains(&candidate) {
+                    tests.push(candidate);
+                }
+            }
         }
     }
     Ok(tests)

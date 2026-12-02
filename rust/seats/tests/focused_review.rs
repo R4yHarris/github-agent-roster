@@ -380,11 +380,7 @@ async fn review_repro_native_cache_rebuild_cannot_count_as_test_repair_progress(
         boundary.enable_owned_checks()?;
         let warm = boundary.verify(false).await?;
         assert_ne!(warm.get("exit_code"), Some(&Value::Number(0.0)));
-        let target = fixture
-            .container
-            .join("approved-target")
-            .join("debug")
-            .join(".fingerprint");
+        let debug_dir = fixture.container.join("approved-target").join("debug");
         let mut responses = vec![calls(vec![(
             "write",
             "write_file",
@@ -396,7 +392,12 @@ async fn review_repro_native_cache_rebuild_cannot_count_as_test_repair_progress(
         let mut transport = Recorded::new(responses);
         transport.action = Some(Box::new(move |request, _| {
             if request == 2 {
-                fs::remove_dir_all(&target).map_err(io)?;
+                let fingerprint = debug_dir.join(".fingerprint");
+                if fingerprint.exists() {
+                    fs::remove_dir_all(&fingerprint).map_err(io)?;
+                } else {
+                    fs::remove_dir_all(&debug_dir).map_err(io)?;
+                }
             }
             Ok(())
         }));

@@ -84,6 +84,11 @@ impl Fixture {
             if !output.status.success() {
                 return Err(Error::new("Error", tools::bytes_text(&output.stderr)?));
             }
+            if fixture.git(&["symbolic-ref", "--quiet", "HEAD"]).is_err() {
+                let head = fixture.git(&["rev-parse", "HEAD"])?;
+                fixture.git(&["update-ref", "refs/heads/fixture-base", head.trim()])?;
+                fixture.git(&["symbolic-ref", "HEAD", "refs/heads/fixture-base"])?;
+            }
         } else {
             match object_format {
                 None => fixture.git(&["init", "--quiet"])?,
@@ -2265,5 +2270,112 @@ async fn focused_review_real_posix_signal_preserves_writer_while_descendant_surv
             .join("run.lock")
             .is_file()
     );
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn lock_free_rust_library_verify_passes_offline_and_cleans_generated_lock()
+-> Result<(), Error> {
+    let fixture = Fixture::new(&["Cargo.toml", "src/lib.rs", "tests/smoke.rs"], true)?;
+    fixture.write(
+        "Cargo.toml",
+        "[package]\nname = \"lock-free-fixture\"\nversion = \"0.0.0\"\nedition = \"2024\"\n",
+    )?;
+    fixture.write("src/lib.rs", "pub fn answer() -> u8 { 42 }\n")?;
+    fixture.write(
+        "tests/smoke.rs",
+        "#[test]\nfn lock_free_smoke() {\n    assert_eq!(lock_free_fixture::answer(), 42);\n}\n",
+    )?;
+    assert!(!fixture.root.join("Cargo.lock").exists());
+    let mut environment = std::env::vars()
+        .filter(|(name, _)| {
+            ["CARGO_HOME", "RUSTUP_HOME", "RUSTFLAGS", "RUSTUP_TOOLCHAIN"].contains(&name.as_str())
+        })
+        .collect::<BTreeMap<_, _>>();
+    environment.insert(
+        "CARGO_TARGET_DIR".to_owned(),
+        fixture.root.join("cargo-output").display().to_string(),
+    );
+    let host = tools::Host {
+        cargo: Some(tools::CargoApproval {
+            executable: PathBuf::from("cargo"),
+            environment,
+        }),
+        ..tools::Host::default()
+    };
+    let mut boundary = fixture
+        .open(
+            tools::Options::default(),
+            host,
+            &CancellationSource::default(),
+        )
+        .await?;
+    let tests = boundary.verify(false).await?;
+    assert_eq!(tests.get("exit_code"), Some(&Value::Number(0.0)));
+    assert_eq!(tests.get("native"), Some(&Value::Boolean(true)));
+    assert!(tests.json().contains("lock_free_smoke"));
+    let stdout = tests
+        .get("stdout")
+        .and_then(Value::as_string)
+        .map(Text::to_utf8)
+        .transpose()?
+        .unwrap_or_default();
+    assert!(!stdout.contains("\"packages\":["));
+    assert!(!fixture.root.join("Cargo.lock").exists());
+    boundary.close().await
+}
+
+#[test]
+fn native_result_preserves_trailing_test_summary_when_output_exceeds_limit() -> Result<(), Error> {
+    let filler = "test noisy::case ... ok\n".repeat(120);
+    let stdout = format!(
+        "running 121 tests\n{filler}test regression_tail_target ... ok\ntest result: ok. 121 passed; 0 failed;\n"
+    );
+    let tests = Value::object(vec![
+        ("exit_code", Value::Number(0.0)),
+        ("native", Value::Boolean(true)),
+        ("cargo_version", Value::string("cargo 1.99.1")),
+        (
+            "commands",
+            Value::Array(vec![Value::string("cargo test --test test --offline")]),
+        ),
+        ("stdout", Value::string(&stdout)),
+        ("stderr", Value::string("")),
+    ]);
+    let report = Value::object(vec![("tests", tests), ("summary", Value::string("done"))]);
+    let rendered = result::render(
+        Path::new("."),
+        &report,
+        &Value::object(Vec::new()),
+        None,
+        &redaction::Config::default(),
+    )?
+    .to_utf8()?;
+    assert!(rendered.contains("...[truncated]..."));
+    assert!(rendered.contains("test regression_tail_target ... ok"));
+    assert!(rendered.contains("test result: ok. 121 passed; 0 failed;"));
+    Ok(())
+}
+
+#[test]
+fn polyglot_intake_extracts_csharp_java_and_typescript_paths() -> Result<(), Error> {
+    let ask = Value::string(
+        "Fix src/Validators/CreditCard.cs, src/main/java/App.java, and src/v35.ts with src/test/v35.test.ts.",
+    );
+    let req = crate::planning::intake::requirements(&ask, false)?;
+    assert_eq!(
+        req.files,
+        vec![
+            "src/Validators/CreditCard.cs",
+            "src/main/java/App.java",
+            "src/v35.ts",
+            "src/test/v35.test.ts",
+        ]
+    );
+    let ts_tests =
+        policy::relevant_tests(&["src/v35.ts".to_owned(), "src/utils/mime.ts".to_owned()])?;
+    assert!(ts_tests.contains(&"src/test/v35.test.ts".to_owned()));
+    assert!(ts_tests.contains(&"src/test/v35.spec.ts".to_owned()));
+    assert!(ts_tests.contains(&"src/utils/mime.test.ts".to_owned()));
     Ok(())
 }
