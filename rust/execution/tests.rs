@@ -2380,6 +2380,9 @@ fn polyglot_intake_extracts_csharp_java_and_typescript_paths() -> Result<(), Err
     let monorepo_ts = policy::relevant_tests(&["library/src/actions/ip/ip.ts".to_owned()])?;
     assert!(monorepo_ts.contains(&"library/src/actions/ip/ip.test.ts".to_owned()));
     assert!(monorepo_ts.contains(&"library/src/actions/ip/ip.spec.ts".to_owned()));
+    let folder_ts = policy::relevant_tests(&["pkgs/core/src/parseISO/index.ts".to_owned()])?;
+    assert!(folder_ts.contains(&"pkgs/core/src/parseISO/test.ts".to_owned()));
+    assert!(folder_ts.contains(&"pkgs/core/src/parseISO/spec.ts".to_owned()));
     Ok(())
 }
 
@@ -2426,4 +2429,19 @@ fn maven_offline_and_resolution_error_detection_separates_cache_miss_from_test_f
         test_failure
     ));
     assert!(!tools::Boundary::is_maven_resolution_error(test_failure));
+}
+
+#[test]
+fn cargo_offline_resolution_error_detection_separates_cache_miss_from_compile_failure() {
+    let offline_miss = "error: no matching package named `dot-parser` found\nlocation searched: crates.io index\nnote: offline mode (via `--offline`) can sometimes cause surprising resolution failures";
+    assert!(tools::Boundary::is_cargo_offline_resolution_error(
+        offline_miss
+    ));
+    assert!(tools::Boundary::is_cargo_offline_resolution_error(
+        "error: attempting to make an HTTP request, but --offline was specified"
+    ));
+    let compile_err = "error[E0308]: mismatched types\ntest result: FAILED. 0 passed; 1 failed;";
+    assert!(!tools::Boundary::is_cargo_offline_resolution_error(
+        compile_err
+    ));
 }

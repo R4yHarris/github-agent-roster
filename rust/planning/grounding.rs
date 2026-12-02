@@ -577,7 +577,7 @@ pub fn normalize_design(input: Option<&Value>) -> Result<Option<Value>, Error> {
         ("extend", Value::Array(extend)),
         ("new_exports", Value::Array(new_exports)),
     ]);
-    for (field, limit) in [("outline", 10), ("edge_cases", 8), ("out_of_scope", 6)] {
+    for (field, limit) in [("outline", 16), ("edge_cases", 16), ("out_of_scope", 12)] {
         domain::put(
             &mut result,
             field,

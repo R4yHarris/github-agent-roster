@@ -2293,6 +2293,10 @@ async fn modules(
                 "Selected Git base exceeds 32768 tracked entries",
             ));
         }
+        let has_gitmodules = source.join(".gitmodules").is_file()
+            || tree
+                .split('\0')
+                .any(|entry| entry.ends_with("\t.gitmodules"));
         for entry in tree.split('\0').filter(|entry| !entry.is_empty()) {
             let (metadata, path) = entry
                 .split_once('\t')
@@ -2355,7 +2359,7 @@ async fn modules(
             let Some(approval) = approvals.iter().find(|approval| approval.path == full) else {
                 if path != "vendor/github-agent-contracts"
                     && !source.join(path).join(".git").exists()
-                    && source.join(".gitmodules").is_file()
+                    && has_gitmodules
                 {
                     continue;
                 }
