@@ -2286,9 +2286,11 @@ async fn modules(
         let tree = git
             .text(&source, &["ls-tree", "-r", "-l", "-z", &commit], token)
             .await?;
-        if tree.split('\0').filter(|entry| !entry.is_empty()).count() > 2048 {
+        if tree.split('\0').filter(|entry| !entry.is_empty()).count()
+            > crate::execution::MAX_TREE_ENTRIES
+        {
             return Err(Error::type_error(
-                "Selected Git base exceeds 2048 tracked entries",
+                "Selected Git base exceeds 32768 tracked entries",
             ));
         }
         for entry in tree.split('\0').filter(|entry| !entry.is_empty()) {
