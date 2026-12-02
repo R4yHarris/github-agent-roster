@@ -84,6 +84,11 @@ impl Fixture {
             if !output.status.success() {
                 return Err(Error::new("Error", tools::bytes_text(&output.stderr)?));
             }
+            if fixture.git(&["symbolic-ref", "--quiet", "HEAD"]).is_err() {
+                let head = fixture.git(&["rev-parse", "HEAD"])?;
+                fixture.git(&["update-ref", "refs/heads/fixture-base", head.trim()])?;
+                fixture.git(&["symbolic-ref", "HEAD", "refs/heads/fixture-base"])?;
+            }
         } else {
             match object_format {
                 None => fixture.git(&["init", "--quiet"])?,

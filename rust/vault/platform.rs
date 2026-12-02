@@ -106,17 +106,20 @@ impl Directory {
         let identity = paths::handle_information(&file)
             .map_err(|_| VaultError::Io)?
             .identity;
-        let mut pending = Pending {
-            directory: self,
-            name,
-            identity,
-            active: true,
-        };
         let result = file
             .write_all(bytes)
             .and_then(|()| file.sync_all())
             .map_err(|_| VaultError::Io)
             .and_then(|()| native::verify_file(&file));
+        let mut pending = Pending {
+            directory: self,
+            name,
+            identity,
+            #[cfg(unix)]
+            _pinned: file,
+            active: true,
+        };
+        #[cfg(not(unix))]
         drop(file);
         if let Err(error) = result {
             pending.cleanup()?;
@@ -148,6 +151,8 @@ pub(super) struct Pending<'a> {
     directory: &'a Directory,
     name: String,
     identity: FileIdentity,
+    #[cfg(unix)]
+    _pinned: File,
     active: bool,
 }
 
