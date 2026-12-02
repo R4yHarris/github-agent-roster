@@ -169,6 +169,8 @@ pub fn relevant_tests(files: &[String]) -> Result<Vec<String>, Error> {
                 if let Some((dir, _)) = file.rsplit_once('/') {
                     candidates.push(format!("{dir}/{base}.test.ts"));
                     candidates.push(format!("{dir}/{base}.spec.ts"));
+                    candidates.push(format!("{dir}/test.ts"));
+                    candidates.push(format!("{dir}/spec.ts"));
                 }
                 for candidate in candidates {
                     if !tests.contains(&candidate) {
