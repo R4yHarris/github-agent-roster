@@ -39,6 +39,7 @@ use crate::text::Text;
 
 pub const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
 pub const MAX_FILES: usize = 2048;
+pub const MAX_TREE_ENTRIES: usize = 32_768;
 pub const MAX_SCOPE_ENTRIES: usize = 64;
 pub const MAX_SNAPSHOT_BYTES: u64 = 128 * 1024 * 1024;
 

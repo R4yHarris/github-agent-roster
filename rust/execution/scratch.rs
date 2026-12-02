@@ -221,8 +221,8 @@ impl<'a> Scratch<'a> {
             .split('\0')
             .filter(|entry| !entry.is_empty())
             .collect::<Vec<_>>();
-        if entries.len() > MAX_FILES {
-            return Err(denied("Base revision exceeds 2048 tree entries"));
+        if entries.len() > MAX_TREE_ENTRIES {
+            return Err(denied("Base revision exceeds 32768 tree entries"));
         }
         for entry in &entries {
             let Some((metadata, path)) = entry.split_once('\t') else {

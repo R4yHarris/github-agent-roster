@@ -2377,5 +2377,53 @@ fn polyglot_intake_extracts_csharp_java_and_typescript_paths() -> Result<(), Err
     assert!(ts_tests.contains(&"src/test/v35.test.ts".to_owned()));
     assert!(ts_tests.contains(&"src/test/v35.spec.ts".to_owned()));
     assert!(ts_tests.contains(&"src/utils/mime.test.ts".to_owned()));
+    let monorepo_ts = policy::relevant_tests(&["library/src/actions/ip/ip.ts".to_owned()])?;
+    assert!(monorepo_ts.contains(&"library/src/actions/ip/ip.test.ts".to_owned()));
+    assert!(monorepo_ts.contains(&"library/src/actions/ip/ip.spec.ts".to_owned()));
     Ok(())
+}
+
+#[test]
+fn monorepo_typescript_dev_dependency_enables_modern_node() -> Result<(), Error> {
+    let base = std::env::temp_dir().join(format!(
+        "roster-ts-monorepo-{}-{}",
+        std::process::id(),
+        SEQUENCE.fetch_add(1, Ordering::Relaxed)
+    ));
+    let valibot_dir = base.join("valibot");
+    let self_dir = base.join("self");
+    fs::create_dir_all(&valibot_dir).map_err(io)?;
+    fs::create_dir_all(&self_dir).map_err(io)?;
+    fs::write(
+        valibot_dir.join("package.json"),
+        r#"{"name":"valibot","private":true,"devDependencies":{"typescript":"^5.9.3"}}"#,
+    )
+    .map_err(io)?;
+    fs::write(
+        self_dir.join("package.json"),
+        r#"{"name":"github-agent-roster","devDependencies":{"typescript":"^5.9.3"}}"#,
+    )
+    .map_err(io)?;
+    let valibot_modern = policy::consumer_requires_modern_node(&valibot_dir);
+    let self_modern = policy::consumer_requires_modern_node(&self_dir);
+    let _ = fs::remove_dir_all(&base);
+    assert!(valibot_modern);
+    assert!(!self_modern);
+    Ok(())
+}
+
+#[test]
+fn maven_offline_and_resolution_error_detection_separates_cache_miss_from_test_failure() {
+    let offline_miss = "[ERROR] Plugin org.apache.maven.plugins:maven-surefire-plugin:3.6.0 or one of its dependencies could not be resolved:\n[ERROR] Cannot access central (https://repo.maven.apache.org/maven2) in offline mode and the artifact org.apache.maven.plugins:maven-surefire-plugin:jar:3.6.0 has not been downloaded from it before.";
+    assert!(tools::Boundary::is_maven_offline_resolution_error(
+        offline_miss
+    ));
+    assert!(tools::Boundary::is_maven_resolution_error(
+        "[ERROR] PluginResolutionException: Could not transfer artifact"
+    ));
+    let test_failure = "[ERROR] Tests run: 5, Failures: 1, Errors: 0, Skipped: 0";
+    assert!(!tools::Boundary::is_maven_offline_resolution_error(
+        test_failure
+    ));
+    assert!(!tools::Boundary::is_maven_resolution_error(test_failure));
 }

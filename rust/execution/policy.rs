@@ -120,6 +120,17 @@ pub fn consumer_requires_modern_node(root: &std::path::Path) -> bool {
     if root.join("tsconfig.json").is_file() {
         return true;
     }
+    if pkg
+        .get("devDependencies")
+        .and_then(|deps| deps.get("typescript"))
+        .is_some()
+        || pkg
+            .get("dependencies")
+            .and_then(|deps| deps.get("typescript"))
+            .is_some()
+    {
+        return true;
+    }
     let Some(engine_str) = pkg
         .get("engines")
         .and_then(|e| e.get("node"))
@@ -147,7 +158,7 @@ pub fn relevant_tests(files: &[String]) -> Result<Vec<String>, Error> {
         }
         let base = file.rsplit('/').next().unwrap_or("");
         let base = extension.replace(base, "");
-        if !base.is_empty() && file.starts_with("src/") {
+        if !base.is_empty() && (file.starts_with("src/") || file.contains("/src/")) {
             if file.ends_with(".ts") || file.ends_with(".mts") || file.ends_with(".cts") {
                 let mut candidates = vec![
                     format!("src/test/{base}.test.ts"),
