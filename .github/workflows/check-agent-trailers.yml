@@ -26,7 +26,6 @@ jobs:
         with:
           base-sha: ${{ github.event.pull_request.base.sha }}
           head-sha: ${{ github.event.pull_request.head.sha }}
-
   tests:
     name: tests
     runs-on: ubuntu-latest
@@ -41,5 +40,18 @@ jobs:
         with:
           node-version: 20
 
-      - name: Run tests
-        run: node --test tests/*.test.mjs
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Run Rust formatting, clippy, and tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          NODE20="$(command -v node)"
+          export ROSTER_NODE20="$NODE20"
+          export ROSTER_TEST_NODE="$NODE20"
+          export GITHUB_AGENT_CONTRACTS="$GITHUB_WORKSPACE/vendor/github-agent-contracts"
+          cargo fmt --all -- --check
+          cargo clippy --all-targets --locked -- -D warnings
+          cargo test --locked
