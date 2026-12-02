@@ -206,9 +206,7 @@ pub(crate) async fn run_one(
             || target.file.ends_with(".cts")
         {
             args.push("--import".to_owned());
-            args.push(
-                "data:text/javascript,import{registerHooks}from\"node:module\";registerHooks({resolve(specifier,context,next){try{return next(specifier,context);}catch(e){if(specifier.endsWith(\".js\")&&context.parentURL&&context.parentURL.startsWith(\"file:\")){try{return next(specifier.slice(0,-3)+\".ts\",context);}catch{}}throw e;}}});".to_owned(),
-            );
+            args.push(tools::TS_IMPORT_HOOK.to_owned());
         }
         args.extend([
             "--test".to_owned(),
@@ -501,6 +499,8 @@ pub async fn run(
                     "error[E0412]",
                     "error[E0432]",
                     "error[E0433]",
+                    "error[E0369]",
+                    "error[E0277]",
                 ]
                 .iter()
                 .any(|code| base_output.contains(code));

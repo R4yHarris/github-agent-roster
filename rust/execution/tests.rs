@@ -2367,8 +2367,10 @@ fn polyglot_intake_extracts_csharp_java_and_typescript_paths() -> Result<(), Err
             "src/test/v35.test.ts",
         ]
     );
-    let ts_tests = policy::relevant_tests(&["src/v35.ts".to_owned()])?;
+    let ts_tests =
+        policy::relevant_tests(&["src/v35.ts".to_owned(), "src/utils/mime.ts".to_owned()])?;
     assert!(ts_tests.contains(&"src/test/v35.test.ts".to_owned()));
     assert!(ts_tests.contains(&"src/test/v35.spec.ts".to_owned()));
+    assert!(ts_tests.contains(&"src/utils/mime.test.ts".to_owned()));
     Ok(())
 }

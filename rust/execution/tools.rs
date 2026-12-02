@@ -119,6 +119,8 @@ fn environment_allowed(name: &str) -> bool {
     .contains(&name.to_ascii_lowercase().as_str())
 }
 
+pub(crate) const TS_IMPORT_HOOK: &str = r#"data:text/javascript,import{registerHooks}from"node:module";import*as T from"node:test";import*as A from"node:assert/strict";registerHooks({resolve(s,c,n){try{return n(s,c);}catch(e){if(c.parentURL&&c.parentURL.startsWith("file:")){const xs=s.endsWith(".js")?[s.slice(0,-3)+".ts"]:(s.startsWith(".")&&!/\.[cm]?[jt]s$/.test(s)?[s+".ts",s+"/index.ts"]:[]);for(const x of xs){try{return n(x,c);}catch{}}}throw e;}}});if(!globalThis.describe){const m=(a,neg)=>({toBe:b=>neg?A.notStrictEqual(a,b):A.strictEqual(a,b),toEqual:b=>neg?A.notDeepStrictEqual(a,b):A.deepStrictEqual(a,b),toStrictEqual:b=>neg?A.notDeepStrictEqual(a,b):A.deepStrictEqual(a,b),toBeUndefined:()=>neg?A.notStrictEqual(a,undefined):A.strictEqual(a,undefined),toBeNull:()=>neg?A.notStrictEqual(a,null):A.strictEqual(a,null),toBeTruthy:()=>A.ok(neg?!a:Boolean(a)),toBeFalsy:()=>A.ok(neg?Boolean(a):!a),toContain:b=>{const ok=typeof a==="string"?a.includes(b):Array.isArray(a)&&a.includes(b);A.ok(neg?!ok:ok);},toHaveLength:b=>neg?A.notStrictEqual(a.length,b):A.strictEqual(a.length,b),toMatch:b=>{const ok=b instanceof RegExp?b.test(String(a)):String(a).includes(String(b));A.ok(neg?!ok:ok);},toThrow:b=>neg?A.doesNotThrow(a,b):A.throws(a,b)});Object.assign(globalThis,{describe:T.describe,it:T.it,test:T.test,beforeEach:T.beforeEach,afterEach:T.afterEach,beforeAll:T.before,afterAll:T.after,expect:a=>Object.assign(m(a,false),{not:m(a,true)})});}"#;
+
 pub(crate) fn unverified_cleanup(failure: &process::Failure, descendants_possible: bool) -> bool {
     !failure.cleanup_complete
         || matches!(failure.kind, FailureKind::Exit(None))
@@ -3663,6 +3665,7 @@ impl Boundary {
             "-o".to_owned(),
             "test".to_owned(),
             "-DfailIfNoTests=false".to_owned(),
+            "-Drat.skip=true".to_owned(),
         ];
         if !filters.is_empty() {
             args.push(format!("-Dtest={}", filters.join(",")));
@@ -3884,9 +3887,7 @@ impl Boundary {
         let mut args = Vec::new();
         if has_ts_tests {
             args.push("--import".to_owned());
-            args.push(
-                "data:text/javascript,import{registerHooks}from\"node:module\";registerHooks({resolve(specifier,context,next){try{return next(specifier,context);}catch(e){if(specifier.endsWith(\".js\")&&context.parentURL&&context.parentURL.startsWith(\"file:\")){try{return next(specifier.slice(0,-3)+\".ts\",context);}catch{}}throw e;}}});".to_owned(),
-            );
+            args.push(TS_IMPORT_HOOK.to_owned());
         }
         args.extend([
             "--test".to_owned(),
@@ -3896,7 +3897,8 @@ impl Boundary {
         ]);
         if !full
             || (!tests.is_empty()
-                && (self.root.join("test").is_dir()
+                && (has_ts_tests
+                    || self.root.join("test").is_dir()
                     || self.root.join("src").join("test").is_dir()
                     || available.len() > 20))
         {

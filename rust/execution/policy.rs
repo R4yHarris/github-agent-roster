@@ -149,12 +149,17 @@ pub fn relevant_tests(files: &[String]) -> Result<Vec<String>, Error> {
         let base = extension.replace(base, "");
         if !base.is_empty() && file.starts_with("src/") {
             if file.ends_with(".ts") || file.ends_with(".mts") || file.ends_with(".cts") {
-                for candidate in [
+                let mut candidates = vec![
                     format!("src/test/{base}.test.ts"),
                     format!("src/test/{base}.spec.ts"),
                     format!("test/{base}.test.ts"),
                     format!("tests/{base}.test.ts"),
-                ] {
+                ];
+                if let Some((dir, _)) = file.rsplit_once('/') {
+                    candidates.push(format!("{dir}/{base}.test.ts"));
+                    candidates.push(format!("{dir}/{base}.spec.ts"));
+                }
+                for candidate in candidates {
                     if !tests.contains(&candidate) {
                         tests.push(candidate);
                     }
