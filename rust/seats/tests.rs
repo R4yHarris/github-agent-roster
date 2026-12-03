@@ -2249,3 +2249,110 @@ fn grounded_audit_matching_handles_backticks_and_diff_prefixes_while_rejecting_i
     )?);
     Ok(())
 }
+
+#[test]
+fn compact_transcript_preserves_latest_active_read_and_compacts_giant_tail_write_args() {
+    let read_v1 = Value::object(vec![
+        ("path", Value::string("src/big.java")),
+        ("content", Value::string(&"a".repeat(8000))),
+    ])
+    .json();
+    let read_v2 = Value::object(vec![
+        ("path", Value::string("src/big.java")),
+        ("content", Value::string(&"b".repeat(8000))),
+    ])
+    .json();
+    let mut messages = vec![
+        Value::object(vec![
+            ("role", Value::string("system")),
+            ("content", Value::string("sys")),
+        ]),
+        Value::object(vec![
+            ("role", Value::string("user")),
+            ("content", Value::string("task")),
+        ]),
+        Value::object(vec![
+            ("role", Value::string("tool")),
+            ("name", Value::string("read_file")),
+            ("content", Value::string(&read_v1)),
+        ]),
+        Value::object(vec![
+            ("role", Value::string("tool")),
+            ("name", Value::string("read_file")),
+            ("content", Value::string(&read_v2)),
+        ]),
+        Value::object(vec![
+            ("role", Value::string("assistant")),
+            ("content", Value::string("")),
+            (
+                "tool_calls",
+                Value::Array(vec![Value::object(vec![
+                    ("id", Value::string("c1")),
+                    ("type", Value::string("function")),
+                    (
+                        "function",
+                        Value::object(vec![
+                            ("name", Value::string("write_file")),
+                            (
+                                "arguments",
+                                Value::string(&format!("{{\"content\":\"{}\"}}", "w".repeat(9000))),
+                            ),
+                        ]),
+                    ),
+                ])]),
+            ),
+        ]),
+    ];
+    for idx in 0..5 {
+        messages.push(Value::object(vec![
+            ("role", Value::string("tool")),
+            ("name", Value::string("run_test")),
+            ("content", Value::string(&format!("ok-{idx}"))),
+        ]));
+    }
+    let folded = coder::compact_transcript(&mut messages, 24_000);
+    assert!(folded >= 2);
+    assert!(
+        messages[2]
+            .get("content")
+            .and_then(Value::as_string)
+            .and_then(|t| t.to_utf8().ok())
+            .is_some_and(|s| s.contains("\"compacted\":true"))
+    );
+    assert!(
+        messages[3]
+            .get("content")
+            .and_then(Value::as_string)
+            .and_then(|t| t.to_utf8().ok())
+            .is_some_and(|s| s.contains("src/big.java") && !s.contains("\"compacted\":true"))
+    );
+    assert!(
+        messages[4]
+            .get("tool_calls")
+            .and_then(domain::items)
+            .and_then(|c| c.first())
+            .and_then(|c| c.get("function"))
+            .and_then(|f| f.get("arguments"))
+            .and_then(Value::as_string)
+            .and_then(|t| t.to_utf8().ok())
+            .is_some_and(|s| s.contains("\"compacted\":true"))
+    );
+}
+
+#[test]
+fn pytest_missing_fixture_detector_distinguishes_plugin_errors_from_real_failures() {
+    let fixture_only = "ERROR tests/test_requests.py::test_x\nE       fixture 'httpbin' not found\n====== 147 passed, 1 skipped, 195 errors in 9.48s ======";
+    assert!(tools::Boundary::is_pytest_missing_fixture_only(
+        fixture_only
+    ));
+    let recursive_wrap = "ERROR tests/test_requests.py::test_x\nE       recursive dependency involving fixture 'httpbin' detected\n====== 142 passed, 1 skipped, 1 xfailed, 197 errors in 9.49s ======";
+    assert!(tools::Boundary::is_pytest_missing_fixture_only(
+        recursive_wrap
+    ));
+    let real_fail = "E       fixture 'httpbin' not found\n====== 1 failed, 146 passed, 195 errors in 9.48s ======";
+    assert!(!tools::Boundary::is_pytest_missing_fixture_only(real_fail));
+    let normal_fail = "AssertionError: boom\n====== 1 failed, 10 passed in 0.42s ======";
+    assert!(!tools::Boundary::is_pytest_missing_fixture_only(
+        normal_fail
+    ));
+}

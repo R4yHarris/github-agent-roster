@@ -625,87 +625,166 @@ fn message_chars(msg: &Value) -> usize {
     content_len + calls_len
 }
 
+fn tool_read_path(msg: &Value) -> Option<String> {
+    if !domain::is_text(msg.get("role"), "tool") || !domain::is_text(msg.get("name"), "read_file") {
+        return None;
+    }
+    let content = msg.get("content").and_then(Value::as_string)?;
+    let parsed = crate::json::parse(content).ok()?;
+    parsed
+        .get("path")
+        .and_then(Value::as_string)
+        .and_then(|t| t.to_utf8().ok())
+}
+
 pub(crate) fn compact_transcript(messages: &mut [Value], context_budget: usize) -> usize {
     let total: usize = messages.iter().map(message_chars).sum();
-    let threshold = ((context_budget * 40) / 100).min(64_000);
+    let threshold = (context_budget * 70) / 100;
     if total <= threshold || messages.len() <= 8 {
         return 0;
     }
     let keep_tail = 6usize;
     let end = messages.len().saturating_sub(keep_tail);
+    let mut latest_read_by_path: BTreeMap<String, usize> = BTreeMap::new();
+    for (idx, msg) in messages.iter().enumerate() {
+        if let Some(path) = tool_read_path(msg) {
+            latest_read_by_path.insert(path, idx);
+        }
+    }
     let mut current = total;
     let mut compacted = 0usize;
-    for msg in messages.iter_mut().take(end).skip(2) {
+    for pass in 0..3 {
         if current <= threshold {
             break;
         }
-        if domain::is_text(msg.get("role"), "tool") {
-            let len = msg
-                .get("content")
-                .and_then(Value::as_string)
-                .map_or(0, |text| text.0.len());
-            if len <= 1200 {
-                continue;
-            }
-            let tool_name = msg
-                .get("name")
-                .and_then(Value::as_string)
-                .and_then(|t| t.to_utf8().ok())
-                .unwrap_or_else(|| "tool".to_owned());
-            let stub = Value::object(vec![
-                ("compacted", Value::Boolean(true)),
-                ("tool", Value::string(&tool_name)),
-                ("original_chars", Value::Number(len as f64)),
-                (
-                    "note",
-                    Value::string(
-                        "Earlier large tool output compacted to preserve context budget; call the tool again if exact content is needed.",
-                    ),
-                ),
-            ])
-            .json();
-            let stub_len = stub.encode_utf16().count();
-            if stub_len < len && domain::put(msg, "content", Value::string(&stub)).is_ok() {
-                current = current.saturating_sub(len - stub_len);
-                compacted += 1;
-            }
-        } else if domain::is_text(msg.get("role"), "assistant")
-            && let Some(calls) = msg.get("tool_calls").and_then(domain::items)
-        {
-            let mut updated_calls = calls.to_vec();
-            let mut changed = false;
-            for call in &mut updated_calls {
-                if let Some(func) = call.get("function")
-                    && let Some(args_text) = func.get("arguments").and_then(Value::as_string)
-                    && args_text.0.len() > 1200
+        if pass == 1 {
+            let tail_limit = messages.len().saturating_sub(2);
+            for msg in messages.iter_mut().take(tail_limit).skip(end) {
+                if current <= threshold {
+                    break;
+                }
+                if domain::is_text(msg.get("role"), "assistant")
+                    && let Some(calls) = msg.get("tool_calls").and_then(domain::items)
                 {
-                    let len = args_text.0.len();
-                    let name = func
-                        .get("name")
-                        .and_then(Value::as_string)
-                        .and_then(|t| t.to_utf8().ok())
-                        .unwrap_or_else(|| "tool".to_owned());
-                    let stub = Value::object(vec![
-                        ("compacted", Value::Boolean(true)),
-                        ("tool", Value::string(&name)),
-                        ("original_chars", Value::Number(len as f64)),
-                    ])
-                    .json();
-                    let stub_len = stub.encode_utf16().count();
-                    if stub_len < len {
-                        let mut new_func = func.clone();
-                        if domain::put(&mut new_func, "arguments", Value::string(&stub)).is_ok()
-                            && domain::put(call, "function", new_func).is_ok()
+                    let mut updated_calls = calls.to_vec();
+                    let mut changed = false;
+                    for call in &mut updated_calls {
+                        if let Some(func) = call.get("function")
+                            && let Some(args_text) =
+                                func.get("arguments").and_then(Value::as_string)
+                            && args_text.0.len() > 2000
                         {
-                            current = current.saturating_sub(len - stub_len);
-                            compacted += 1;
-                            changed = true;
+                            let len = args_text.0.len();
+                            let name = func
+                                .get("name")
+                                .and_then(Value::as_string)
+                                .and_then(|t| t.to_utf8().ok())
+                                .unwrap_or_else(|| "tool".to_owned());
+                            let stub = Value::object(vec![
+                                ("compacted", Value::Boolean(true)),
+                                ("tool", Value::string(&name)),
+                                ("original_chars", Value::Number(len as f64)),
+                            ])
+                            .json();
+                            let stub_len = stub.encode_utf16().count();
+                            if stub_len < len {
+                                let mut new_func = func.clone();
+                                if domain::put(&mut new_func, "arguments", Value::string(&stub))
+                                    .is_ok()
+                                    && domain::put(call, "function", new_func).is_ok()
+                                {
+                                    current = current.saturating_sub(len - stub_len);
+                                    compacted += 1;
+                                    changed = true;
+                                }
+                            }
                         }
+                    }
+                    if changed {
+                        let _ = domain::put(msg, "tool_calls", Value::Array(updated_calls));
                     }
                 }
             }
-            if changed {
-                let _ = domain::put(msg, "tool_calls", Value::Array(updated_calls));
+            continue;
+        }
+        for (idx, msg) in messages.iter_mut().enumerate().take(end).skip(2) {
+            if current <= threshold {
+                break;
+            }
+            if domain::is_text(msg.get("role"), "tool") {
+                if pass == 0
+                    && let Some(path) = tool_read_path(msg)
+                    && latest_read_by_path.get(&path) == Some(&idx)
+                {
+                    continue;
+                }
+                let len = msg
+                    .get("content")
+                    .and_then(Value::as_string)
+                    .map_or(0, |text| text.0.len());
+                if len <= 1200 {
+                    continue;
+                }
+                let tool_name = msg
+                    .get("name")
+                    .and_then(Value::as_string)
+                    .and_then(|t| t.to_utf8().ok())
+                    .unwrap_or_else(|| "tool".to_owned());
+                let stub = Value::object(vec![
+                    ("compacted", Value::Boolean(true)),
+                    ("tool", Value::string(&tool_name)),
+                    ("original_chars", Value::Number(len as f64)),
+                    (
+                        "note",
+                        Value::string(
+                            "Earlier large tool output compacted to preserve context budget; call the tool again if exact content is needed.",
+                        ),
+                    ),
+                ])
+                .json();
+                let stub_len = stub.encode_utf16().count();
+                if stub_len < len && domain::put(msg, "content", Value::string(&stub)).is_ok() {
+                    current = current.saturating_sub(len - stub_len);
+                    compacted += 1;
+                }
+            } else if domain::is_text(msg.get("role"), "assistant")
+                && let Some(calls) = msg.get("tool_calls").and_then(domain::items)
+            {
+                let mut updated_calls = calls.to_vec();
+                let mut changed = false;
+                for call in &mut updated_calls {
+                    if let Some(func) = call.get("function")
+                        && let Some(args_text) = func.get("arguments").and_then(Value::as_string)
+                        && args_text.0.len() > 1200
+                    {
+                        let len = args_text.0.len();
+                        let name = func
+                            .get("name")
+                            .and_then(Value::as_string)
+                            .and_then(|t| t.to_utf8().ok())
+                            .unwrap_or_else(|| "tool".to_owned());
+                        let stub = Value::object(vec![
+                            ("compacted", Value::Boolean(true)),
+                            ("tool", Value::string(&name)),
+                            ("original_chars", Value::Number(len as f64)),
+                        ])
+                        .json();
+                        let stub_len = stub.encode_utf16().count();
+                        if stub_len < len {
+                            let mut new_func = func.clone();
+                            if domain::put(&mut new_func, "arguments", Value::string(&stub)).is_ok()
+                                && domain::put(call, "function", new_func).is_ok()
+                            {
+                                current = current.saturating_sub(len - stub_len);
+                                compacted += 1;
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+                if changed {
+                    let _ = domain::put(msg, "tool_calls", Value::Array(updated_calls));
+                }
             }
         }
     }
