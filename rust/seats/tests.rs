@@ -2363,4 +2363,14 @@ fn pytest_missing_fixture_detector_distinguishes_plugin_errors_from_real_failure
         normal_fail
     ));
     assert!(tools::TS_IMPORT_HOOK.contains("(?:lib|dist|build)"));
+    assert!(tools::Boundary::is_node_ts_transform_limitation(
+        "SyntaxError: The requested module '../internal' does not provide an export named 'ImmerScope'"
+    ));
+    assert!(!tools::Boundary::is_node_ts_transform_limitation(
+        normal_fail
+    ));
+    let jest_tests =
+        crate::execution::policy::relevant_tests(&["__tests__/frozen-finalize.js".to_owned()])
+            .unwrap_or_default();
+    assert_eq!(jest_tests, vec!["__tests__/frozen-finalize.js".to_owned()]);
 }

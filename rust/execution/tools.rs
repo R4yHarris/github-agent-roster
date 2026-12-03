@@ -3641,9 +3641,33 @@ impl Boundary {
         };
         let proj_path = self.root.join(&test_proj);
         let proj_text = fs::read_to_string(&proj_path).unwrap_or_default();
-        let tfm = ["net10.0", "net8.0", "net9.0", "net6.0"]
+        let sdk_major = bytes_text(&version.stdout)
+            .ok()
+            .and_then(|s| {
+                s.trim()
+                    .split('.')
+                    .next()
+                    .and_then(|m| m.parse::<u32>().ok())
+            })
+            .unwrap_or(10);
+        let tfm = ["net10.0", "net9.0", "net8.0", "net6.0"]
             .into_iter()
-            .find(|candidate| proj_text.contains(candidate));
+            .find(|candidate| {
+                let cand_major = candidate
+                    .strip_prefix("net")
+                    .and_then(|rest| rest.split('.').next())
+                    .and_then(|m| m.parse::<u32>().ok())
+                    .unwrap_or(0);
+                cand_major <= sdk_major && proj_text.contains(candidate)
+            });
+        let needs_tfm_override = tfm.is_some()
+            && regex(r"net([0-9]+)\.0")?
+                .captures_iter(&proj_text)
+                .any(|cap| {
+                    cap.get(1)
+                        .and_then(|m| m.as_str().parse::<u32>().ok())
+                        .is_some_and(|maj| maj > sdk_major)
+                });
         let use_artifacts = !(proj_text.contains("bin\\$(") || proj_text.contains("bin/$("));
         let artifacts_dir = std::env::temp_dir().join(format!(
             "roster-dotnet-artifacts-{}",
@@ -3681,6 +3705,9 @@ impl Boundary {
                 })
                 .filter(|p| p.is_dir());
             let mut restore_args = vec!["restore".to_owned(), test_proj.clone()];
+            if needs_tfm_override && let Some(framework) = tfm {
+                restore_args.push(format!("-p:TargetFrameworks={framework}"));
+            }
             if use_artifacts {
                 restore_args.push(use_artifacts_arg.clone());
                 restore_args.push(artifacts_path_arg.clone());
@@ -3723,6 +3750,9 @@ impl Boundary {
         if let Some(framework) = tfm {
             args.push("-f".to_owned());
             args.push(framework.to_owned());
+            if needs_tfm_override {
+                args.push(format!("-p:TargetFrameworks={framework}"));
+            }
         }
         if !filters.is_empty() {
             let filter_expr = filters
@@ -3771,6 +3801,9 @@ impl Boundary {
                 if let Some(framework) = tfm {
                     unfiltered_args.push("-f".to_owned());
                     unfiltered_args.push(framework.to_owned());
+                    if needs_tfm_override {
+                        unfiltered_args.push(format!("-p:TargetFrameworks={framework}"));
+                    }
                 }
                 unfiltered_args.push("--logger".to_owned());
                 unfiltered_args.push(format!("trx;LogFileName={}", trx_path.display()));
@@ -4216,6 +4249,7 @@ impl Boundary {
         };
         let mut args = Vec::new();
         if ts_mode {
+            args.push("--experimental-transform-types".to_owned());
             args.push("--import".to_owned());
             args.push(TS_IMPORT_HOOK.to_owned());
         }
@@ -4225,14 +4259,15 @@ impl Boundary {
             jobs.to_string(),
             format!("--test-timeout={per_test_timeout}"),
         ]);
-        if !full
+        let scoped_tests = !full
             || (!tests.is_empty()
                 && (has_ts_tests
                     || self.root.join("test").is_dir()
+                    || self.root.join("__tests__").is_dir()
                     || self.root.join("src").join("test").is_dir()
-                    || available.len() > 20))
-        {
-            args.extend(tests);
+                    || available.len() > 20));
+        if scoped_tests {
+            args.extend(tests.iter().cloned());
         }
         let display_args = args
             .iter()
@@ -4246,7 +4281,7 @@ impl Boundary {
             .collect::<Vec<_>>()
             .join(" ");
         result.commands.push(format!("node {display_args}"));
-        result.output = self
+        let node_out = self
             .process(
                 &run_node,
                 &args,
@@ -4255,7 +4290,64 @@ impl Boundary {
                 4 * 1024 * 1024,
             )
             .await?;
+        if node_out.exit != 0 && ts_mode {
+            let combined = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&node_out.stdout),
+                String::from_utf8_lossy(&node_out.stderr)
+            );
+            if Self::is_node_ts_transform_limitation(&combined)
+                && let Some(vitest) = self.find_local_vitest()
+            {
+                let mut vargs = vec![
+                    vitest.display().to_string(),
+                    "run".to_owned(),
+                    "--no-file-parallelism".to_owned(),
+                    "--no-cache".to_owned(),
+                    "--reporter=tap-flat".to_owned(),
+                ];
+                if !tests.is_empty() {
+                    vargs.extend(tests.iter().cloned());
+                }
+                result
+                    .commands
+                    .push(format!("vitest run --no-cache {}", tests.join(" ")));
+                result.output = self
+                    .process(
+                        &run_node,
+                        &vargs,
+                        &environment,
+                        policy::FULL_TEST_TIMEOUT_MS,
+                        4 * 1024 * 1024,
+                    )
+                    .await?;
+                return Ok(result);
+            }
+        }
+        result.output = node_out;
         Ok(result)
+    }
+
+    pub(crate) fn is_node_ts_transform_limitation(output: &str) -> bool {
+        output.contains("ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX")
+            || output.contains("does not provide an export named")
+    }
+
+    fn find_local_vitest(&self) -> Option<PathBuf> {
+        let mut bases = vec![self.root.clone()];
+        if let Some(parent) = self.root.parent() {
+            bases.push(parent.to_path_buf());
+            if let Some(grand) = parent.parent() {
+                bases.push(grand.to_path_buf());
+            }
+        }
+        for base in bases {
+            let cand = base.join("node_modules").join("vitest").join("vitest.mjs");
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+        None
     }
 
     fn verification_requirements(

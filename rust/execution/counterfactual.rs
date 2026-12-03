@@ -227,6 +227,7 @@ pub(crate) async fn run_one(
                     break;
                 }
             }
+            args.push("--experimental-transform-types".to_owned());
             args.push("--import".to_owned());
             args.push(tools::TS_IMPORT_HOOK.to_owned());
         }
