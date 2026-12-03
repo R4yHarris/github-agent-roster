@@ -200,11 +200,33 @@ pub(crate) async fn run_one(
         } else {
             approval.timeout()
         };
-        let mut args = Vec::new();
-        if target.file.ends_with(".ts")
+        let ts_mode = target.file.ends_with(".ts")
             || target.file.ends_with(".mts")
             || target.file.ends_with(".cts")
-        {
+            || owner.root().join("tsconfig.json").is_file();
+        let run_node = if ts_mode {
+            tools::find_modern_node(node)
+        } else {
+            node.to_path_buf()
+        };
+        let mut args = Vec::new();
+        if ts_mode {
+            for cand in [
+                Some(owner.root().join("node_modules")),
+                owner
+                    .root()
+                    .parent()
+                    .and_then(Path::parent)
+                    .map(|p| p.join("node_modules")),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if cand.is_dir() {
+                    env.insert("ROSTER_NODE_MODULES".to_owned(), cand.display().to_string());
+                    break;
+                }
+            }
             args.push("--import".to_owned());
             args.push(tools::TS_IMPORT_HOOK.to_owned());
         }
@@ -217,7 +239,7 @@ pub(crate) async fn run_one(
         return owner
             .run(
                 directory,
-                node,
+                &run_node,
                 &args,
                 &env,
                 approval.timeout(),

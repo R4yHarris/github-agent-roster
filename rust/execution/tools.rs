@@ -119,7 +119,40 @@ fn environment_allowed(name: &str) -> bool {
     .contains(&name.to_ascii_lowercase().as_str())
 }
 
-pub(crate) const TS_IMPORT_HOOK: &str = r#"data:text/javascript,import{registerHooks}from"node:module";import*as T from"node:test";import*as A from"node:assert/strict";import{inspect}from"node:util";import*as F from"node:fs";import*as P from"node:path";import{fileURLToPath,pathToFileURL}from"node:url";const S=Symbol("m");const mk=f=>({[S]:f});const eq=(a,b,st)=>{if(b&&typeof b==="object"&&typeof b[S]==="function")return b[S](a);if(Object.is(a,b))return true;if(!a||!b||typeof a!=="object"||typeof b!=="object")return false;if(a instanceof RegExp&&b instanceof RegExp)return a.source===b.source&&a.flags===b.flags;if(a instanceof Date&&b instanceof Date)return Object.is(a.getTime(),b.getTime());if(Array.isArray(a)!==Array.isArray(b))return false;if(Array.isArray(a))return a.length===b.length&&a.every((v,i)=>eq(v,b[i],st));if(st&&Object.getPrototypeOf(a)!==Object.getPrototypeOf(b))return false;const ka=Object.keys(a),kb=Object.keys(b);const ea=st?ka:ka.filter(k=>a[k]!==undefined),eb=st?kb:kb.filter(k=>b[k]!==undefined);if(ea.length!==eb.length)return false;return eb.every(k=>Object.prototype.hasOwnProperty.call(a,k)&&eq(a[k],b[k],st));};const cmp=(a,b,st,neg)=>{const ok=eq(a,b,st);if(neg?ok:!ok)A.fail(`Expected ${inspect(a,{depth:6})} ${neg?"not ":""}to equal ${inspect(b,{depth:6})}`);};const m=(a,neg)=>({toBe:b=>neg?A.notStrictEqual(a,b):A.strictEqual(a,b),toEqual:b=>cmp(a,b,false,neg),toStrictEqual:b=>cmp(a,b,true,neg),toBeUndefined:()=>neg?A.notStrictEqual(a,undefined):A.strictEqual(a,undefined),toBeNull:()=>neg?A.notStrictEqual(a,null):A.strictEqual(a,null),toBeTruthy:()=>A.ok(neg?!a:Boolean(a)),toBeFalsy:()=>A.ok(neg?Boolean(a):!a),toBeNaN:()=>A.ok(neg?!Number.isNaN(a):Number.isNaN(a)),toBeGreaterThan:b=>A.ok(neg?!(a>b):a>b),toBeGreaterThanOrEqual:b=>A.ok(neg?!(a>=b):a>=b),toBeLessThan:b=>A.ok(neg?!(a<b):a<b),toBeLessThanOrEqual:b=>A.ok(neg?!(a<=b):a<=b),toBeCloseTo:(b,p=2)=>{const ok=Math.abs(a-b)<Math.pow(10,-p)/2;A.ok(neg?!ok:ok);},toBeInstanceOf:c=>A.ok(neg?!(a instanceof c):a instanceof c),toContain:b=>{const ok=typeof a==="string"?a.includes(b):Array.isArray(a)&&a.includes(b);A.ok(neg?!ok:ok);},toHaveLength:b=>neg?A.notStrictEqual(a.length,b):A.strictEqual(a.length,b),toMatch:b=>{const ok=b instanceof RegExp?b.test(String(a)):String(a).includes(String(b));A.ok(neg?!ok:ok);},toHaveProperty:(k,v)=>{const parts=Array.isArray(k)?k:String(k).split(".");let cur=a,has=true;for(const p of parts){if(cur!=null&&Object.prototype.hasOwnProperty.call(Object(cur),p))cur=cur[p];else{has=false;break;}}const ok=arguments.length>1?has&&eq(cur,v,false):has;A.ok(neg?!ok:ok);},toThrow:b=>neg?A.doesNotThrow(a,b):A.throws(a,b)});const expect=Object.assign(a=>Object.assign(m(a,false),{not:m(a,true)}),{any:c=>mk(v=>c===String?typeof v==="string"||v instanceof String:c===Number?typeof v==="number"||v instanceof Number:c===Boolean?typeof v==="boolean"||v instanceof Boolean:c===Function?typeof v==="function":c===Object?v!==null&&typeof v==="object":c===Symbol?typeof v==="symbol":c===BigInt?typeof v==="bigint":v instanceof c),anything:()=>mk(v=>v!==null&&v!==undefined),objectContaining:o=>mk(v=>v!==null&&typeof v==="object"&&Object.keys(o).every(k=>k in v&&eq(v[k],o[k],false))),arrayContaining:arr=>mk(v=>Array.isArray(v)&&arr.every(x=>v.some(y=>eq(y,x,false)))),stringContaining:s=>mk(v=>typeof v==="string"&&v.includes(s))});const RealDate=Date;let fakeNow=null;class FakeDate extends RealDate{constructor(...xs){if(xs.length===0&&fakeNow!==null)super(fakeNow);else super(...xs);}static now(){return fakeNow!==null?fakeNow:RealDate.now();}}const vi={fn:(impl)=>{const f=(...xs)=>{f.mock.calls.push(xs);return impl?impl(...xs):undefined;};f.mock={calls:[]};return f;},useFakeTimers:()=>{globalThis.Date=FakeDate;return vi;},useRealTimers:()=>{fakeNow=null;globalThis.Date=RealDate;return vi;},setSystemTime:d=>{fakeNow=d instanceof RealDate?d.getTime():typeof d==="number"?d:new RealDate(d).getTime();globalThis.Date=FakeDate;return vi;},clearAllMocks:()=>vi,restoreAllMocks:()=>{fakeNow=null;globalThis.Date=RealDate;return vi;}};const api={describe:T.describe,it:T.it,test:T.test,beforeEach:T.beforeEach,afterEach:T.afterEach,beforeAll:T.before,afterAll:T.after,expect,vi};globalThis.__rosterTestApi=api;if(!globalThis.describe)Object.assign(globalThis,api);let wsMap=null;const loadWs=start=>{if(wsMap)return wsMap;wsMap=new Map();let d=start;for(let i=0;i<10;i++){for(const sub of["pkgs","packages","libs"]){const base=P.join(d,sub);if(F.existsSync(base)&&F.statSync(base).isDirectory()){for(const ent of F.readdirSync(base)){const pj=P.join(base,ent,"package.json");if(F.existsSync(pj)){try{const pkg=JSON.parse(F.readFileSync(pj,"utf8"));if(pkg&&typeof pkg.name==="string")wsMap.set(pkg.name,{dir:P.join(base,ent),pkg});}catch{}}}}}const up=P.dirname(d);if(up===d)break;d=up;}return wsMap;};const pickExp=v=>typeof v==="string"?v:(v&&typeof v==="object"?pickExp(v.import||v.default||v.module||v.types):null);registerHooks({resolve(s,c,n){try{return n(s,c);}catch(e){if(s==="vitest"||s==="@jest/globals")return{shortCircuit:true,url:"data:text/javascript,export const{describe,it,test,beforeEach,afterEach,beforeAll,afterAll,expect,vi}=globalThis.__rosterTestApi;"};if(c.parentURL&&c.parentURL.startsWith("file:")){const xs=s.endsWith(".js")?[s.slice(0,-3)+".ts"]:(s.startsWith(".")&&!/\.[cm]?[jt]s$/.test(s)?[s+".ts",s+"/index.ts"]:[]);for(const x of xs){try{return n(x,c);}catch{}}if(!s.startsWith(".")&&!s.startsWith("/")&&!s.startsWith("node:")){const map=loadWs(P.dirname(fileURLToPath(c.parentURL)));for(const[name,info]of map){if(s===name||s.startsWith(name+"/")){const sub=s===name?".":"."+s.slice(name.length);let target=info.pkg.exports&&typeof info.pkg.exports==="object"?pickExp(info.pkg.exports[sub]):null;if(!target&&sub===".")target=info.pkg.module||info.pkg.main||"./src/index.ts";if(target){const full=P.resolve(info.dir,target);const cands=full.endsWith(".js")?[full.slice(0,-3)+".ts",full]:[full,full+".ts",P.join(full,"index.ts")];for(const f of cands){if(F.existsSync(f))return{shortCircuit:true,url:pathToFileURL(f).href};}}}}}}throw e;}}});"#;
+pub(crate) fn find_modern_node(fallback: &Path) -> PathBuf {
+    let text = fallback.to_string_lossy();
+    if text.contains("/v22.")
+        || text.contains("/v24.")
+        || text.contains("\\v22.")
+        || text.contains("\\v24.")
+    {
+        return fallback.to_path_buf();
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let nvm_dir = PathBuf::from(home)
+            .join(".nvm")
+            .join("versions")
+            .join("node");
+        if let Ok(entries) = fs::read_dir(&nvm_dir) {
+            let mut candidates = entries
+                .flatten()
+                .filter_map(|e| {
+                    let name = e.file_name().into_string().ok()?;
+                    (name.starts_with("v22.") || name.starts_with("v24."))
+                        .then(|| (name, e.path().join("bin").join("node")))
+                })
+                .filter(|(_, p)| p.is_file())
+                .collect::<Vec<_>>();
+            candidates.sort_by(|a, b| b.0.cmp(&a.0));
+            if let Some((_, modern)) = candidates.into_iter().next() {
+                return modern;
+            }
+        }
+    }
+    fallback.to_path_buf()
+}
+
+pub(crate) const TS_IMPORT_HOOK: &str = r#"data:text/javascript,import{registerHooks}from"node:module";import*as T from"node:test";import*as A from"node:assert/strict";import{inspect}from"node:util";import*as F from"node:fs";import*as P from"node:path";import{fileURLToPath,pathToFileURL}from"node:url";const S=Symbol("m");const mk=f=>({[S]:f});const eq=(a,b,st)=>{if(b&&typeof b==="object"&&typeof b[S]==="function")return b[S](a);if(Object.is(a,b))return true;if(!a||!b||typeof a!=="object"||typeof b!=="object")return false;if(a instanceof RegExp&&b instanceof RegExp)return a.source===b.source&&a.flags===b.flags;if(a instanceof Date&&b instanceof Date)return Object.is(a.getTime(),b.getTime());if(Array.isArray(a)!==Array.isArray(b))return false;if(Array.isArray(a))return a.length===b.length&&a.every((v,i)=>eq(v,b[i],st));if(st&&Object.getPrototypeOf(a)!==Object.getPrototypeOf(b))return false;const ka=Object.keys(a),kb=Object.keys(b);const ea=st?ka:ka.filter(k=>a[k]!==undefined),eb=st?kb:kb.filter(k=>b[k]!==undefined);if(ea.length!==eb.length)return false;return eb.every(k=>Object.prototype.hasOwnProperty.call(a,k)&&eq(a[k],b[k],st));};const cmp=(a,b,st,neg)=>{const ok=eq(a,b,st);if(neg?ok:!ok)A.fail(`Expected ${inspect(a,{depth:6})} ${neg?"not ":""}to equal ${inspect(b,{depth:6})}`);};const m=(a,neg)=>({toBe:b=>neg?A.notStrictEqual(a,b):A.strictEqual(a,b),toEqual:b=>cmp(a,b,false,neg),toStrictEqual:b=>cmp(a,b,true,neg),toBeUndefined:()=>neg?A.notStrictEqual(a,undefined):A.strictEqual(a,undefined),toBeNull:()=>neg?A.notStrictEqual(a,null):A.strictEqual(a,null),toBeTruthy:()=>A.ok(neg?!a:Boolean(a)),toBeFalsy:()=>A.ok(neg?Boolean(a):!a),toBeNaN:()=>A.ok(neg?!Number.isNaN(a):Number.isNaN(a)),toBeGreaterThan:b=>A.ok(neg?!(a>b):a>b),toBeGreaterThanOrEqual:b=>A.ok(neg?!(a>=b):a>=b),toBeLessThan:b=>A.ok(neg?!(a<b):a<b),toBeLessThanOrEqual:b=>A.ok(neg?!(a<=b):a<=b),toBeCloseTo:(b,p=2)=>{const ok=Math.abs(a-b)<Math.pow(10,-p)/2;A.ok(neg?!ok:ok);},toBeInstanceOf:c=>A.ok(neg?!(a instanceof c):a instanceof c),toContain:b=>{const ok=typeof a==="string"?a.includes(b):Array.isArray(a)&&a.includes(b);A.ok(neg?!ok:ok);},toHaveLength:b=>neg?A.notStrictEqual(a.length,b):A.strictEqual(a.length,b),toMatch:b=>{const ok=b instanceof RegExp?b.test(String(a)):String(a).includes(String(b));A.ok(neg?!ok:ok);},toHaveProperty:(k,v)=>{const parts=Array.isArray(k)?k:String(k).split(".");let cur=a,has=true;for(const p of parts){if(cur!=null&&Object.prototype.hasOwnProperty.call(Object(cur),p))cur=cur[p];else{has=false;break;}}const ok=arguments.length>1?has&&eq(cur,v,false):has;A.ok(neg?!ok:ok);},toThrow:b=>neg?A.doesNotThrow(a,b):A.throws(a,b)});const expect=Object.assign(a=>Object.assign(m(a,false),{not:m(a,true)}),{any:c=>mk(v=>c===String?typeof v==="string"||v instanceof String:c===Number?typeof v==="number"||v instanceof Number:c===Boolean?typeof v==="boolean"||v instanceof Boolean:c===Function?typeof v==="function":c===Object?v!==null&&typeof v==="object":c===Symbol?typeof v==="symbol":c===BigInt?typeof v==="bigint":v instanceof c),anything:()=>mk(v=>v!==null&&v!==undefined),objectContaining:o=>mk(v=>v!==null&&typeof v==="object"&&Object.keys(o).every(k=>k in v&&eq(v[k],o[k],false))),arrayContaining:arr=>mk(v=>Array.isArray(v)&&arr.every(x=>v.some(y=>eq(y,x,false)))),stringContaining:s=>mk(v=>typeof v==="string"&&v.includes(s))});const RealDate=Date;let fakeNow=null;class FakeDate extends RealDate{constructor(...xs){if(xs.length===0&&fakeNow!==null)super(fakeNow);else super(...xs);}static now(){return fakeNow!==null?fakeNow:RealDate.now();}}const vi={fn:(impl)=>{const f=(...xs)=>{f.mock.calls.push(xs);return impl?impl(...xs):undefined;};f.mock={calls:[]};return f;},useFakeTimers:()=>{globalThis.Date=FakeDate;return vi;},useRealTimers:()=>{fakeNow=null;globalThis.Date=RealDate;return vi;},setSystemTime:d=>{fakeNow=d instanceof RealDate?d.getTime():typeof d==="number"?d:new RealDate(d).getTime();globalThis.Date=FakeDate;return vi;},clearAllMocks:()=>vi,restoreAllMocks:()=>{fakeNow=null;globalThis.Date=RealDate;return vi;}};const api={describe:T.describe,it:T.it,test:T.test,beforeEach:T.beforeEach,afterEach:T.afterEach,beforeAll:T.before,afterAll:T.after,expect,vi};globalThis.__rosterTestApi=api;if(!globalThis.describe)Object.assign(globalThis,api);let wsMap=null;const loadWs=start=>{if(wsMap)return wsMap;wsMap=new Map();let d=start;for(let i=0;i<10;i++){for(const sub of["pkgs","packages","libs"]){const base=P.join(d,sub);if(F.existsSync(base)&&F.statSync(base).isDirectory()){for(const ent of F.readdirSync(base)){const pj=P.join(base,ent,"package.json");if(F.existsSync(pj)){try{const pkg=JSON.parse(F.readFileSync(pj,"utf8"));if(pkg&&typeof pkg.name==="string")wsMap.set(pkg.name,{dir:P.join(base,ent),pkg});}catch{}}}}}const up=P.dirname(d);if(up===d)break;d=up;}return wsMap;};const pickExp=v=>typeof v==="string"?v:(v&&typeof v==="object"?pickExp(v.import||v.default||v.module||v.types):null);registerHooks({resolve(s,c,n){try{return n(s,c);}catch(e){if(s==="vitest"||s==="@jest/globals")return{shortCircuit:true,url:"data:text/javascript,export const{describe,it,test,beforeEach,afterEach,beforeAll,afterAll,expect,vi}=globalThis.__rosterTestApi;"};if(c.parentURL&&c.parentURL.startsWith("file:")){const xs=s.endsWith(".js")?[s.slice(0,-3)+".ts"]:(s.startsWith(".")&&!/\.[cm]?[jt]s$/.test(s)?[s+".ts",s+"/index.ts"]:[]);for(const x of xs){try{return n(x,c);}catch{}}const bm=s.match(/^(.*\/)(?:lib|dist|build)\/([^/]+?)(?:\.(?:esm|cjs|mjs|umd|min))?\.[cm]?js$/);if(bm){const bd=P.resolve(P.dirname(fileURLToPath(c.parentURL)),bm[1]);for(const f of[P.join(bd,"src",bm[2]+".ts"),P.join(bd,"src",bm[2]+".mts"),P.join(bd,"src","index.ts"),P.join(bd,"src","index.mts")]){if(F.existsSync(f))return{shortCircuit:true,url:pathToFileURL(f).href};}}if(!s.startsWith(".")&&!s.startsWith("/")&&!s.startsWith("node:")){const map=loadWs(P.dirname(fileURLToPath(c.parentURL)));for(const[name,info]of map){if(s===name||s.startsWith(name+"/")){const sub=s===name?".":"."+s.slice(name.length);let target=info.pkg.exports&&typeof info.pkg.exports==="object"?pickExp(info.pkg.exports[sub]):null;if(!target&&sub===".")target=info.pkg.module||info.pkg.main||"./src/index.ts";if(target){const full=P.resolve(info.dir,target);const cands=full.endsWith(".js")?[full.slice(0,-3)+".ts",full]:[full,full+".ts",P.join(full,"index.ts")];for(const f of cands){if(F.existsSync(f))return{shortCircuit:true,url:pathToFileURL(f).href};}}}}const nm=process.env.ROSTER_NODE_MODULES;if(nm){try{return n(s,{...c,parentURL:pathToFileURL(P.join(nm,"_")).href});}catch{}}}}throw e;}}});"#;
 
 pub(crate) fn unverified_cleanup(failure: &process::Failure, descendants_possible: bool) -> bool {
     !failure.cleanup_complete
@@ -2710,7 +2743,15 @@ impl Boundary {
                     .ok_or_else(|| Error::type_error("Audit filenames must be Unicode"))?
                     .replace('\\', "/");
                 let first = file.split('/').next().unwrap_or("");
-                if [".git", "node_modules", "target", ".worktrees"].contains(&first)
+                if [
+                    ".git",
+                    "node_modules",
+                    "target",
+                    ".worktrees",
+                    ".venv",
+                    "venv",
+                ]
+                .contains(&first)
                     || file
                         .split('/')
                         .any(|part| matches!(part, "__pycache__" | ".pytest_cache"))
@@ -3094,8 +3135,30 @@ impl Boundary {
         Ok(node.clone())
     }
 
-    async fn python_checks(&self, scope: &[String]) -> Result<NodeChecks, Error> {
-        let python = if cfg!(windows) {
+    fn find_python(&self) -> PathBuf {
+        let mut bases = vec![self.root.clone()];
+        if let Some(parent) = self.root.parent() {
+            bases.push(parent.to_path_buf());
+            if let Some(grand) = parent.parent() {
+                bases.push(grand.to_path_buf());
+            }
+        }
+        let venv_rel = if cfg!(windows) {
+            ["Scripts/python.exe"]
+        } else {
+            ["bin/python3"]
+        };
+        for base in &bases {
+            for venv_dir in [".venv", "venv"] {
+                for rel in venv_rel {
+                    let cand = base.join(venv_dir).join(rel);
+                    if cand.is_file() {
+                        return cand;
+                    }
+                }
+            }
+        }
+        if cfg!(windows) {
             std::env::var_os("PATH")
                 .and_then(|paths| {
                     std::env::split_paths(&paths).find_map(|dir| {
@@ -3117,7 +3180,11 @@ impl Boundary {
                 .map(PathBuf::from)
                 .find(|candidate| candidate.is_file())
                 .unwrap_or_else(|| PathBuf::from("python3"))
-        };
+        }
+    }
+
+    async fn python_checks(&self, scope: &[String]) -> Result<NodeChecks, Error> {
+        let python = self.find_python();
         let pycache_prefix = std::env::temp_dir()
             .join("roster-pycache")
             .display()
@@ -3325,12 +3392,44 @@ impl Boundary {
                     )
                     .await?;
             } else {
-                let pytest_combined = format!(
+                let mut active_out = pytest_out;
+                let mut extra_pytest_flags: Vec<String> = Vec::new();
+                let mut pytest_combined = format!(
                     "{}\n{}",
-                    String::from_utf8_lossy(&pytest_out.stdout),
-                    String::from_utf8_lossy(&pytest_out.stderr)
+                    String::from_utf8_lossy(&active_out.stdout),
+                    String::from_utf8_lossy(&active_out.stderr)
                 );
-                if pytest_out.exit != 0 && Self::is_pytest_missing_fixture_only(&pytest_combined) {
+                if active_out.exit != 0 && Self::is_pytest_conftest_import_error(&pytest_combined) {
+                    let mut noconf_args = vec![
+                        "-B".to_owned(),
+                        "-m".to_owned(),
+                        "pytest".to_owned(),
+                        "-p".to_owned(),
+                        "no:cacheprovider".to_owned(),
+                        "--noconftest".to_owned(),
+                    ];
+                    noconf_args.extend(test_files.clone());
+                    result.commands.push(format!(
+                        "python3 -B -m pytest --noconftest {}",
+                        test_files.join(" ")
+                    ));
+                    active_out = self
+                        .process(
+                            &python,
+                            &noconf_args,
+                            &environment,
+                            policy::FULL_TEST_TIMEOUT_MS,
+                            4 * 1024 * 1024,
+                        )
+                        .await?;
+                    extra_pytest_flags.push("--noconftest".to_owned());
+                    pytest_combined = format!(
+                        "{}\n{}",
+                        String::from_utf8_lossy(&active_out.stdout),
+                        String::from_utf8_lossy(&active_out.stderr)
+                    );
+                }
+                if active_out.exit != 0 && Self::is_pytest_missing_fixture_only(&pytest_combined) {
                     let changed_tests = self.changed_python_tests(&test_files).await;
                     if !changed_tests.is_empty() {
                         let expr = changed_tests.join(" or ");
@@ -3341,11 +3440,17 @@ impl Boundary {
                             "-p".to_owned(),
                             "no:cacheprovider".to_owned(),
                         ];
+                        scoped_args.extend(extra_pytest_flags.iter().cloned());
                         scoped_args.extend(test_files.clone());
                         scoped_args.push("-k".to_owned());
                         scoped_args.push(expr.clone());
                         result.commands.push(format!(
-                            "python3 -B -m pytest {} -k \"{}\"",
+                            "python3 -B -m pytest {}{} -k \"{}\"",
+                            if extra_pytest_flags.is_empty() {
+                                ""
+                            } else {
+                                "--noconftest "
+                            },
                             test_files.join(" "),
                             expr
                         ));
@@ -3359,16 +3464,21 @@ impl Boundary {
                             )
                             .await?;
                     } else {
-                        result.output = pytest_out;
+                        result.output = active_out;
                     }
                 } else {
-                    result.output = pytest_out;
+                    result.output = active_out;
                 }
             }
         } else {
             result.output.stdout = b"python3 -m py_compile passed".to_vec();
         }
         Ok(result)
+    }
+
+    pub(crate) fn is_pytest_conftest_import_error(output: &str) -> bool {
+        output.contains("ImportError while loading conftest")
+            && output.contains("ModuleNotFoundError:")
     }
 
     pub(crate) fn is_pytest_missing_fixture_only(output: &str) -> bool {
@@ -4098,8 +4208,14 @@ impl Boundary {
         let has_ts_tests = tests
             .iter()
             .any(|file| file.ends_with(".ts") || file.ends_with(".mts") || file.ends_with(".cts"));
+        let ts_mode = has_ts_tests || has_ts_scope;
+        let run_node = if ts_mode {
+            find_modern_node(&node)
+        } else {
+            node.clone()
+        };
         let mut args = Vec::new();
-        if has_ts_tests {
+        if ts_mode {
             args.push("--import".to_owned());
             args.push(TS_IMPORT_HOOK.to_owned());
         }
@@ -4132,7 +4248,7 @@ impl Boundary {
         result.commands.push(format!("node {display_args}"));
         result.output = self
             .process(
-                &node,
+                &run_node,
                 &args,
                 &environment,
                 policy::FULL_TEST_TIMEOUT_MS,

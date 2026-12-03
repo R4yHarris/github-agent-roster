@@ -2355,4 +2355,12 @@ fn pytest_missing_fixture_detector_distinguishes_plugin_errors_from_real_failure
     assert!(!tools::Boundary::is_pytest_missing_fixture_only(
         normal_fail
     ));
+    let conftest_err = "ImportError while loading conftest '/repo/tests/conftest.py'.\nE   ModuleNotFoundError: No module named 'trio'";
+    assert!(tools::Boundary::is_pytest_conftest_import_error(
+        conftest_err
+    ));
+    assert!(!tools::Boundary::is_pytest_conftest_import_error(
+        normal_fail
+    ));
+    assert!(tools::TS_IMPORT_HOOK.contains("(?:lib|dist|build)"));
 }
