@@ -17,6 +17,7 @@ pub struct Options<'a> {
     pub prior_feedback: Option<&'a Text>,
     pub continuation: Option<&'a Text>,
     pub recording: Recording<'a>,
+    pub elapsed_ms: u64,
 }
 
 pub struct CoderResult {
@@ -602,15 +603,30 @@ pub(crate) fn extract_diagnostic_excerpt(output: &str) -> String {
     )
 }
 
+fn message_chars(msg: &Value) -> usize {
+    let content_len = msg
+        .get("content")
+        .and_then(Value::as_string)
+        .map_or(0, |text| text.0.len());
+    let calls_len = msg
+        .get("tool_calls")
+        .and_then(domain::items)
+        .map_or(0, |calls| {
+            calls
+                .iter()
+                .map(|call| {
+                    call.get("function")
+                        .and_then(|f| f.get("arguments"))
+                        .and_then(Value::as_string)
+                        .map_or(0, |text| text.0.len())
+                })
+                .sum()
+        });
+    content_len + calls_len
+}
+
 pub(crate) fn compact_transcript(messages: &mut [Value], context_budget: usize) -> usize {
-    let total: usize = messages
-        .iter()
-        .map(|msg| {
-            msg.get("content")
-                .and_then(Value::as_string)
-                .map_or(0, |text| text.0.len())
-        })
-        .sum();
+    let total: usize = messages.iter().map(message_chars).sum();
     let threshold = ((context_budget * 40) / 100).min(64_000);
     if total <= threshold || messages.len() <= 8 {
         return 0;
@@ -623,37 +639,74 @@ pub(crate) fn compact_transcript(messages: &mut [Value], context_budget: usize) 
         if current <= threshold {
             break;
         }
-        if !domain::is_text(msg.get("role"), "tool") {
-            continue;
-        }
-        let len = msg
-            .get("content")
-            .and_then(Value::as_string)
-            .map_or(0, |text| text.0.len());
-        if len <= 1200 {
-            continue;
-        }
-        let tool_name = msg
-            .get("name")
-            .and_then(Value::as_string)
-            .and_then(|t| t.to_utf8().ok())
-            .unwrap_or_else(|| "tool".to_owned());
-        let stub = Value::object(vec![
-            ("compacted", Value::Boolean(true)),
-            ("tool", Value::string(&tool_name)),
-            ("original_chars", Value::Number(len as f64)),
-            (
-                "note",
-                Value::string(
-                    "Earlier large tool output compacted to preserve context budget; call the tool again if exact content is needed.",
+        if domain::is_text(msg.get("role"), "tool") {
+            let len = msg
+                .get("content")
+                .and_then(Value::as_string)
+                .map_or(0, |text| text.0.len());
+            if len <= 1200 {
+                continue;
+            }
+            let tool_name = msg
+                .get("name")
+                .and_then(Value::as_string)
+                .and_then(|t| t.to_utf8().ok())
+                .unwrap_or_else(|| "tool".to_owned());
+            let stub = Value::object(vec![
+                ("compacted", Value::Boolean(true)),
+                ("tool", Value::string(&tool_name)),
+                ("original_chars", Value::Number(len as f64)),
+                (
+                    "note",
+                    Value::string(
+                        "Earlier large tool output compacted to preserve context budget; call the tool again if exact content is needed.",
+                    ),
                 ),
-            ),
-        ])
-        .json();
-        let stub_len = stub.encode_utf16().count();
-        if stub_len < len && domain::put(msg, "content", Value::string(&stub)).is_ok() {
-            current = current.saturating_sub(len - stub_len);
-            compacted += 1;
+            ])
+            .json();
+            let stub_len = stub.encode_utf16().count();
+            if stub_len < len && domain::put(msg, "content", Value::string(&stub)).is_ok() {
+                current = current.saturating_sub(len - stub_len);
+                compacted += 1;
+            }
+        } else if domain::is_text(msg.get("role"), "assistant")
+            && let Some(calls) = msg.get("tool_calls").and_then(domain::items)
+        {
+            let mut updated_calls = calls.to_vec();
+            let mut changed = false;
+            for call in &mut updated_calls {
+                if let Some(func) = call.get("function")
+                    && let Some(args_text) = func.get("arguments").and_then(Value::as_string)
+                    && args_text.0.len() > 1200
+                {
+                    let len = args_text.0.len();
+                    let name = func
+                        .get("name")
+                        .and_then(Value::as_string)
+                        .and_then(|t| t.to_utf8().ok())
+                        .unwrap_or_else(|| "tool".to_owned());
+                    let stub = Value::object(vec![
+                        ("compacted", Value::Boolean(true)),
+                        ("tool", Value::string(&name)),
+                        ("original_chars", Value::Number(len as f64)),
+                    ])
+                    .json();
+                    let stub_len = stub.encode_utf16().count();
+                    if stub_len < len {
+                        let mut new_func = func.clone();
+                        if domain::put(&mut new_func, "arguments", Value::string(&stub)).is_ok()
+                            && domain::put(call, "function", new_func).is_ok()
+                        {
+                            current = current.saturating_sub(len - stub_len);
+                            compacted += 1;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if changed {
+                let _ = domain::put(msg, "tool_calls", Value::Array(updated_calls));
+            }
         }
     }
     compacted
@@ -1175,7 +1228,9 @@ impl<T: Transport, O: Observer> Driver<'_, T, O> {
             compact_transcript(&mut messages, context_budget);
             if !wrap_up_sent
                 && let Some(limit_ms) = task_timeout_ms
-                && coder_started.elapsed().as_millis() >= u128::from((limit_ms * 65) / 100)
+                && u128::from(options.elapsed_ms)
+                    .saturating_add(coder_started.elapsed().as_millis())
+                    >= u128::from((limit_ms * 65) / 100)
             {
                 wrap_up_sent = true;
                 messages.push(message(

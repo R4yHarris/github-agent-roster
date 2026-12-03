@@ -1627,6 +1627,7 @@ impl<T: Transport, O: Observer> Driver<'_, T, O> {
                         initial_baseline: Some(&baseline),
                         capsule: capsule.as_ref(),
                         continuation: guidance.as_ref(),
+                        elapsed_ms: u64::from(budget.elapsed_ms().unwrap_or(0)),
                         ..coder::Options::default()
                     },
                 )).await;

@@ -499,6 +499,51 @@ fn normalized(source: &Text) -> Result<String, Error> {
         .to_owned())
 }
 
+fn normalized_unwrapped(source: &Text) -> Result<String, Error> {
+    let raw = source.to_utf8()?;
+    let stripped = raw
+        .lines()
+        .map(|line| {
+            let trimmed = line.trim_start();
+            trimmed
+                .strip_prefix("+ ")
+                .or_else(|| trimmed.strip_prefix("- "))
+                .or_else(|| {
+                    trimmed
+                        .strip_prefix('+')
+                        .filter(|rest| !rest.starts_with('+'))
+                })
+                .unwrap_or(line)
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+        .replace('`', "");
+    Ok(execution::regex(r"\s+")?
+        .replace_all(&stripped, " ")
+        .trim()
+        .to_owned())
+}
+
+pub(crate) fn contains_grounded(haystack: &Text, needle: &Text) -> Result<bool, Error> {
+    let norm_needle = normalized(needle)?;
+    if norm_needle.is_empty() {
+        return Ok(false);
+    }
+    if normalized(haystack)?.contains(&norm_needle) {
+        return Ok(true);
+    }
+    let unwrapped_needle = normalized_unwrapped(needle)?;
+    if unwrapped_needle
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .count()
+        < 8
+    {
+        return Ok(false);
+    }
+    Ok(normalized_unwrapped(haystack)?.contains(&unwrapped_needle))
+}
+
 fn grounded_audit(
     content: &Text,
     ask: &Text,
@@ -636,7 +681,7 @@ fn grounded_audit(
             execution::required(ground, "obligation")?,
             "Audit obligation must be text",
         )?;
-        if !normalized(ask)?.contains(&normalized(&obligation)?) {
+        if !contains_grounded(ask, &obligation)? {
             if is_html_only_audit {
                 return pass_fallback();
             }
@@ -663,7 +708,7 @@ fn grounded_audit(
                     execution::required(ground, "excerpt")?,
                     "Audit excerpt must be text",
                 )?;
-                if !normalized(source)?.contains(&normalized(&excerpt)?) {
+                if !contains_grounded(source, &excerpt)? {
                     if is_html_only_audit {
                         return pass_fallback();
                     }
@@ -1634,17 +1679,11 @@ impl<T: Transport, O: Observer> Driver<'_, T, O> {
         }) {
             Ok(a) => a,
             Err(first_err) => {
-                if first_err
-                    .message
-                    .contains("not stated by the authoritative")
-                    || first_err.message.contains("excerpt")
-                    || first_err.message.contains("unobserved")
-                    || first_err.code == Some("ROSTER_TOOL_FREE_AUTHORITY")
-                {
+                if first_err.code == Some("ROSTER_TOOL_FREE_AUTHORITY") {
                     return Err(first_err);
                 }
                 let retry_prompt = format!(
-                    "Invalid Original Ask audit JSON ({}). Remember: requirements already present in the complete delivered files on disk count as satisfied even if unchanged in the diff. If the delivered files on disk satisfy the Original Ask, return ONLY: {{\"verdict\":\"pass\",\"reasons\":[],\"security_notes\":[],\"checks\":[{{\"id\":1,\"met\":true,\"evidence\":\"Delivered files satisfy the Original Ask.\"}}]}}. Only return verdict \"fail\" if a requested deliverable is genuinely missing from the complete delivered files, with one exact grounds entry {{\"obligation\":\"...\",\"file\":\"...\",\"excerpt\":\"...\",\"reason\":\"...\"}} per reason.",
+                    "Invalid Original Ask audit response ({}). Copy every negative ground's `obligation` verbatim from `## Original Ask` and every `excerpt` verbatim from `## Exact delivered sources` (no paraphrasing, no invented lines, no diff prefixes). Requirements already satisfied in the complete delivered files on disk count as met even if unchanged in the diff. If the delivered files satisfy the Original Ask, return ONLY: {{\"verdict\":\"pass\",\"reasons\":[],\"security_notes\":[],\"checks\":[{{\"id\":1,\"met\":true,\"evidence\":\"Delivered files satisfy the Original Ask.\"}}]}}. Only return verdict \"fail\" for a genuine violation with exact verbatim grounds.",
                     first_err.message
                 );
                 let retry_req = apply_reviewer_json_guard(request(
