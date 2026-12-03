@@ -117,7 +117,7 @@ impl Budget {
         self.timings.clone()
     }
 
-    fn elapsed_ms(&self) -> Option<u32> {
+    pub(super) fn elapsed_ms(&self) -> Option<u32> {
         u32::try_from(self.started.elapsed().as_millis()).ok()
     }
 

@@ -1829,6 +1829,7 @@ async fn invented_original_ask_obligations_or_source_excerpts_are_not_accepted_a
                     write("docs/guide.md", "# Guide\n\nDelivered guide.\n"),
                 )]),
                 summary(),
+                review_packet(audit.clone()),
                 review_packet(audit),
             ]);
             let mut events = Events::default();
@@ -1860,7 +1861,7 @@ async fn invented_original_ask_obligations_or_source_excerpts_are_not_accepted_a
                     "excerpt"
                 }
             )));
-            assert_eq!(transport.requests.len(), 3);
+            assert_eq!(transport.requests.len(), 4);
             assert!(!fixture.read("REVIEW.md")?.contains("Verdict: pass"));
             Ok(())
         }
@@ -2093,6 +2094,27 @@ fn compact_transcript_folds_aged_large_tool_outputs_while_keeping_recent_turns_v
             ("name", Value::string("run_test")),
             ("content", Value::string(&"b".repeat(8000))),
         ]),
+        Value::object(vec![
+            ("role", Value::string("assistant")),
+            ("content", Value::string("")),
+            (
+                "tool_calls",
+                Value::Array(vec![Value::object(vec![
+                    ("id", Value::string("call_1")),
+                    ("type", Value::string("function")),
+                    (
+                        "function",
+                        Value::object(vec![
+                            ("name", Value::string("write_file")),
+                            (
+                                "arguments",
+                                Value::string(&format!("{{\"content\":\"{}\"}}", "x".repeat(6000))),
+                            ),
+                        ]),
+                    ),
+                ])]),
+            ),
+        ]),
     ];
     for idx in 0..6 {
         messages.push(Value::object(vec![
@@ -2105,7 +2127,7 @@ fn compact_transcript_folds_aged_large_tool_outputs_while_keeping_recent_turns_v
         ]));
     }
     let folded = coder::compact_transcript(&mut messages, 12_000);
-    assert_eq!(folded, 2);
+    assert_eq!(folded, 3);
     assert!(
         messages[2]
             .get("content")
@@ -2114,7 +2136,18 @@ fn compact_transcript_folds_aged_large_tool_outputs_while_keeping_recent_turns_v
             .is_some_and(|s| s.contains("\"compacted\":true") && s.contains("read_file"))
     );
     assert!(
-        messages[9]
+        messages[4]
+            .get("tool_calls")
+            .and_then(domain::items)
+            .and_then(|c| c.first())
+            .and_then(|c| c.get("function"))
+            .and_then(|f| f.get("arguments"))
+            .and_then(Value::as_string)
+            .and_then(|t| t.to_utf8().ok())
+            .is_some_and(|s| s.contains("\"compacted\":true") && s.contains("write_file"))
+    );
+    assert!(
+        messages[10]
             .get("content")
             .and_then(Value::as_string)
             .and_then(|t| t.to_utf8().ok())
@@ -2188,5 +2221,31 @@ fn planner_description_normalization_deduplicates_and_caps_soft_design_prose_lis
         .and_then(domain::items)
         .map_or(0, <[Value]>::len);
     assert_eq!(capped, 16);
+    Ok(())
+}
+
+#[test]
+fn grounded_audit_matching_handles_backticks_and_diff_prefixes_while_rejecting_invented_text()
+-> Result<(), Error> {
+    let ask = Text::from(
+        "Update `XML.unescape` and `XMLTokener.unescapeEntity` so `XML.toJSONObject(XML.toString(obj))` round-trips.",
+    );
+    assert!(reviewer::contains_grounded(
+        &ask,
+        &Text::from("XML.unescape and XMLTokener.unescapeEntity")
+    )?);
+    assert!(!reviewer::contains_grounded(
+        &ask,
+        &Text::from("Deploy an unrequested external system")
+    )?);
+    let source = Text::from("    if (codePoint == 0x0c) {\n        return true;\n    }\n");
+    assert!(reviewer::contains_grounded(
+        &source,
+        &Text::from("+ if (codePoint == 0x0c) {\n+ return true;")
+    )?);
+    assert!(!reviewer::contains_grounded(
+        &source,
+        &Text::from("Invented absent source text")
+    )?);
     Ok(())
 }
