@@ -1851,17 +1851,26 @@ impl<T: Transport, O: Observer> Driver<'_, T, O> {
             turn += 1;
             self.check()?;
             let completion = loop {
-                match self
-                    .complete(
-                        &mut chat,
-                        &request(
-                            &messages,
-                            boundary.as_ref().map(|_| tools::definitions(false)),
-                        ),
-                        &assignment.task,
-                    )
-                    .await
+                let mut req = request(
+                    &messages,
+                    boundary.as_ref().map(|_| tools::definitions(false)),
+                );
+                if crate::llm::reasoning::uses_deepseek_reasoning(
+                    config.get("llm").unwrap_or(&Value::Null),
+                )
+                .unwrap_or(false)
+                    && boundary
+                        .as_ref()
+                        .is_some_and(|b| !b.writer.root().join("rust").join("shell.rs").is_file())
                 {
+                    let _ = domain::put(&mut req, "reasoning_effort", Value::string("none"));
+                    let _ = domain::put(
+                        &mut req,
+                        "chat_template_kwargs",
+                        Value::object(vec![("thinking", Value::Boolean(false))]),
+                    );
+                }
+                match self.complete(&mut chat, &req, &assignment.task).await {
                     Ok(completion) => break completion,
                     Err(failure) => {
                         if timeout_used

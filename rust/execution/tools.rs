@@ -3992,7 +3992,18 @@ impl Boundary {
         {
             args.extend(tests);
         }
-        result.commands.push(format!("node {}", args.join(" ")));
+        let display_args = args
+            .iter()
+            .map(|arg| {
+                if arg == TS_IMPORT_HOOK {
+                    "<roster-ts-hook>"
+                } else {
+                    arg.as_str()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        result.commands.push(format!("node {display_args}"));
         result.output = self
             .process(
                 &node,
