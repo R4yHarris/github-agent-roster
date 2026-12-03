@@ -2373,4 +2373,8 @@ fn pytest_missing_fixture_detector_distinguishes_plugin_errors_from_real_failure
         crate::execution::policy::relevant_tests(&["__tests__/frozen-finalize.js".to_owned()])
             .unwrap_or_default();
     assert_eq!(jest_tests, vec!["__tests__/frozen-finalize.js".to_owned()]);
+    assert!(tools::Boundary::is_missing_bdd_globals(
+        "ReferenceError: describe is not defined"
+    ));
+    assert!(!tools::Boundary::is_missing_bdd_globals(normal_fail));
 }
