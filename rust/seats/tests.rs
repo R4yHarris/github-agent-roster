@@ -2071,3 +2071,122 @@ async fn private_receipt_rechecks_same_byte_artifact_identity_not_only_model_jso
     .await;
     locks::finish(result, boundary.close().await)
 }
+
+#[test]
+fn compact_transcript_folds_aged_large_tool_outputs_while_keeping_recent_turns_verbatim() {
+    let mut messages = vec![
+        Value::object(vec![
+            ("role", Value::string("system")),
+            ("content", Value::string("system prompt")),
+        ]),
+        Value::object(vec![
+            ("role", Value::string("user")),
+            ("content", Value::string("task prompt")),
+        ]),
+        Value::object(vec![
+            ("role", Value::string("tool")),
+            ("name", Value::string("read_file")),
+            ("content", Value::string(&"a".repeat(8000))),
+        ]),
+        Value::object(vec![
+            ("role", Value::string("tool")),
+            ("name", Value::string("run_test")),
+            ("content", Value::string(&"b".repeat(8000))),
+        ]),
+    ];
+    for idx in 0..6 {
+        messages.push(Value::object(vec![
+            ("role", Value::string("tool")),
+            ("name", Value::string("read_file")),
+            (
+                "content",
+                Value::string(&format!("recent-{idx}-{}", "c".repeat(1500))),
+            ),
+        ]));
+    }
+    let folded = coder::compact_transcript(&mut messages, 12_000);
+    assert_eq!(folded, 2);
+    assert!(
+        messages[2]
+            .get("content")
+            .and_then(Value::as_string)
+            .and_then(|t| t.to_utf8().ok())
+            .is_some_and(|s| s.contains("\"compacted\":true") && s.contains("read_file"))
+    );
+    assert!(
+        messages[9]
+            .get("content")
+            .and_then(Value::as_string)
+            .and_then(|t| t.to_utf8().ok())
+            .is_some_and(|s| s.starts_with("recent-5-") && !s.contains("\"compacted\":true"))
+    );
+}
+
+#[test]
+fn infrastructure_failure_classifier_and_diagnostic_extractor_separate_env_errors_from_assertions()
+{
+    assert_eq!(
+        coder::classify_infrastructure_failure("error NETSDK1045: The current .NET SDK"),
+        Some("dotnet SDK mismatch")
+    );
+    assert_eq!(
+        coder::classify_infrastructure_failure("PluginResolutionException: offline"),
+        Some("Maven plugin/dependency resolution")
+    );
+    assert_eq!(
+        coder::classify_infrastructure_failure("ModuleNotFoundError: No module named 'foo'"),
+        Some("missing Python module")
+    );
+    assert_eq!(
+        coder::classify_infrastructure_failure(
+            "AssertionError: expected 1 to equal 2\nTests run: 5, Failures: 1"
+        ),
+        None
+    );
+    let noisy = format!(
+        "error[E0308]: mismatched types\n{}\ntest result: FAILED. 0 passed; 1 failed;",
+        "noise line\n".repeat(400)
+    );
+    let excerpt = coder::extract_diagnostic_excerpt(&noisy);
+    assert!(excerpt.contains("error[E0308]: mismatched types"));
+    assert!(excerpt.contains("test result: FAILED"));
+}
+
+#[test]
+fn planner_description_normalization_deduplicates_and_caps_soft_design_prose_lists()
+-> Result<(), Error> {
+    let mut edge_cases = Vec::new();
+    for idx in 0..20 {
+        edge_cases.push(Value::string(&format!("case-{idx}")));
+    }
+    edge_cases.push(Value::string("case-0"));
+    let input = Value::object(vec![
+        ("title", Value::string("Normalize design prose")),
+        (
+            "acceptance_checks",
+            Value::Array(vec![Value::string("tests pass")]),
+        ),
+        (
+            "files_allowed",
+            Value::Array(vec![Value::string("src/index.ts")]),
+        ),
+        (
+            "design",
+            Value::object(vec![
+                ("extend", Value::Array(Vec::new())),
+                ("new_exports", Value::Array(Vec::new())),
+                ("outline", Value::Array(vec![Value::string("step 1")])),
+                ("edge_cases", Value::Array(edge_cases)),
+                ("out_of_scope", Value::Array(Vec::new())),
+            ]),
+        ),
+    ]);
+    let normalized = crate::planning::artifacts::normalize_description(&input)?;
+    let capped = normalized
+        .get("design")
+        .and_then(|d| d.get("edge_cases"))
+        .and_then(domain::items)
+        .map_or(0, <[Value]>::len);
+    assert_eq!(capped, 16);
+    Ok(())
+}

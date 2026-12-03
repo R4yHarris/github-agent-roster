@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -518,6 +519,38 @@ pub fn normalize_description(input: &Value) -> Result<Value, Error> {
                             continue;
                         }
                     }
+                }
+            }
+            if field == "design" {
+                if let Value::Object(entries) = entry {
+                    let mut normalized = Value::Object(entries.clone());
+                    for (sub, limit) in [
+                        ("outline", 16usize),
+                        ("edge_cases", 16),
+                        ("out_of_scope", 12),
+                    ] {
+                        if let Some(sub_val) = entry.get(sub)
+                            && let Some(raw_items) = domain::items(sub_val)
+                            && raw_items.iter().all(|v| v.as_string().is_some())
+                        {
+                            let mut seen = BTreeSet::new();
+                            let mut cleaned = Vec::new();
+                            for item in raw_items {
+                                if let Some(t) = item.as_string() {
+                                    let s = trim(&encode(t).replace(['\r', '\n'], " ")).to_owned();
+                                    if !s.is_empty() && seen.insert(s.clone()) {
+                                        cleaned.push(s);
+                                    }
+                                }
+                            }
+                            if cleaned.len() > limit {
+                                cleaned.truncate(limit);
+                            }
+                            domain::put(&mut normalized, sub, strings(&cleaned))?;
+                        }
+                    }
+                    domain::put(&mut result, field, normalized)?;
+                    continue;
                 }
             }
             domain::put(&mut result, field, entry.clone())?;
