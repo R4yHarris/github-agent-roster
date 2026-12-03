@@ -1289,6 +1289,7 @@ impl<T: Transport, O: Observer> Driver<'_, T, O> {
         .filter(|ms| *ms >= 60_000);
         let coder_started = std::time::Instant::now();
         let mut wrap_up_sent = false;
+        let mut hard_wrap_up_sent = false;
         let mut edit_epoch: u64 = 0;
         let mut recent_reads: BTreeMap<String, (u64, usize)> = BTreeMap::new();
         boundary.require_git().await?;
@@ -1305,17 +1306,30 @@ impl<T: Transport, O: Observer> Driver<'_, T, O> {
                 .ok_or_else(|| execution::denied("Current coder context artifact is missing"))?
                 .require_current(boundary, false)?;
             compact_transcript(&mut messages, context_budget);
+            let elapsed_total_ms =
+                u128::from(options.elapsed_ms).saturating_add(coder_started.elapsed().as_millis());
             if !wrap_up_sent
                 && let Some(limit_ms) = task_timeout_ms
-                && u128::from(options.elapsed_ms)
-                    .saturating_add(coder_started.elapsed().as_millis())
-                    >= u128::from((limit_ms * 65) / 100)
+                && elapsed_total_ms >= u128::from((limit_ms * 65) / 100)
             {
                 wrap_up_sent = true;
                 messages.push(message(
                     "user",
                     Text::from(
                         "Time budget notice: 65% of the task wall-clock budget has elapsed; reserve the remaining budget for finalization and independent review. Finish any remaining edit now, run matching tests once, update every checklist item with current evidence, and emit your concise final summary.",
+                    ),
+                ));
+            }
+            if !hard_wrap_up_sent
+                && let Some(limit_ms) = task_timeout_ms
+                && elapsed_total_ms >= u128::from((limit_ms * 80) / 100)
+                && !boundary.written_files().is_empty()
+            {
+                hard_wrap_up_sent = true;
+                messages.push(message(
+                    "user",
+                    Text::from(
+                        "Final time notice: 80% of wall-clock budget has elapsed and Reviewer needs the remaining 20%. Stop exploring immediately, run run_test once if tests are not yet passing on current edits, and emit your final summary right now.",
                     ),
                 ));
             }
@@ -1957,10 +1971,11 @@ impl<T: Transport, O: Observer> Driver<'_, T, O> {
                                 || error.code == Some("ENOENT")
                                 || (["read_file", "list_dir", "glob_files", "search_text"]
                                     .contains(&call.name.as_str())
-                                    && error.name == "ToolAccessError"
-                                    && error.message.contains(
-                                        "secrets, Git metadata, policy, workflows, contracts, or debug logs",
-                                    )) =>
+                                    && (error.name == "OutsideWorktreeError"
+                                        || (error.name == "ToolAccessError"
+                                            && error.message.contains(
+                                                "secrets, Git metadata, policy, workflows, contracts, or debug logs",
+                                            )))) =>
                         {
                             if error.message.contains("Scope expansion limit")
                                 || error

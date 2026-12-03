@@ -2377,4 +2377,9 @@ fn pytest_missing_fixture_detector_distinguishes_plugin_errors_from_real_failure
         "ReferenceError: describe is not defined"
     ));
     assert!(!tools::Boundary::is_missing_bdd_globals(normal_fail));
+    let noisy_hook =
+        b"location: 'data:text/javascript,import{registerHooks}from\"node:module\";xyz:1:42'\n";
+    let scrubbed = tools::Boundary::scrub_ts_hook_output(noisy_hook);
+    assert_eq!(scrubbed, b"location: '<roster-ts-hook>'\n");
+    assert!(tools::TS_IMPORT_HOOK.contains("f.mock.contexts.push(this)"));
 }
