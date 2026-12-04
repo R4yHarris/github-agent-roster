@@ -2417,4 +2417,55 @@ fn pytest_missing_fixture_detector_distinguishes_plugin_errors_from_real_failure
     let sig = coder::failure_signature(1, "noise\nerror[E0308]: mismatched types\nmore");
     assert_eq!(sig.0, 1);
     assert!(sig.1.contains("error[E0308]: mismatched types"));
+    assert_eq!(
+        tools::Boundary::cargo_executed_test_count("running 18 tests\n...\nrunning 0 tests\n"),
+        18
+    );
+    assert_eq!(
+        tools::Boundary::cargo_executed_test_count("running 1 test\n"),
+        1
+    );
+    assert_eq!(
+        tools::Boundary::cargo_executed_test_count("running 0 tests\nrunning 0 tests\n"),
+        0
+    );
+    assert!(tools::Boundary::is_pytest_unbuilt_c_extension_errors(
+        "E   ModuleNotFoundError: No module named 'multidict._multidict'\n====== 158 passed, 158 errors in 1.86s ======"
+    ));
+    assert!(tools::Boundary::is_pytest_unbuilt_c_extension_errors(
+        "E   ModuleNotFoundError: No module named 'multidict._multidict'\n====== 1 failed, 157 passed, 158 errors in 1.86s ======"
+    ));
+    assert!(!tools::Boundary::is_pytest_unbuilt_c_extension_errors(
+        "E   ModuleNotFoundError: No module named 'requests'\n====== 0 passed, 2 errors in 0.12s ======"
+    ));
+}
+
+#[test]
+fn detect_cargo_features_finds_parent_module_cfg_feature_gate() -> Result<(), Error> {
+    let dir = std::env::temp_dir().join(format!(
+        "roster-cargo-feature-detect-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    let src_ext = dir.join("src").join("external");
+    fs::create_dir_all(&src_ext).map_err(io)?;
+    fs::write(
+        dir.join("Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n\n[features]\ndefault = [\"std\"]\nstd = []\nserde = [\"dep:serde_core\"]\n",
+    )
+    .map_err(io)?;
+    fs::write(
+        dir.join("src").join("external.rs"),
+        "#[cfg(feature = \"serde\")]\npub(crate) mod serde_support;\n",
+    )
+    .map_err(io)?;
+    fs::write(src_ext.join("serde_support.rs"), "pub fn ok() {}\n").map_err(io)?;
+    let detected = tools::Boundary::detect_cargo_features_for_files(
+        &dir,
+        None,
+        &["src/external/serde_support.rs".to_owned()],
+    );
+    let _ = fs::remove_dir_all(&dir);
+    assert_eq!(detected, vec!["serde".to_owned()]);
+    Ok(())
 }
