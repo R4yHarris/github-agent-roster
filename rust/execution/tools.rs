@@ -3399,6 +3399,38 @@ impl Boundary {
                     String::from_utf8_lossy(&active_out.stdout),
                     String::from_utf8_lossy(&active_out.stderr)
                 );
+                if active_out.exit != 0 && Self::is_pytest_addopts_plugin_error(&pytest_combined) {
+                    let mut noadd_args = vec![
+                        "-B".to_owned(),
+                        "-m".to_owned(),
+                        "pytest".to_owned(),
+                        "-p".to_owned(),
+                        "no:cacheprovider".to_owned(),
+                        "-o".to_owned(),
+                        "addopts=".to_owned(),
+                    ];
+                    noadd_args.extend(test_files.clone());
+                    result.commands.push(format!(
+                        "python3 -B -m pytest -o addopts= {}",
+                        test_files.join(" ")
+                    ));
+                    active_out = self
+                        .process(
+                            &python,
+                            &noadd_args,
+                            &environment,
+                            policy::FULL_TEST_TIMEOUT_MS,
+                            4 * 1024 * 1024,
+                        )
+                        .await?;
+                    extra_pytest_flags.push("-o".to_owned());
+                    extra_pytest_flags.push("addopts=".to_owned());
+                    pytest_combined = format!(
+                        "{}\n{}",
+                        String::from_utf8_lossy(&active_out.stdout),
+                        String::from_utf8_lossy(&active_out.stderr)
+                    );
+                }
                 if active_out.exit != 0 && Self::is_pytest_conftest_import_error(&pytest_combined) {
                     let mut noconf_args = vec![
                         "-B".to_owned(),
@@ -3406,8 +3438,9 @@ impl Boundary {
                         "pytest".to_owned(),
                         "-p".to_owned(),
                         "no:cacheprovider".to_owned(),
-                        "--noconftest".to_owned(),
                     ];
+                    noconf_args.extend(extra_pytest_flags.iter().cloned());
+                    noconf_args.push("--noconftest".to_owned());
                     noconf_args.extend(test_files.clone());
                     result.commands.push(format!(
                         "python3 -B -m pytest --noconftest {}",
@@ -3474,6 +3507,14 @@ impl Boundary {
             result.output.stdout = b"python3 -m py_compile passed".to_vec();
         }
         Ok(result)
+    }
+
+    pub(crate) fn is_pytest_addopts_plugin_error(output: &str) -> bool {
+        output.contains("Error importing plugin \"")
+            || (output.contains("unrecognized arguments:")
+                && (output.contains("--cov")
+                    || output.contains("--numprocesses")
+                    || output.contains(" -n")))
     }
 
     pub(crate) fn is_pytest_conftest_import_error(output: &str) -> bool {
@@ -3642,6 +3683,19 @@ impl Boundary {
         };
         let proj_path = self.root.join(&test_proj);
         let proj_text = fs::read_to_string(&proj_path).unwrap_or_default();
+        let mut props_text = proj_text.clone();
+        let mut scan_dir = proj_path.parent();
+        while let Some(dir) = scan_dir {
+            if !dir.starts_with(&self.root) {
+                break;
+            }
+            let props = dir.join("Directory.Build.props");
+            if let Ok(content) = fs::read_to_string(&props) {
+                props_text.push('\n');
+                props_text.push_str(&content);
+            }
+            scan_dir = dir.parent();
+        }
         let sdk_major = bytes_text(&version.stdout)
             .ok()
             .and_then(|s| {
@@ -3659,11 +3713,11 @@ impl Boundary {
                     .and_then(|rest| rest.split('.').next())
                     .and_then(|m| m.parse::<u32>().ok())
                     .unwrap_or(0);
-                cand_major <= sdk_major && proj_text.contains(candidate)
+                cand_major <= sdk_major && props_text.contains(candidate)
             });
         let needs_tfm_override = tfm.is_some()
             && regex(r"net([0-9]+)\.0")?
-                .captures_iter(&proj_text)
+                .captures_iter(&props_text)
                 .any(|cap| {
                     cap.get(1)
                         .and_then(|m| m.as_str().parse::<u32>().ok())
@@ -3705,21 +3759,22 @@ impl Boundary {
                         .map(|h| PathBuf::from(h).join(".nuget").join("packages"))
                 })
                 .filter(|p| p.is_dir());
-            let mut restore_args = vec!["restore".to_owned(), test_proj.clone()];
+            let mut online_restore_args = vec!["restore".to_owned(), test_proj.clone()];
             if needs_tfm_override && let Some(framework) = tfm {
-                restore_args.push(format!("-p:TargetFrameworks={framework}"));
+                online_restore_args.push(format!("-p:TargetFrameworks={framework}"));
             }
             if use_artifacts {
-                restore_args.push(use_artifacts_arg.clone());
-                restore_args.push(artifacts_path_arg.clone());
+                online_restore_args.push(use_artifacts_arg.clone());
+                online_restore_args.push(artifacts_path_arg.clone());
             }
+            online_restore_args.push("-p:NuGetAudit=false".to_owned());
+            online_restore_args.push("-p:WarningsNotAsErrors=NU1603".to_owned());
+            let mut restore_args = online_restore_args.clone();
             if let Some(cache) = nuget_cache {
                 restore_args.push("--source".to_owned());
                 restore_args.push(cache.display().to_string());
-                restore_args.push("-p:NuGetAudit=false".to_owned());
-                restore_args.push("-p:WarningsNotAsErrors=NU1603".to_owned());
             }
-            let restore_out = self
+            let mut restore_out = self
                 .process(
                     &dotnet,
                     &restore_args,
@@ -3728,6 +3783,29 @@ impl Boundary {
                     1024 * 1024,
                 )
                 .await?;
+            let restore_text = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&restore_out.stdout),
+                String::from_utf8_lossy(&restore_out.stderr)
+            );
+            if (restore_out.exit != 0
+                || (restore_text.contains("NU1603")
+                    && restore_text.contains("Microsoft.CodeAnalysis")))
+                && restore_args != online_restore_args
+            {
+                let retry = self
+                    .process(
+                        &dotnet,
+                        &online_restore_args,
+                        &environment,
+                        policy::FULL_TEST_TIMEOUT_MS,
+                        1024 * 1024,
+                    )
+                    .await?;
+                if retry.exit == 0 || restore_out.exit != 0 {
+                    restore_out = retry;
+                }
+            }
             if restore_out.exit != 0 {
                 return Ok(NodeChecks {
                     output: restore_out,

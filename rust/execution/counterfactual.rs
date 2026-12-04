@@ -237,7 +237,7 @@ pub(crate) async fn run_one(
             format!("--test-timeout={per_test_timeout}"),
             target.file.clone(),
         ]);
-        return owner
+        let run = owner
             .run(
                 directory,
                 &run_node,
@@ -246,7 +246,48 @@ pub(crate) async fn run_one(
                 approval.timeout(),
                 evidence::MAX_DIFF_BYTES,
             )
-            .await;
+            .await?;
+        if !run.success() && ts_mode {
+            let combined = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&run.stdout),
+                String::from_utf8_lossy(&run.stderr)
+            );
+            if tools::Boundary::is_node_ts_transform_limitation(&combined)
+                && let Some(vitest) = [
+                    Some(owner.root().join("node_modules")),
+                    owner
+                        .root()
+                        .parent()
+                        .and_then(Path::parent)
+                        .map(|p| p.join("node_modules")),
+                ]
+                .into_iter()
+                .flatten()
+                .map(|nm| nm.join("vitest").join("vitest.mjs"))
+                .find(|p| p.is_file())
+            {
+                let vargs = vec![
+                    vitest.display().to_string(),
+                    "run".to_owned(),
+                    "--no-file-parallelism".to_owned(),
+                    "--no-cache".to_owned(),
+                    "--reporter=tap-flat".to_owned(),
+                    target.file.clone(),
+                ];
+                return owner
+                    .run(
+                        directory,
+                        &run_node,
+                        &vargs,
+                        &env,
+                        approval.timeout(),
+                        evidence::MAX_DIFF_BYTES,
+                    )
+                    .await;
+            }
+        }
+        return Ok(run);
     }
     let cargo = owner
         .host()

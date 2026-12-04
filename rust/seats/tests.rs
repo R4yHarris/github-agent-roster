@@ -2382,4 +2382,10 @@ fn pytest_missing_fixture_detector_distinguishes_plugin_errors_from_real_failure
     let scrubbed = tools::Boundary::scrub_ts_hook_output(noisy_hook);
     assert_eq!(scrubbed, b"location: '<roster-ts-hook>'\n");
     assert!(tools::TS_IMPORT_HOOK.contains("f.mock.contexts.push(this)"));
+    assert!(tools::Boundary::is_pytest_addopts_plugin_error(
+        "ERROR: Error importing plugin \"pytest_cov\": No module named 'pytest_cov'"
+    ));
+    assert!(!tools::Boundary::is_pytest_addopts_plugin_error(
+        normal_fail
+    ));
 }
