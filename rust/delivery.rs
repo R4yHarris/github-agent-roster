@@ -1368,9 +1368,9 @@ impl<T: Transport, O: Observer> Driver<'_, T, O> {
                 })
                 .map(str::to_owned)
                 .collect::<Vec<_>>();
-            if inventory.len() > 4096 {
+            if inventory.len() > 32_768 {
                 return Err(Error::type_error(
-                    "Local planning inventory exceeds 4096 files; a bounded host inventory is required",
+                    "Local planning inventory exceeds 32768 files; a bounded host inventory is required",
                 ));
             }
             let planning = Box::pin(driver.run_planner_session_owned_after_pre_plan(
