@@ -2388,4 +2388,13 @@ fn pytest_missing_fixture_detector_distinguishes_plugin_errors_from_real_failure
     assert!(!tools::Boundary::is_pytest_addopts_plugin_error(
         normal_fail
     ));
+    assert!(tools::TS_IMPORT_HOOK.contains("if(s===\"ava\")"));
+    assert!(tools::Boundary::cargo_fmt_has_untouched_diffs(
+        "Diff in /repo/benches/bench.rs:1:\nDiff in /repo/src/lib.rs:5:\n",
+        &["src/lib.rs".to_owned()],
+    ));
+    assert!(!tools::Boundary::cargo_fmt_has_untouched_diffs(
+        "Diff in /repo/src/lib.rs:1:\n",
+        &["src/lib.rs".to_owned()],
+    ));
 }
