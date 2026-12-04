@@ -2438,6 +2438,13 @@ fn pytest_missing_fixture_detector_distinguishes_plugin_errors_from_real_failure
     assert!(!tools::Boundary::is_pytest_unbuilt_c_extension_errors(
         "E   ModuleNotFoundError: No module named 'requests'\n====== 0 passed, 2 errors in 0.12s ======"
     ));
+    assert!(tools::TS_IMPORT_HOOK.contains("/\\.[cm]?js$/.test(full)"));
+    assert_eq!(
+        tools::Boundary::extract_added_java_test_methods(
+            "+++ b/Test.java\n+    @Test\n+    public void testPutAllNullValueTransformer() {\n+    void helperMethod() {\n"
+        ),
+        vec!["testPutAllNullValueTransformer".to_owned()]
+    );
 }
 
 #[test]
