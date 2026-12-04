@@ -2385,6 +2385,9 @@ fn pytest_missing_fixture_detector_distinguishes_plugin_errors_from_real_failure
     assert!(tools::Boundary::is_pytest_addopts_plugin_error(
         "ERROR: Error importing plugin \"pytest_cov\": No module named 'pytest_cov'"
     ));
+    assert!(tools::Boundary::is_pytest_addopts_plugin_error(
+        "pytest.PytestConfigWarning: Unknown config option: timeout"
+    ));
     assert!(!tools::Boundary::is_pytest_addopts_plugin_error(
         normal_fail
     ));

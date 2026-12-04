@@ -276,9 +276,9 @@ pub fn related_exports(
 }
 
 pub fn read_context(root: &Path, files: &[String], ask: &str) -> Result<Context, Error> {
-    if files.len() > 4096 {
+    if files.len() > 32_768 {
         return Err(Error::type_error(
-            "Planning repository inventory exceeds 4096 files",
+            "Planning repository inventory exceeds 32768 files",
         ));
     }
     let mut sources = Vec::new();
