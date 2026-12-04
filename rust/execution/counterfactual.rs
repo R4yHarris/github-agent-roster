@@ -231,12 +231,19 @@ pub(crate) async fn run_one(
             args.push("--import".to_owned());
             args.push(tools::TS_IMPORT_HOOK.to_owned());
         }
+        let name_pattern = node_test_name_pattern(&target.names);
+        let is_flat_file = fs::read_to_string(directory.join(&target.file))
+            .ok()
+            .is_some_and(|src| !src.contains("describe("));
         args.extend([
             "--test".to_owned(),
             "--test-reporter=tap".to_owned(),
             format!("--test-timeout={per_test_timeout}"),
-            target.file.clone(),
         ]);
+        if is_flat_file && let Some(ref pat) = name_pattern {
+            args.push(format!("--test-name-pattern={pat}"));
+        }
+        args.push(target.file.clone());
         let run = owner
             .run(
                 directory,
@@ -267,14 +274,18 @@ pub(crate) async fn run_one(
                 .map(|nm| nm.join("vitest").join("vitest.mjs"))
                 .find(|p| p.is_file())
             {
-                let vargs = vec![
+                let mut vargs = vec![
                     vitest.display().to_string(),
                     "run".to_owned(),
                     "--no-file-parallelism".to_owned(),
                     "--no-cache".to_owned(),
                     "--reporter=tap-flat".to_owned(),
-                    target.file.clone(),
                 ];
+                if let Some(ref pat) = name_pattern {
+                    vargs.push("-t".to_owned());
+                    vargs.push(pat.clone());
+                }
+                vargs.push(target.file.clone());
                 return owner
                     .run(
                         directory,
@@ -378,6 +389,24 @@ fn observed(run: &backend::Run, name: &str, owner: backend::Owner<'_>) -> Result
             Value::String(Text(output.0.into_iter().take(2000).collect())),
         ),
     ]))
+}
+
+pub(crate) fn node_test_name_pattern(names: &[Text]) -> Option<String> {
+    let mut parts = Vec::new();
+    for name in names {
+        let Ok(raw) = name.to_utf8() else {
+            return None;
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.len() > 240 {
+            return None;
+        }
+        parts.push(regex_lite::escape(trimmed));
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(format!("(?:{})", parts.join("|")))
 }
 
 pub async fn run(

@@ -1692,7 +1692,7 @@ impl<T: Transport, O: Observer> Driver<'_, T, O> {
                         domain::put(&mut event, "same_selected_model", Value::Boolean(true))?;
                         format!("Fresh perspective {count}: the previous coder {reason}. This fixed-profile continuation uses the same selected model, not an invented alternate route. Use a materially different approach; do not repeat earlier failed moves")
                     };
-                    let facts = orchestration.attempts.iter().filter(|attempt| attempt.seat == "coder")
+                    let mut facts = orchestration.attempts.iter().filter(|attempt| attempt.seat == "coder")
                         .filter_map(|attempt| attempt.failure.as_ref().map(|error| {
                             let model = attempt.response.as_ref().map(|response| response.model.to_utf8()).transpose()?;
                             Ok(continuation::safe_line(&Text::from(format!(
@@ -1701,6 +1701,31 @@ impl<T: Transport, O: Observer> Driver<'_, T, O> {
                                 attempt.handoff.map_or("failed", seats::Handoff::as_str), error.message,
                             ).as_str()), boundary))
                         })).collect::<Result<Vec<_>, Error>>()?;
+                    let modified = boundary.written_files();
+                    if !modified.is_empty() {
+                        facts.push(continuation::safe_line(&Text::from(format!(
+                            "Worktree edits already on disk (inspect with git_diff instead of re-reading from scratch): {}",
+                            modified.join(", "),
+                        ).as_str()), boundary));
+                    }
+                    if let Some(last) = boundary.last_tests() {
+                        let cmd = last.observed_commands().last().map_or("run_test", String::as_str);
+                        if last.observed_exit() == 0 {
+                            facts.push(continuation::safe_line(&Text::from(format!(
+                                "Latest observed test run ({cmd}) PASSED (exit 0) on current disk edits — verify checklist and finalize without redoing passing work.",
+                            ).as_str()), boundary));
+                        } else {
+                            let stdout_s = last.result.get("stdout").and_then(Value::as_string).and_then(|t| t.to_utf8().ok()).unwrap_or_default();
+                            let stderr_s = last.result.get("stderr").and_then(Value::as_string).and_then(|t| t.to_utf8().ok()).unwrap_or_default();
+                            let excerpt = seats::coder::extract_diagnostic_excerpt(&format!("{stdout_s}\n{stderr_s}"));
+                            let one_line = excerpt.replace(['\r', '\n'], " | ");
+                            let truncated: String = one_line.chars().take(420).collect();
+                            facts.push(continuation::safe_line(&Text::from(format!(
+                                "Latest observed test failure ({cmd}, exit {}): {truncated}",
+                                last.observed_exit(),
+                            ).as_str()), boundary));
+                        }
+                    }
                     guidance = Some(continuation::continuation(&heading, boundary, &facts, false)?);
                     capsule = execution::continuity::next_context(boundary, &options.loaded.config, coder.capsule(), &[], &projection)?;
                     orchestration.archives.push(coder.archive_continuation(boundary, None, &projection).await?);

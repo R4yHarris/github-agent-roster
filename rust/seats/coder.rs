@@ -603,6 +603,25 @@ pub(crate) fn extract_diagnostic_excerpt(output: &str) -> String {
     )
 }
 
+pub(crate) fn failure_signature(exit_code: i32, output: &str) -> (i32, String) {
+    let excerpt = extract_diagnostic_excerpt(output);
+    let key_line = excerpt
+        .lines()
+        .map(str::trim)
+        .find(|line| {
+            !line.is_empty()
+                && *line != "Key diagnostics:"
+                && *line != "Tail:"
+                && !line.starts_with("---")
+                && !line.starts_with("===")
+        })
+        .unwrap_or("unknown")
+        .chars()
+        .take(140)
+        .collect::<String>();
+    (exit_code, key_line)
+}
+
 fn message_chars(msg: &Value) -> usize {
     let content_len = msg
         .get("content")
@@ -1292,6 +1311,8 @@ impl<T: Transport, O: Observer> Driver<'_, T, O> {
         let mut hard_wrap_up_sent = false;
         let mut edit_epoch: u64 = 0;
         let mut recent_reads: BTreeMap<String, (u64, usize)> = BTreeMap::new();
+        let mut last_failure_sig: Option<(i32, String)> = None;
+        let mut repeat_failure_streak: usize = 0;
         boundary.require_git().await?;
         let validation = boundary.git_validation()?.clone();
         progress.validation = Some(validation.clone());
@@ -1884,7 +1905,38 @@ impl<T: Transport, O: Observer> Driver<'_, T, O> {
                                 })
                         })
                     });
-                    let executed = if force_write
+                    let budget_gate_passed = task_timeout_ms.is_some_and(|limit_ms| {
+                        let elapsed_now = u128::from(options.elapsed_ms)
+                            .saturating_add(coder_started.elapsed().as_millis());
+                        elapsed_now >= u128::from((limit_ms * 82) / 100)
+                    }) && !boundary.written_files().is_empty()
+                        && boundary
+                            .last_tests()
+                            .is_some_and(|proof| proof.observed_exit() == 0)
+                        && matches!(
+                            call.name.as_str(),
+                            "read_file"
+                                | "list_dir"
+                                | "glob_files"
+                                | "search_text"
+                                | "write_file"
+                                | "edit_file"
+                                | "delete_file"
+                                | "run_test"
+                        );
+                    let executed = if budget_gate_passed {
+                        attempt.reject_pending(call);
+                        Ok(Value::object(vec![
+                            ("executed", Value::Boolean(false)),
+                            ("budget_gate", Value::Boolean(true)),
+                            (
+                                "note",
+                                Value::string(
+                                    "Wall-clock reserve (82%) reached and unfiltered tests already pass (exit 0) on current disk edits. Stop reading/editing/re-testing; update any remaining checklist items via update_checklist if needed, then emit your concise final summary immediately so independent Reviewer can verify within budget.",
+                                ),
+                            ),
+                        ]))
+                    } else if force_write
                         && [
                             "read_file",
                             "list_dir",
@@ -2055,10 +2107,46 @@ impl<T: Transport, O: Observer> Driver<'_, T, O> {
                             .get("exit_code")
                             .is_some_and(|exit| *exit != Value::Number(0.0))
                     {
+                        let code = response
+                            .get("exit_code")
+                            .and_then(|v| match v {
+                                Value::Number(n) => Some(*n as i32),
+                                _ => None,
+                            })
+                            .unwrap_or(1);
+                        let out_s = response
+                            .get("stdout")
+                            .and_then(Value::as_string)
+                            .and_then(|t| t.to_utf8().ok())
+                            .unwrap_or_default();
+                        let err_s = response
+                            .get("stderr")
+                            .and_then(Value::as_string)
+                            .and_then(|t| t.to_utf8().ok())
+                            .unwrap_or_default();
+                        let sig = failure_signature(code, &format!("{out_s}\n{err_s}"));
+                        if last_failure_sig.as_ref() == Some(&sig) {
+                            repeat_failure_streak += 1;
+                        } else {
+                            last_failure_sig = Some(sig.clone());
+                            repeat_failure_streak = 1;
+                        }
                         messages.push(message(
                             "user",
                             progress.repair(&response, chat.last_response(), config)?,
                         ));
+                        if repeat_failure_streak >= 2 {
+                            messages.push(message(
+                                "user",
+                                Text::from(format!(
+                                    "Stuck detector: the same failure signature repeated ({}x: {}). Stop tweaking symptoms; call git_diff to inspect your exact edits against base code, question your core assumption, and switch to a structurally different approach.",
+                                    repeat_failure_streak, sig.1
+                                ).as_str()),
+                            ));
+                        }
+                    } else if test_call(call) {
+                        last_failure_sig = None;
+                        repeat_failure_streak = 0;
                     }
                     if refresh {
                         for revoked in decoded.calls.iter().skip(index + 1) {

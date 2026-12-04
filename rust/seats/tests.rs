@@ -2397,4 +2397,21 @@ fn pytest_missing_fixture_detector_distinguishes_plugin_errors_from_real_failure
         "Diff in /repo/src/lib.rs:1:\n",
         &["src/lib.rs".to_owned()],
     ));
+    assert_eq!(
+        tools::Boundary::validate_test_filter(" test_retry_extend ").ok(),
+        Some("test_retry_extend".to_owned())
+    );
+    assert!(tools::Boundary::validate_test_filter("foo; rm -rf /").is_err());
+    assert!(tools::Boundary::validate_test_filter("").is_err());
+    let pat = crate::execution::counterfactual::node_test_name_pattern(&[
+        Text::from("extend() keeps retry.limit"),
+        Text::from("other [case]"),
+    ]);
+    assert_eq!(
+        pat,
+        Some("(?:extend\\(\\) keeps retry\\.limit|other \\[case\\])".to_owned())
+    );
+    let sig = coder::failure_signature(1, "noise\nerror[E0308]: mismatched types\nmore");
+    assert_eq!(sig.0, 1);
+    assert!(sig.1.contains("error[E0308]: mismatched types"));
 }
