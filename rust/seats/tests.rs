@@ -2495,6 +2495,12 @@ fn pytest_missing_fixture_detector_distinguishes_plugin_errors_from_real_failure
         ),
         Some("/repo/src/Gen/Gen.csproj".to_owned())
     );
+    assert!(tools::Boundary::is_missing_js_test_framework(
+        "Error [ERR_MODULE_NOT_FOUND]: Cannot find package 'ava' imported from /repo/test/chalk.js"
+    ));
+    assert!(!tools::Boundary::is_missing_js_test_framework(
+        "AssertionError: expected 1 to equal 2"
+    ));
 }
 
 #[test]
