@@ -5210,6 +5210,45 @@ impl Boundary {
                 String::from_utf8_lossy(&node_out.stdout),
                 String::from_utf8_lossy(&node_out.stderr)
             );
+            if !ts_mode && Self::is_missing_js_test_framework(&combined) {
+                let modern_node = find_modern_node(&node);
+                let mut hook_env = environment.clone();
+                for cand in [
+                    Some(self.root.join("node_modules")),
+                    self.root
+                        .parent()
+                        .and_then(Path::parent)
+                        .map(|p| p.join("node_modules")),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    if cand.is_dir() {
+                        hook_env
+                            .insert("ROSTER_NODE_MODULES".to_owned(), cand.display().to_string());
+                        break;
+                    }
+                }
+                let hook_spec = Self::ts_import_hook_specifier();
+                let mut hargs = vec!["--import".to_owned(), hook_spec];
+                hargs.extend(args.iter().cloned());
+                result
+                    .commands
+                    .push(format!("node --import <roster-ts-hook> {}", args.join(" ")));
+                let mut hook_out = self
+                    .process(
+                        &modern_node,
+                        &hargs,
+                        &hook_env,
+                        policy::FULL_TEST_TIMEOUT_MS,
+                        4 * 1024 * 1024,
+                    )
+                    .await?;
+                hook_out.stdout = Self::scrub_ts_hook_output(&hook_out.stdout);
+                hook_out.stderr = Self::scrub_ts_hook_output(&hook_out.stderr);
+                result.output = hook_out;
+                return Ok(result);
+            }
             if ts_mode
                 && Self::is_node_ts_transform_limitation(&combined)
                 && let Some(vitest) = self.find_local_vitest()
@@ -5312,6 +5351,14 @@ impl Boundary {
         output.contains("ReferenceError: describe is not defined")
             || output.contains("ReferenceError: it is not defined")
             || output.contains("ReferenceError: jasmine is not defined")
+    }
+
+    pub(crate) fn is_missing_js_test_framework(output: &str) -> bool {
+        output.contains("Cannot find package 'ava'")
+            || output.contains("Cannot find package 'vitest'")
+            || output.contains("Cannot find package '@jest/globals'")
+            || output.contains("Cannot find package 'expect-type'")
+            || Self::is_missing_bdd_globals(output)
     }
 
     fn find_local_jasmine(&self) -> Option<PathBuf> {
