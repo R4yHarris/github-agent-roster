@@ -413,6 +413,7 @@ struct NodeChecks {
     skipped: bool,
     commands: Vec<String>,
     syntax_file: Option<String>,
+    full_equivalent: bool,
 }
 
 enum Writer {
@@ -3257,6 +3258,7 @@ impl Boundary {
             skipped: false,
             commands: Vec::new(),
             syntax_file: None,
+            full_equivalent: filter.is_none(),
         };
         let mut test_files = Vec::new();
         let mut source_py_files = Vec::new();
@@ -3550,6 +3552,101 @@ impl Boundary {
                         String::from_utf8_lossy(&active_out.stderr)
                     );
                 }
+                if active_out.exit != 0
+                    && let Some(missing_dep) =
+                        Self::is_pytest_optional_test_dep_error(&pytest_combined)
+                {
+                    let stub_dir = std::env::temp_dir().join(format!(
+                        "roster-py-optstub-{}-{}",
+                        std::process::id(),
+                        missing_dep
+                    ));
+                    let _ = fs::remove_dir_all(&stub_dir);
+                    if fs::create_dir_all(&stub_dir).is_ok() {
+                        let site_src = "import sys, types, importlib.abc, importlib.machinery\nOPTS = {\"psutil\", \"pytest_mock\", \"trustme\", \"uvloop\", \"winloop\", \"trio\", \"curio\", \"hypothesis\", \"freezegun\", \"responses\", \"flaky\", \"pexpect\"}\nclass _OptObj:\n    def __init__(self, mod):\n        self._mod = mod\n    def __getattr__(self, name):\n        if name.startswith(\"__\") and name.endswith(\"__\"):\n            raise AttributeError(name)\n        return _OptObj(self._mod)\n    def __call__(self, *a, **kw):\n        import pytest\n        pytest.skip(f\"optional test dependency '{self._mod}' not installed\")\nclass _OptMod(types.ModuleType):\n    def __getattr__(self, name):\n        if name.startswith(\"__\") and name.endswith(\"__\"):\n            raise AttributeError(name)\n        return _OptObj(self.__name__)\nclass _Finder(importlib.abc.MetaPathFinder, importlib.abc.Loader):\n    def find_spec(self, fullname, path, target=None):\n        if fullname.split(\".\")[0] in OPTS:\n            return importlib.machinery.ModuleSpec(fullname, self, is_package=True)\n        return None\n    def create_module(self, spec):\n        m = _OptMod(spec.name)\n        m.__path__ = []\n        return m\n    def exec_module(self, module):\n        pass\nsys.meta_path.append(_Finder())\n";
+                        if fs::write(stub_dir.join("sitecustomize.py"), site_src).is_ok() {
+                            let sep = if cfg!(windows) { ';' } else { ':' };
+                            let prev_pp = environment
+                                .get("PYTHONPATH")
+                                .cloned()
+                                .unwrap_or_else(|| ".".to_owned());
+                            environment.insert(
+                                "PYTHONPATH".to_owned(),
+                                format!("{}{sep}{prev_pp}", stub_dir.display()),
+                            );
+                            let mut opt_args = vec![
+                                "-B".to_owned(),
+                                "-m".to_owned(),
+                                "pytest".to_owned(),
+                                "-p".to_owned(),
+                                "no:cacheprovider".to_owned(),
+                            ];
+                            opt_args.extend(extra_pytest_flags.iter().cloned());
+                            opt_args.extend(test_files.clone());
+                            if let Some(f) = filter {
+                                opt_args.push("-k".to_owned());
+                                opt_args.push(f.to_owned());
+                            }
+                            result.commands.push(format!(
+                                "python3 -B -m pytest (skip missing optional test dep {missing_dep}) {}",
+                                test_files.join(" ")
+                            ));
+                            active_out = self
+                                .process(
+                                    &python,
+                                    &opt_args,
+                                    &environment,
+                                    policy::FULL_TEST_TIMEOUT_MS,
+                                    4 * 1024 * 1024,
+                                )
+                                .await?;
+                            pytest_combined = format!(
+                                "{}\n{}",
+                                String::from_utf8_lossy(&active_out.stdout),
+                                String::from_utf8_lossy(&active_out.stderr)
+                            );
+                        }
+                    }
+                    if active_out.exit != 0
+                        && Self::is_pytest_missing_fixture_only(&pytest_combined)
+                    {
+                        let changed_tests = self.changed_python_tests(&test_files).await;
+                        if !changed_tests.is_empty() {
+                            let expr = changed_tests.join(" or ");
+                            let mut scoped_args = vec![
+                                "-B".to_owned(),
+                                "-m".to_owned(),
+                                "pytest".to_owned(),
+                                "-p".to_owned(),
+                                "no:cacheprovider".to_owned(),
+                            ];
+                            scoped_args.extend(extra_pytest_flags.iter().cloned());
+                            scoped_args.extend(test_files.clone());
+                            scoped_args.push("-k".to_owned());
+                            scoped_args.push(expr.clone());
+                            result.commands.push(format!(
+                                "python3 -B -m pytest {} -k \"{}\"",
+                                test_files.join(" "),
+                                expr
+                            ));
+                            active_out = self
+                                .process(
+                                    &python,
+                                    &scoped_args,
+                                    &environment,
+                                    policy::FULL_TEST_TIMEOUT_MS,
+                                    4 * 1024 * 1024,
+                                )
+                                .await?;
+                            pytest_combined = format!(
+                                "{}\n{}",
+                                String::from_utf8_lossy(&active_out.stdout),
+                                String::from_utf8_lossy(&active_out.stderr)
+                            );
+                        }
+                    }
+                    let _ = fs::remove_dir_all(&stub_dir);
+                }
                 if active_out.exit != 0 && Self::is_pytest_missing_fixture_only(&pytest_combined) {
                     let changed_tests = self.changed_python_tests(&test_files).await;
                     if !changed_tests.is_empty() {
@@ -3630,6 +3727,44 @@ impl Boundary {
             .find(|line| line.contains(" in ") && line.contains("===="))
             .unwrap_or_default();
         summary.contains(" error") || output.contains("ERROR ")
+    }
+
+    pub(crate) fn is_pytest_optional_test_dep_error(output: &str) -> Option<String> {
+        let is_collection_err =
+            output.contains("during collection") || output.contains("ERROR collecting ");
+        if !is_collection_err {
+            return None;
+        }
+        let is_test_frame =
+            output.contains("tests/") || output.contains("testing/") || output.contains("test_");
+        if !is_test_frame {
+            return None;
+        }
+        const OPTIONAL_TEST_DEPS: &[&str] = &[
+            "psutil",
+            "trustme",
+            "uvloop",
+            "winloop",
+            "trio",
+            "curio",
+            "pytest_mock",
+            "hypothesis",
+            "freezegun",
+            "responses",
+            "flaky",
+            "pexpect",
+        ];
+        for line in output.lines() {
+            if let Some(rest) = line.split("ModuleNotFoundError: No module named '").nth(1)
+                && let Some(module_name) = rest.split('\'').next()
+            {
+                let top = module_name.split('.').next().unwrap_or(module_name);
+                if OPTIONAL_TEST_DEPS.contains(&top) {
+                    return Some(top.to_owned());
+                }
+            }
+        }
+        None
     }
 
     fn has_c_extension_marker(root: &Path) -> bool {
@@ -3968,6 +4103,7 @@ impl Boundary {
                     skipped: false,
                     commands: vec![format!("dotnet {}", restore_args.join(" "))],
                     syntax_file: None,
+                    full_equivalent: false,
                 });
             }
         }
@@ -4088,6 +4224,7 @@ impl Boundary {
             skipped: false,
             commands,
             syntax_file: None,
+            full_equivalent: filter.is_none(),
         })
     }
 
@@ -4282,6 +4419,7 @@ impl Boundary {
             skipped: false,
             commands,
             syntax_file: None,
+            full_equivalent: filter.is_none(),
         })
     }
 
@@ -4393,6 +4531,17 @@ impl Boundary {
             }
         }
         total
+    }
+
+    pub(crate) fn is_cargo_feature_gated_compile_error(stderr: &str) -> bool {
+        stderr.contains("--all-features")
+            || stderr.contains("cannot find attribute")
+            || stderr.contains("cannot find macro")
+            || stderr.contains("unresolved import")
+            || stderr.contains("use of undeclared crate or module")
+            || stderr.contains("no method named")
+            || stderr.contains("no function or associated item named")
+            || stderr.contains("not found in this scope")
     }
 
     pub(crate) fn detect_cargo_features_for_files(
@@ -4656,6 +4805,7 @@ impl Boundary {
             skipped: false,
             commands: Vec::new(),
             syntax_file: None,
+            full_equivalent: false,
         };
         let has_ts_scope = effective_scope
             .iter()
@@ -4772,6 +4922,14 @@ impl Boundary {
                     || self.root.join("__tests__").is_dir()
                     || self.root.join("src").join("test").is_dir()
                     || available.len() > 20));
+        result.full_equivalent = filter.is_none()
+            && (full
+                || (!tests.is_empty()
+                    && (has_ts_tests
+                        || self.root.join("test").is_dir()
+                        || self.root.join("__tests__").is_dir()
+                        || self.root.join("src").join("test").is_dir()
+                        || available.len() > 20)));
         if scoped_tests {
             args.extend(tests.iter().cloned());
         }
@@ -5047,6 +5205,8 @@ impl Boundary {
         let mut syntax_file = None;
         let mut cargo_version = None;
         let mut coverage = EngineCoverage::default();
+        let mut cargo_full_equiv = !native;
+        let mut node_full_equiv = !requirements.node;
         if native {
             let approved = self
                 .host
@@ -5507,6 +5667,8 @@ impl Boundary {
                 .iter()
                 .any(|file| file.starts_with("benches/") || file.contains("/benches/"));
             let mut fetched_online = false;
+            let mut promoted_all_features = false;
+            cargo_full_equiv = full || (filter.is_none() && !is_roster_self && sub_crate.is_none());
             let mut scope_rs: Vec<String> = requirements
                 .files
                 .iter()
@@ -5526,6 +5688,15 @@ impl Boundary {
                 let is_check = args.first().map(String::as_str) == Some("check");
                 let is_test = args.first().map(String::as_str) == Some("test");
                 if (is_check || is_test)
+                    && promoted_all_features
+                    && !args.iter().any(|arg| arg == "--all-features")
+                {
+                    if let Some(sep) = args.iter().position(|arg| arg == "--") {
+                        args.insert(sep, "--all-features".to_owned());
+                    } else {
+                        args.push("--all-features".to_owned());
+                    }
+                } else if (is_check || is_test)
                     && !required_cargo_features.is_empty()
                     && !args
                         .iter()
@@ -5636,6 +5807,46 @@ impl Boundary {
                     }
                 }
                 let is_fmt = args.first().map(String::as_str) == Some("fmt");
+                if is_check
+                    && !is_roster_self
+                    && output.exit != 0
+                    && !args.iter().any(|a| a == "--all-features")
+                    && Self::is_cargo_feature_gated_compile_error(&String::from_utf8_lossy(
+                        &output.stderr,
+                    ))
+                {
+                    let mut feat_args = Vec::with_capacity(args.len() + 1);
+                    let mut skip_next = false;
+                    for a in &args {
+                        if skip_next {
+                            skip_next = false;
+                            continue;
+                        }
+                        if a == "--features" {
+                            skip_next = true;
+                            continue;
+                        }
+                        feat_args.push(a.clone());
+                    }
+                    feat_args.push("--all-features".to_owned());
+                    commands.push(format!("cargo {}", feat_args.join(" ")));
+                    let feat_out = self
+                        .process(
+                            &approved.executable,
+                            &feat_args,
+                            &environment,
+                            policy::FULL_TEST_TIMEOUT_MS,
+                            4 * 1024 * 1024,
+                        )
+                        .await?;
+                    let feat_stderr = String::from_utf8_lossy(&feat_out.stderr);
+                    if feat_out.exit == 0
+                        || !Self::is_cargo_feature_gated_compile_error(&feat_stderr)
+                    {
+                        promoted_all_features = true;
+                        output = feat_out;
+                    }
+                }
                 if output.exit != 0 && is_fmt && !is_roster_self {
                     let fmt_out = String::from_utf8_lossy(&output.stdout);
                     if Self::cargo_fmt_has_untouched_diffs(&fmt_out, &requirements.files) {
@@ -5717,6 +5928,7 @@ impl Boundary {
             }
             coverage.node =
                 !checks.skipped && checks.output.exit == 0 && checks.syntax_file.is_none();
+            node_full_equiv = checks.full_equivalent;
             skipped = checks.skipped;
             commands.extend(checks.commands);
             exit = checks.output.exit;
@@ -5793,7 +6005,13 @@ impl Boundary {
             observed_cargo_version: cargo_version,
             observation: std::sync::Arc::new(()),
         };
-        if full {
+        let equivalent_full_pass = !full
+            && fresh_pass
+            && filter.is_none()
+            && cargo_full_equiv
+            && node_full_equiv
+            && !(native && !observed.requirements.node && self.root.join("package.json").is_file());
+        if full || equivalent_full_pass {
             let previous = self
                 .full_verification
                 .as_ref()
@@ -6048,7 +6266,7 @@ impl Boundary {
                 "list_dir" => ("List readable worktree entries.", &[], &["path"]),
                 "search_text" => ("Search readable regular files for literal text; returns at most 50 lines.", &["query"], &["path"]),
                 "glob_files" => ("Find at most 100 readable worktree paths with a simple wildcard pattern.", &["pattern"], &[]),
-                "run_test" => ("Run scoped native tests for the repository language (Rust/Cargo, Node/TS, Python/pytest, Java/Maven, or C#/.NET). Pass optional filter to run a single test during inner TDD loops; run without filter before finalizing.", &[], &["filter"]),
+                "run_test" => ("Run scoped native tests for the repository language (Rust/Cargo, Node/TS, Python/pytest, Java/Maven, or C#/.NET). Pass optional filter for fast single-test TDD loops (Java Maven: Class#method; Cargo/pytest/Node/dotnet: test_name); run once without filter after your final edit before finalizing.", &[], &["filter"]),
                 "run_command" => ("Only git status, scoped git diff, or scoped node --test; no arbitrary flags, shell or network grant.", &["argv"], &[]),
                 _ => ("Read a scoped Git diff without external diff or text conversion.", &[], &["path"]),
             };
