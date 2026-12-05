@@ -2473,6 +2473,28 @@ fn pytest_missing_fixture_detector_distinguishes_plugin_errors_from_real_failure
     assert!(tools::Boundary::is_dotnet_nbgv_shallow_error(
         "Nerdbank.GitVersioning.GitException: An commit object with SHA abc could not be found."
     ));
+    assert_eq!(
+        tools::Boundary::is_pytest_missing_vcs_version_module(
+            "E   ModuleNotFoundError: No module named 'urllib3._version'"
+        ),
+        Some("urllib3._version".to_owned())
+    );
+    assert_eq!(
+        tools::Boundary::is_pytest_missing_vcs_version_module(
+            "E   ModuleNotFoundError: No module named 'urllib3._collections'"
+        ),
+        None
+    );
+    assert!(tools::TS_IMPORT_HOOK.contains("to:ch(a,false)"));
+    assert!(tools::Boundary::is_dotnet_unsupported_langversion(
+        "CSC : error CS1617: Invalid option '15' for /langversion."
+    ));
+    assert_eq!(
+        tools::Boundary::extract_netsdk1005_csproj(
+            "error NETSDK1005: Assets file ... [/repo/src/Gen/Gen.csproj::TargetFramework=netstandard2.0]"
+        ),
+        Some("/repo/src/Gen/Gen.csproj".to_owned())
+    );
 }
 
 #[test]

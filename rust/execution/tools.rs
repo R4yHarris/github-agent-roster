@@ -152,7 +152,7 @@ pub(crate) fn find_modern_node(fallback: &Path) -> PathBuf {
     fallback.to_path_buf()
 }
 
-pub(crate) const TS_IMPORT_HOOK: &str = r#"data:text/javascript,import{registerHooks}from"node:module";import*as T from"node:test";import*as A from"node:assert/strict";import{inspect}from"node:util";import*as F from"node:fs";import*as P from"node:path";import{fileURLToPath,pathToFileURL}from"node:url";const S=Symbol("m");const mk=f=>({[S]:f});const eq=(a,b,st)=>{if(b&&typeof b==="object"&&typeof b[S]==="function")return b[S](a);if(Object.is(a,b))return true;if(!a||!b||typeof a!=="object"||typeof b!=="object")return false;if(a instanceof RegExp&&b instanceof RegExp)return a.source===b.source&&a.flags===b.flags;if(a instanceof Date&&b instanceof Date)return Object.is(a.getTime(),b.getTime());if(Array.isArray(a)!==Array.isArray(b))return false;if(Array.isArray(a))return a.length===b.length&&a.every((v,i)=>eq(v,b[i],st));if(st&&Object.getPrototypeOf(a)!==Object.getPrototypeOf(b))return false;const ka=Object.keys(a),kb=Object.keys(b);const ea=st?ka:ka.filter(k=>a[k]!==undefined),eb=st?kb:kb.filter(k=>b[k]!==undefined);if(ea.length!==eb.length)return false;return eb.every(k=>Object.prototype.hasOwnProperty.call(a,k)&&eq(a[k],b[k],st));};const cmp=(a,b,st,neg)=>{const ok=eq(a,b,st);if(neg?ok:!ok)A.fail(`Expected ${inspect(a,{depth:6})} ${neg?"not ":""}to equal ${inspect(b,{depth:6})}`);};const mo=(a,b)=>{if(Object.is(a,b))return true;if(!a||!b||typeof a!=="object"||typeof b!=="object")return false;if(Array.isArray(b))return Array.isArray(a)&&a.length===b.length&&b.every((v,i)=>mo(a[i],v));return Object.keys(b).every(k=>k in a&&mo(a[k],b[k]));};const m=(a,neg)=>({toBe:b=>neg?A.notStrictEqual(a,b):A.strictEqual(a,b),toEqual:b=>cmp(a,b,false,neg),toStrictEqual:b=>cmp(a,b,true,neg),toMatchObject:b=>{const ok=mo(a,b);if(neg?ok:!ok)A.fail(`Expected ${inspect(a,{depth:6})} ${neg?"not ":""}to match object ${inspect(b,{depth:6})}`);},toBeUndefined:()=>neg?A.notStrictEqual(a,undefined):A.strictEqual(a,undefined),toBeNull:()=>neg?A.notStrictEqual(a,null):A.strictEqual(a,null),toBeTruthy:()=>A.ok(neg?!a:Boolean(a)),toBeFalsy:()=>A.ok(neg?Boolean(a):!a),toBeNaN:()=>A.ok(neg?!Number.isNaN(a):Number.isNaN(a)),toBeGreaterThan:b=>A.ok(neg?!(a>b):a>b),toBeGreaterThanOrEqual:b=>A.ok(neg?!(a>=b):a>=b),toBeLessThan:b=>A.ok(neg?!(a<b):a<b),toBeLessThanOrEqual:b=>A.ok(neg?!(a<=b):a<=b),toBeCloseTo:(b,p=2)=>{const ok=Math.abs(a-b)<Math.pow(10,-p)/2;A.ok(neg?!ok:ok);},toBeInstanceOf:c=>A.ok(neg?!(a instanceof c):a instanceof c),toContain:b=>{const ok=typeof a==="string"?a.includes(b):Array.isArray(a)&&a.includes(b);A.ok(neg?!ok:ok);},toContainEqual:b=>{const ok=Array.isArray(a)&&a.some(x=>eq(x,b,false));A.ok(neg?!ok:ok);},toHaveLength:b=>neg?A.notStrictEqual(a.length,b):A.strictEqual(a.length,b),toMatch:b=>{const ok=b instanceof RegExp?b.test(String(a)):String(a).includes(String(b));A.ok(neg?!ok:ok);},toHaveProperty:(k,v)=>{const parts=Array.isArray(k)?k:String(k).split(".");let cur=a,has=true;for(const p of parts){if(cur!=null&&Object.prototype.hasOwnProperty.call(Object(cur),p))cur=cur[p];else{has=false;break;}}const ok=arguments.length>1?has&&eq(cur,v,false):has;A.ok(neg?!ok:ok);},toThrow:b=>neg?A.doesNotThrow(a,b):A.throws(a,b)});const expect=Object.assign(a=>Object.assign(m(a,false),{not:m(a,true)}),{any:c=>mk(v=>c===String?typeof v==="string"||v instanceof String:c===Number?typeof v==="number"||v instanceof Number:c===Boolean?typeof v==="boolean"||v instanceof Boolean:c===Function?typeof v==="function":c===Object?v!==null&&typeof v==="object":c===Symbol?typeof v==="symbol":c===BigInt?typeof v==="bigint":v instanceof c),anything:()=>mk(v=>v!==null&&v!==undefined),objectContaining:o=>mk(v=>v!==null&&typeof v==="object"&&Object.keys(o).every(k=>k in v&&eq(v[k],o[k],false))),arrayContaining:arr=>mk(v=>Array.isArray(v)&&arr.every(x=>v.some(y=>eq(y,x,false)))),stringContaining:s=>mk(v=>typeof v==="string"&&v.includes(s))});const RealDate=Date;let fakeNow=null;class FakeDate extends RealDate{constructor(...xs){if(xs.length===0&&fakeNow!==null)super(fakeNow);else super(...xs);}static now(){return fakeNow!==null?fakeNow:RealDate.now();}}const vi={fn:(impl)=>{function f(...xs){f.mock.calls.push(xs);f.mock.contexts.push(this);f.mock.instances.push(this);const r=impl?impl.apply(this,xs):undefined;f.mock.results.push({type:"return",value:r});return r;}f.mock={calls:[],contexts:[],instances:[],results:[]};return f;},useFakeTimers:()=>{globalThis.Date=FakeDate;return vi;},useRealTimers:()=>{fakeNow=null;globalThis.Date=RealDate;return vi;},setSystemTime:d=>{fakeNow=d instanceof RealDate?d.getTime():typeof d==="number"?d:new RealDate(d).getTime();globalThis.Date=FakeDate;return vi;},clearAllMocks:()=>vi,restoreAllMocks:()=>{fakeNow=null;globalThis.Date=RealDate;return vi;}};const mkEach=fn=>rows=>(name,cb)=>{for(let i=0;i<rows.length;i++){const row=rows[i];const args=Array.isArray(row)?row:[row];let j=0;const label=name.replace(/%[sdifjoO]/g,()=>String(args[j++]??""));fn(label,()=>cb(...args));}};const testFn=Object.assign((...xs)=>T.test(...xs),{each:mkEach(T.test),skip:T.test.skip,only:T.test.only});const itFn=Object.assign((...xs)=>T.it(...xs),{each:mkEach(T.it),skip:T.it.skip,only:T.it.only});const descFn=Object.assign((...xs)=>T.describe(...xs),{each:mkEach(T.describe),skip:T.describe.skip,only:T.describe.only});const expectTypeOf=new Proxy(()=>{},{get:(_,k)=>k==="then"?undefined:expectTypeOf,apply:()=>expectTypeOf});const api={describe:descFn,it:itFn,test:testFn,beforeEach:T.beforeEach,afterEach:T.afterEach,beforeAll:T.before,afterAll:T.after,expect,expectTypeOf,vi};globalThis.__rosterTestApi=api;if(!globalThis.describe)Object.assign(globalThis,api);let wsMap=null;const regPkg=(map,dir)=>{const pj=P.join(dir,"package.json");if(F.existsSync(pj)){try{const pkg=JSON.parse(F.readFileSync(pj,"utf8"));if(pkg&&typeof pkg.name==="string"&&!map.has(pkg.name))map.set(pkg.name,{dir,pkg});}catch{}}};const loadWs=start=>{if(wsMap)return wsMap;wsMap=new Map();let d=start;for(let i=0;i<10;i++){regPkg(wsMap,d);for(const sub of["pkgs","packages","libs"]){const base=P.join(d,sub);if(F.existsSync(base)&&F.statSync(base).isDirectory()){for(const ent of F.readdirSync(base))regPkg(wsMap,P.join(base,ent));}}const up=P.dirname(d);if(up===d)break;d=up;}return wsMap;};const pickExp=v=>typeof v==="string"?v:(v&&typeof v==="object"?pickExp(v.import||v.default||v.module||v.types):null);registerHooks({resolve(s,c,n){if(s==="vitest"||s==="@jest/globals")return{shortCircuit:true,url:"data:text/javascript,export const{describe,it,test,beforeEach,afterEach,beforeAll,afterAll,expect,expectTypeOf,vi}=globalThis.__rosterTestApi;"};if(s==="expect-type")return{shortCircuit:true,url:"data:text/javascript,export const{expectTypeOf}=globalThis.__rosterTestApi;export default globalThis.__rosterTestApi.expectTypeOf;"};if(s==="ava")return{shortCircuit:true,url:"data:text/javascript,import*as T from'node:test';import*as A from'node:assert/strict';const mkT=()=>({is:(a,b)=>A.strictEqual(a,b),not:(a,b)=>A.notStrictEqual(a,b),deepEqual:(a,b)=>A.deepStrictEqual(a,b),notDeepEqual:(a,b)=>A.notDeepStrictEqual(a,b),true:v=>A.strictEqual(v,true),false:v=>A.strictEqual(v,false),truthy:v=>A.ok(v),falsy:v=>A.ok(!v),pass:()=>{},fail:m=>A.fail(m),regex:(s,r)=>A.match(String(s),r),notRegex:(s,r)=>A.doesNotMatch(String(s),r),throws:(fn,e)=>A.throws(fn,e),notThrows:(fn)=>A.doesNotThrow(fn),throwsAsync:async(fn,e)=>{try{await(typeof fn==='function'?fn():fn);A.fail('Expected rejection');}catch(err){if(e&&e.instanceOf&&!(err instanceof e.instanceOf))throw err;if(e&&e.message&&(e.message instanceof RegExp?!e.message.test(err.message):!String(err.message).includes(String(e.message))))throw err;return err;}},notThrowsAsync:async(fn)=>await(typeof fn==='function'?fn():fn),like:(a,b)=>{for(const k of Object.keys(b))A.deepStrictEqual(a[k],b[k]);},plan:()=>{},log:()=>{},timeout:()=>{},teardown:()=>{},context:{}});const run=(title,fn)=>T.test(title,{concurrency:true},()=>fn(mkT()));const runSerial=(title,fn)=>T.test(title,()=>fn(mkT()));const ava=Object.assign(run,{serial:Object.assign(runSerial,{skip:T.test.skip,only:T.test.only,before:T.before,after:T.after,beforeEach:T.beforeEach,afterEach:T.afterEach}),skip:T.test.skip,only:T.test.only,failing:T.test.skip,todo:T.test.todo,before:fn=>T.before(()=>fn(mkT())),after:fn=>T.after(()=>fn(mkT())),beforeEach:fn=>T.beforeEach(()=>fn(mkT())),afterEach:fn=>T.afterEach(()=>fn(mkT())),macro:x=>x});export default ava;export{ava as test};"};try{return n(s,c);}catch(e){if(c.parentURL&&c.parentURL.startsWith("file:")){const xs=s.endsWith(".js")?[s.slice(0,-3)+".ts"]:(s.startsWith(".")&&!/\.[cm]?[jt]s$/.test(s)?[s+".ts",s+"/index.ts"]:[]);for(const x of xs){try{return n(x,c);}catch{}}const bm=s.match(/^(.*\/)(?:lib|dist|build)\/([^/]+?)(?:\.(?:esm|cjs|mjs|umd|min))?\.[cm]?js$/);if(bm){const bd=P.resolve(P.dirname(fileURLToPath(c.parentURL)),bm[1]);for(const f of[P.join(bd,"src",bm[2]+".ts"),P.join(bd,"src",bm[2]+".mts"),P.join(bd,"src","index.ts"),P.join(bd,"src","index.mts")]){if(F.existsSync(f))return{shortCircuit:true,url:pathToFileURL(f).href};}}if(!s.startsWith(".")&&!s.startsWith("/")&&!s.startsWith("node:")){const map=loadWs(P.dirname(fileURLToPath(c.parentURL)));for(const[name,info]of map){if(s===name||s.startsWith(name+"/")){const sub=s===name?".":"."+s.slice(name.length);let target=info.pkg.exports&&typeof info.pkg.exports==="object"?pickExp(info.pkg.exports[sub]):null;if(!target&&sub===".")target=info.pkg.module||info.pkg.main||"./src/index.ts";if(target){const full=P.resolve(info.dir,target);const rel=target.replace(/^\.\//,"");const stripped=rel.replace(/^(?:dist|lib|build)\//,"");const srcFull=P.resolve(info.dir,"src",rel);const srcStripped=P.resolve(info.dir,"src",stripped);const cands=/\.[cm]?js$/.test(full)?[srcStripped.replace(/\.[cm]?js$/,".ts"),full.replace(/\.[cm]?js$/,".ts"),srcFull.replace(/\.[cm]?js$/,".ts"),...(sub==="."?[P.resolve(info.dir,"src","index.ts"),P.resolve(info.dir,"src","index.mts"),P.resolve(info.dir,"source","index.ts")]:[]),full]:[srcStripped,srcStripped+".ts",P.join(srcStripped,"index.ts"),...(sub==="."?[P.resolve(info.dir,"src","index.ts"),P.resolve(info.dir,"src","index.mts"),P.resolve(info.dir,"source","index.ts")]:[]),full,full+".ts",P.join(full,"index.ts"),srcFull,srcFull+".ts",P.join(srcFull,"index.ts")];for(const f of cands){if(F.existsSync(f))return{shortCircuit:true,url:pathToFileURL(f).href};}}}}const nm=process.env.ROSTER_NODE_MODULES;if(nm){try{return n(s,{...c,parentURL:pathToFileURL(P.join(nm,"_")).href});}catch{}}}}throw e;}}});"#;
+pub(crate) const TS_IMPORT_HOOK: &str = r#"data:text/javascript,import{registerHooks}from"node:module";import*as T from"node:test";import*as A from"node:assert/strict";import{inspect}from"node:util";import*as F from"node:fs";import*as P from"node:path";import{fileURLToPath,pathToFileURL}from"node:url";const S=Symbol("m");const mk=f=>({[S]:f});const eq=(a,b,st)=>{if(b&&typeof b==="object"&&typeof b[S]==="function")return b[S](a);if(Object.is(a,b))return true;if(!a||!b||typeof a!=="object"||typeof b!=="object")return false;if(a instanceof RegExp&&b instanceof RegExp)return a.source===b.source&&a.flags===b.flags;if(a instanceof Date&&b instanceof Date)return Object.is(a.getTime(),b.getTime());if(Array.isArray(a)!==Array.isArray(b))return false;if(Array.isArray(a))return a.length===b.length&&a.every((v,i)=>eq(v,b[i],st));if(st&&Object.getPrototypeOf(a)!==Object.getPrototypeOf(b))return false;const ka=Object.keys(a),kb=Object.keys(b);const ea=st?ka:ka.filter(k=>a[k]!==undefined),eb=st?kb:kb.filter(k=>b[k]!==undefined);if(ea.length!==eb.length)return false;return eb.every(k=>Object.prototype.hasOwnProperty.call(a,k)&&eq(a[k],b[k],st));};const cmp=(a,b,st,neg)=>{const ok=eq(a,b,st);if(neg?ok:!ok)A.fail(`Expected ${inspect(a,{depth:6})} ${neg?"not ":""}to equal ${inspect(b,{depth:6})}`);};const mo=(a,b)=>{if(Object.is(a,b))return true;if(!a||!b||typeof a!=="object"||typeof b!=="object")return false;if(Array.isArray(b))return Array.isArray(a)&&a.length===b.length&&b.every((v,i)=>mo(a[i],v));return Object.keys(b).every(k=>k in a&&mo(a[k],b[k]));};const m=(a,neg)=>({toBe:b=>neg?A.notStrictEqual(a,b):A.strictEqual(a,b),toEqual:b=>cmp(a,b,false,neg),toStrictEqual:b=>cmp(a,b,true,neg),toMatchObject:b=>{const ok=mo(a,b);if(neg?ok:!ok)A.fail(`Expected ${inspect(a,{depth:6})} ${neg?"not ":""}to match object ${inspect(b,{depth:6})}`);},toBeUndefined:()=>neg?A.notStrictEqual(a,undefined):A.strictEqual(a,undefined),toBeNull:()=>neg?A.notStrictEqual(a,null):A.strictEqual(a,null),toBeTruthy:()=>A.ok(neg?!a:Boolean(a)),toBeFalsy:()=>A.ok(neg?Boolean(a):!a),toBeNaN:()=>A.ok(neg?!Number.isNaN(a):Number.isNaN(a)),toBeGreaterThan:b=>A.ok(neg?!(a>b):a>b),toBeGreaterThanOrEqual:b=>A.ok(neg?!(a>=b):a>=b),toBeLessThan:b=>A.ok(neg?!(a<b):a<b),toBeLessThanOrEqual:b=>A.ok(neg?!(a<=b):a<=b),toBeCloseTo:(b,p=2)=>{const ok=Math.abs(a-b)<Math.pow(10,-p)/2;A.ok(neg?!ok:ok);},toBeInstanceOf:c=>A.ok(neg?!(a instanceof c):a instanceof c),toContain:b=>{const ok=typeof a==="string"?a.includes(b):Array.isArray(a)&&a.includes(b);A.ok(neg?!ok:ok);},toContainEqual:b=>{const ok=Array.isArray(a)&&a.some(x=>eq(x,b,false));A.ok(neg?!ok:ok);},toHaveLength:b=>neg?A.notStrictEqual(a.length,b):A.strictEqual(a.length,b),toMatch:b=>{const ok=b instanceof RegExp?b.test(String(a)):String(a).includes(String(b));A.ok(neg?!ok:ok);},toHaveProperty:(k,v)=>{const parts=Array.isArray(k)?k:String(k).split(".");let cur=a,has=true;for(const p of parts){if(cur!=null&&Object.prototype.hasOwnProperty.call(Object(cur),p))cur=cur[p];else{has=false;break;}}const ok=arguments.length>1?has&&eq(cur,v,false):has;A.ok(neg?!ok:ok);},toThrow:b=>neg?A.doesNotThrow(a,b):A.throws(a,b)});const ch=(a,neg)=>{const b={equal:x=>neg?A.notStrictEqual(a,x):A.strictEqual(a,x),eql:x=>cmp(a,x,false,neg),include:x=>{const ok=typeof a==="string"?a.includes(x):Array.isArray(a)&&a.includes(x);A.ok(neg?!ok:ok);},throw:x=>neg?A.doesNotThrow(a,x):A.throws(a,x),deep:{equal:x=>cmp(a,x,false,neg),eql:x=>cmp(a,x,false,neg),include:x=>{const ok=Array.isArray(a)&&a.some(v=>eq(v,x,false));A.ok(neg?!ok:ok);}},be:{get true(){A.ok(neg?a!==true:a===true);return b;},get false(){A.ok(neg?a!==false:a===false);return b;},get null(){A.ok(neg?a!==null:a===null);return b;},get undefined(){A.ok(neg?a!==undefined:a===undefined);return b;},get ok(){A.ok(neg?!a:Boolean(a));return b;},a:t=>{const ok=typeof a===t||(t==="array"&&Array.isArray(a));A.ok(neg?!ok:ok);},an:t=>{const ok=typeof a===t||(t==="array"&&Array.isArray(a));A.ok(neg?!ok:ok);},instanceof:c=>A.ok(neg?!(a instanceof c):a instanceof c)}};Object.defineProperty(b,"not",{get:()=>ch(a,!neg)});return b;};const expect=Object.assign(a=>Object.assign(m(a,false),{not:m(a,true),to:ch(a,false)}),{any:c=>mk(v=>c===String?typeof v==="string"||v instanceof String:c===Number?typeof v==="number"||v instanceof Number:c===Boolean?typeof v==="boolean"||v instanceof Boolean:c===Function?typeof v==="function":c===Object?v!==null&&typeof v==="object":c===Symbol?typeof v==="symbol":c===BigInt?typeof v==="bigint":v instanceof c),anything:()=>mk(v=>v!==null&&v!==undefined),objectContaining:o=>mk(v=>v!==null&&typeof v==="object"&&Object.keys(o).every(k=>k in v&&eq(v[k],o[k],false))),arrayContaining:arr=>mk(v=>Array.isArray(v)&&arr.every(x=>v.some(y=>eq(y,x,false)))),stringContaining:s=>mk(v=>typeof v==="string"&&v.includes(s))});const RealDate=Date;let fakeNow=null;class FakeDate extends RealDate{constructor(...xs){if(xs.length===0&&fakeNow!==null)super(fakeNow);else super(...xs);}static now(){return fakeNow!==null?fakeNow:RealDate.now();}}const vi={fn:(impl)=>{function f(...xs){f.mock.calls.push(xs);f.mock.contexts.push(this);f.mock.instances.push(this);const r=impl?impl.apply(this,xs):undefined;f.mock.results.push({type:"return",value:r});return r;}f.mock={calls:[],contexts:[],instances:[],results:[]};return f;},useFakeTimers:()=>{globalThis.Date=FakeDate;return vi;},useRealTimers:()=>{fakeNow=null;globalThis.Date=RealDate;return vi;},setSystemTime:d=>{fakeNow=d instanceof RealDate?d.getTime():typeof d==="number"?d:new RealDate(d).getTime();globalThis.Date=FakeDate;return vi;},clearAllMocks:()=>vi,restoreAllMocks:()=>{fakeNow=null;globalThis.Date=RealDate;return vi;}};const mkEach=fn=>rows=>(name,cb)=>{for(let i=0;i<rows.length;i++){const row=rows[i];const args=Array.isArray(row)?row:[row];let j=0;const label=name.replace(/%[sdifjoO]/g,()=>String(args[j++]??""));fn(label,()=>cb(...args));}};const testFn=Object.assign((...xs)=>T.test(...xs),{each:mkEach(T.test),skip:T.test.skip,only:T.test.only});const itFn=Object.assign((...xs)=>T.it(...xs),{each:mkEach(T.it),skip:T.it.skip,only:T.it.only});const descFn=Object.assign((...xs)=>T.describe(...xs),{each:mkEach(T.describe),skip:T.describe.skip,only:T.describe.only});const expectTypeOf=new Proxy(()=>{},{get:(_,k)=>k==="then"?undefined:expectTypeOf,apply:()=>expectTypeOf});const api={describe:descFn,it:itFn,test:testFn,beforeEach:T.beforeEach,afterEach:T.afterEach,beforeAll:T.before,afterAll:T.after,expect,expectTypeOf,vi};globalThis.__rosterTestApi=api;if(!globalThis.describe)Object.assign(globalThis,api);let wsMap=null;const regPkg=(map,dir)=>{const pj=P.join(dir,"package.json");if(F.existsSync(pj)){try{const pkg=JSON.parse(F.readFileSync(pj,"utf8"));if(pkg&&typeof pkg.name==="string"&&!map.has(pkg.name))map.set(pkg.name,{dir,pkg});}catch{}}};const loadWs=start=>{if(wsMap)return wsMap;wsMap=new Map();let d=start;for(let i=0;i<10;i++){regPkg(wsMap,d);for(const sub of["pkgs","packages","libs"]){const base=P.join(d,sub);if(F.existsSync(base)&&F.statSync(base).isDirectory()){for(const ent of F.readdirSync(base))regPkg(wsMap,P.join(base,ent));}}const up=P.dirname(d);if(up===d)break;d=up;}return wsMap;};const pickExp=v=>typeof v==="string"?v:(v&&typeof v==="object"?pickExp(v.import||v.default||v.module||v.types):null);registerHooks({resolve(s,c,n){if(s==="vitest"||s==="@jest/globals")return{shortCircuit:true,url:"data:text/javascript,export const{describe,it,test,beforeEach,afterEach,beforeAll,afterAll,expect,expectTypeOf,vi}=globalThis.__rosterTestApi;"};if(s==="expect-type")return{shortCircuit:true,url:"data:text/javascript,export const{expectTypeOf}=globalThis.__rosterTestApi;export default globalThis.__rosterTestApi.expectTypeOf;"};if(s==="ava")return{shortCircuit:true,url:"data:text/javascript,import*as T from'node:test';import*as A from'node:assert/strict';const mkT=()=>({is:(a,b)=>A.strictEqual(a,b),not:(a,b)=>A.notStrictEqual(a,b),deepEqual:(a,b)=>A.deepStrictEqual(a,b),notDeepEqual:(a,b)=>A.notDeepStrictEqual(a,b),true:v=>A.strictEqual(v,true),false:v=>A.strictEqual(v,false),truthy:v=>A.ok(v),falsy:v=>A.ok(!v),pass:()=>{},fail:m=>A.fail(m),regex:(s,r)=>A.match(String(s),r),notRegex:(s,r)=>A.doesNotMatch(String(s),r),throws:(fn,e)=>A.throws(fn,e),notThrows:(fn)=>A.doesNotThrow(fn),throwsAsync:async(fn,e)=>{try{await(typeof fn==='function'?fn():fn);A.fail('Expected rejection');}catch(err){if(e&&e.instanceOf&&!(err instanceof e.instanceOf))throw err;if(e&&e.message&&(e.message instanceof RegExp?!e.message.test(err.message):!String(err.message).includes(String(e.message))))throw err;return err;}},notThrowsAsync:async(fn)=>await(typeof fn==='function'?fn():fn),like:(a,b)=>{for(const k of Object.keys(b))A.deepStrictEqual(a[k],b[k]);},plan:()=>{},log:()=>{},timeout:()=>{},teardown:()=>{},context:{}});const run=(title,fn)=>T.test(title,{concurrency:true},()=>fn(mkT()));const runSerial=(title,fn)=>T.test(title,()=>fn(mkT()));const ava=Object.assign(run,{serial:Object.assign(runSerial,{skip:T.test.skip,only:T.test.only,before:T.before,after:T.after,beforeEach:T.beforeEach,afterEach:T.afterEach}),skip:T.test.skip,only:T.test.only,failing:T.test.skip,todo:T.test.todo,before:fn=>T.before(()=>fn(mkT())),after:fn=>T.after(()=>fn(mkT())),beforeEach:fn=>T.beforeEach(()=>fn(mkT())),afterEach:fn=>T.afterEach(()=>fn(mkT())),macro:x=>x});export default ava;export{ava as test};"};try{return n(s,c);}catch(e){if(c.parentURL&&c.parentURL.startsWith("file:")){const xs=s.endsWith(".js")?[s.slice(0,-3)+".ts"]:(s.startsWith(".")&&!/\.[cm]?[jt]s$/.test(s)?[s+".ts",s+"/index.ts"]:[]);for(const x of xs){try{return n(x,c);}catch{}}const bm=s.match(/^(.*\/)(?:lib|dist|build)\/([^/]+?)(?:\.(?:esm|cjs|mjs|umd|min))?\.[cm]?js$/);if(bm){const bd=P.resolve(P.dirname(fileURLToPath(c.parentURL)),bm[1]);for(const f of[P.join(bd,"src",bm[2]+".ts"),P.join(bd,"src",bm[2]+".mts"),P.join(bd,"src","index.ts"),P.join(bd,"src","index.mts")]){if(F.existsSync(f))return{shortCircuit:true,url:pathToFileURL(f).href};}}if(!s.startsWith(".")&&!s.startsWith("/")&&!s.startsWith("node:")){const map=loadWs(P.dirname(fileURLToPath(c.parentURL)));for(const[name,info]of map){if(s===name||s.startsWith(name+"/")){const sub=s===name?".":"."+s.slice(name.length);let target=info.pkg.exports&&typeof info.pkg.exports==="object"?pickExp(info.pkg.exports[sub]):null;if(!target&&sub===".")target=info.pkg.module||info.pkg.main||"./src/index.ts";if(target){const full=P.resolve(info.dir,target);const rel=target.replace(/^\.\//,"");const stripped=rel.replace(/^(?:dist|lib|build)\//,"");const srcFull=P.resolve(info.dir,"src",rel);const srcStripped=P.resolve(info.dir,"src",stripped);const cands=/\.[cm]?js$/.test(full)?[srcStripped.replace(/\.[cm]?js$/,".ts"),full.replace(/\.[cm]?js$/,".ts"),srcFull.replace(/\.[cm]?js$/,".ts"),...(sub==="."?[P.resolve(info.dir,"src","index.ts"),P.resolve(info.dir,"src","index.mts"),P.resolve(info.dir,"source","index.ts")]:[]),full]:[srcStripped,srcStripped+".ts",P.join(srcStripped,"index.ts"),...(sub==="."?[P.resolve(info.dir,"src","index.ts"),P.resolve(info.dir,"src","index.mts"),P.resolve(info.dir,"source","index.ts")]:[]),full,full+".ts",P.join(full,"index.ts"),srcFull,srcFull+".ts",P.join(srcFull,"index.ts")];for(const f of cands){if(F.existsSync(f))return{shortCircuit:true,url:pathToFileURL(f).href};}}}}const nm=process.env.ROSTER_NODE_MODULES;if(nm){try{return n(s,{...c,parentURL:pathToFileURL(P.join(nm,"_")).href});}catch{}}}}throw e;}}});"#;
 
 pub(crate) fn unverified_cleanup(failure: &process::Failure, descendants_possible: bool) -> bool {
     !failure.cleanup_complete
@@ -3553,6 +3553,65 @@ impl Boundary {
                     );
                 }
                 if active_out.exit != 0
+                    && let Some(vcs_mod) =
+                        Self::is_pytest_missing_vcs_version_module(&pytest_combined)
+                {
+                    let stub_dir = std::env::temp_dir().join(format!(
+                        "roster-py-vcsversion-{}-{}",
+                        std::process::id(),
+                        vcs_mod.replace('.', "_")
+                    ));
+                    let _ = fs::remove_dir_all(&stub_dir);
+                    if fs::create_dir_all(&stub_dir).is_ok() {
+                        let site_src = format!(
+                            "import sys, types, importlib.abc, importlib.machinery\nTARGET = {vcs_mod:?}\nclass _VcsFinder(importlib.abc.MetaPathFinder, importlib.abc.Loader):\n    def find_spec(self, fullname, path, target=None):\n        if fullname == TARGET:\n            return importlib.machinery.ModuleSpec(fullname, self)\n        return None\n    def create_module(self, spec):\n        m = types.ModuleType(spec.name)\n        m.__version__ = '0.0.0.dev0'\n        m.__version_tuple__ = (0, 0, 0, 'dev0')\n        m.version = '0.0.0.dev0'\n        m.version_tuple = (0, 0, 0, 'dev0')\n        return m\n    def exec_module(self, module):\n        pass\nsys.meta_path.append(_VcsFinder())\n"
+                        );
+                        if fs::write(stub_dir.join("sitecustomize.py"), site_src).is_ok() {
+                            let sep = if cfg!(windows) { ';' } else { ':' };
+                            let prev_pp = environment
+                                .get("PYTHONPATH")
+                                .cloned()
+                                .unwrap_or_else(|| ".".to_owned());
+                            environment.insert(
+                                "PYTHONPATH".to_owned(),
+                                format!("{}{sep}{prev_pp}", stub_dir.display()),
+                            );
+                            let mut vcs_args = vec![
+                                "-B".to_owned(),
+                                "-m".to_owned(),
+                                "pytest".to_owned(),
+                                "-p".to_owned(),
+                                "no:cacheprovider".to_owned(),
+                            ];
+                            vcs_args.extend(extra_pytest_flags.iter().cloned());
+                            vcs_args.extend(test_files.clone());
+                            if let Some(f) = filter {
+                                vcs_args.push("-k".to_owned());
+                                vcs_args.push(f.to_owned());
+                            }
+                            result.commands.push(format!(
+                                "python3 -B -m pytest (synthesize missing {vcs_mod}) {}",
+                                test_files.join(" ")
+                            ));
+                            active_out = self
+                                .process(
+                                    &python,
+                                    &vcs_args,
+                                    &environment,
+                                    policy::FULL_TEST_TIMEOUT_MS,
+                                    4 * 1024 * 1024,
+                                )
+                                .await?;
+                            pytest_combined = format!(
+                                "{}\n{}",
+                                String::from_utf8_lossy(&active_out.stdout),
+                                String::from_utf8_lossy(&active_out.stderr)
+                            );
+                        }
+                    }
+                    let _ = fs::remove_dir_all(&stub_dir);
+                }
+                if active_out.exit != 0
                     && let Some(missing_dep) =
                         Self::is_pytest_optional_test_dep_error(&pytest_combined)
                 {
@@ -3727,6 +3786,21 @@ impl Boundary {
             .find(|line| line.contains(" in ") && line.contains("===="))
             .unwrap_or_default();
         summary.contains(" error") || output.contains("ERROR ")
+    }
+
+    pub(crate) fn is_pytest_missing_vcs_version_module(output: &str) -> Option<String> {
+        for line in output.lines() {
+            if let Some(rest) = line.split("ModuleNotFoundError: No module named '").nth(1)
+                && let Some(module_name) = rest.split('\'').next()
+                && module_name.ends_with("._version")
+                && module_name
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.'))
+            {
+                return Some(module_name.to_owned());
+            }
+        }
+        None
     }
 
     pub(crate) fn is_pytest_optional_test_dep_error(output: &str) -> Option<String> {
@@ -4246,6 +4320,50 @@ impl Boundary {
                         4 * 1024 * 1024,
                     )
                     .await?;
+            } else if let Some(gen_csproj) = Self::extract_netsdk1005_csproj(&combined_dotnet) {
+                let mut gen_restore = vec!["restore".to_owned(), gen_csproj];
+                if use_artifacts {
+                    gen_restore.push(use_artifacts_arg.clone());
+                    gen_restore.push(artifacts_path_arg.clone());
+                }
+                gen_restore.push("-p:NuGetAudit=false".to_owned());
+                gen_restore.push("-p:WarningsNotAsErrors=NU1603".to_owned());
+                commands.push(format!("dotnet {}", gen_restore.join(" ")));
+                let gen_out = self
+                    .process_in_dir(
+                        &dotnet_cwd,
+                        &dotnet,
+                        &gen_restore,
+                        &environment,
+                        policy::FULL_TEST_TIMEOUT_MS,
+                        1024 * 1024,
+                    )
+                    .await?;
+                if gen_out.exit == 0 {
+                    commands.push(format!("dotnet {}", args.join(" ")));
+                    output = self
+                        .process_in_dir(
+                            &dotnet_cwd,
+                            &dotnet,
+                            &args,
+                            &environment,
+                            policy::FULL_TEST_TIMEOUT_MS,
+                            4 * 1024 * 1024,
+                        )
+                        .await?;
+                }
+            }
+            if output.exit != 0 {
+                let final_dotnet = format!(
+                    "{}\n{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                if Self::is_dotnet_unsupported_langversion(&final_dotnet) {
+                    return Err(unsupported(
+                        "Repository requires a newer C# /langversion than the installed .NET SDK supports",
+                    ));
+                }
             }
         }
         if output.exit == 0 && !used_mtp {
@@ -4334,6 +4452,25 @@ impl Boundary {
     pub(crate) fn is_dotnet_nbgv_shallow_error(output: &str) -> bool {
         output.contains("Nerdbank.GitVersioning.GitException")
             || output.contains("Nerdbank.GitVersioning.Tasks.GetBuildVersion")
+    }
+
+    pub(crate) fn is_dotnet_unsupported_langversion(output: &str) -> bool {
+        output.contains("error CS1617:") && output.contains("/langversion")
+    }
+
+    pub(crate) fn extract_netsdk1005_csproj(output: &str) -> Option<String> {
+        for line in output.lines() {
+            if line.contains("NETSDK1005")
+                && let Some(bracket) = line.rsplit('[').next()
+                && let Some(inner) = bracket.strip_suffix(']')
+            {
+                let path = inner.split("::").next().unwrap_or(inner).trim();
+                if path.ends_with(".csproj") {
+                    return Some(path.to_owned());
+                }
+            }
+        }
+        None
     }
 
     fn find_javac() -> Option<PathBuf> {
@@ -5010,9 +5147,10 @@ impl Boundary {
                     break;
                 }
             }
+            let hook_spec = Self::ts_import_hook_specifier();
             args.push("--experimental-transform-types".to_owned());
             args.push("--import".to_owned());
-            args.push(TS_IMPORT_HOOK.to_owned());
+            args.push(hook_spec.clone());
         }
         args.extend([
             "--test".to_owned(),
@@ -5044,7 +5182,7 @@ impl Boundary {
         let display_args = args
             .iter()
             .map(|arg| {
-                if arg == TS_IMPORT_HOOK {
+                if arg == TS_IMPORT_HOOK || arg.contains("roster-ts-hook-") {
                     "<roster-ts-hook>"
                 } else {
                     arg.as_str()
@@ -5126,6 +5264,30 @@ impl Boundary {
         }
         result.output = node_out;
         Ok(result)
+    }
+
+    fn ts_import_hook_specifier() -> String {
+        let body = TS_IMPORT_HOOK
+            .strip_prefix("data:text/javascript,")
+            .unwrap_or(TS_IMPORT_HOOK);
+        let tag = sha256_hex(body.as_bytes())
+            .chars()
+            .take(16)
+            .collect::<String>();
+        let path = std::env::temp_dir().join(format!("roster-ts-hook-{tag}.mjs"));
+        if !path.is_file() {
+            let _ = fs::write(&path, body);
+        }
+        if path.is_file() {
+            let norm = path.to_string_lossy().replace('\\', "/");
+            if norm.starts_with('/') {
+                format!("file://{norm}")
+            } else {
+                format!("file:///{norm}")
+            }
+        } else {
+            TS_IMPORT_HOOK.to_owned()
+        }
     }
 
     pub(crate) fn is_node_ts_transform_limitation(output: &str) -> bool {

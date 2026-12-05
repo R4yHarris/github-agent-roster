@@ -1313,6 +1313,7 @@ impl<T: Transport, O: Observer> Driver<'_, T, O> {
         let mut recent_reads: BTreeMap<String, (u64, usize)> = BTreeMap::new();
         let mut last_failure_sig: Option<(i32, String)> = None;
         let mut repeat_failure_streak: usize = 0;
+        let mut repair_requested = false;
         boundary.require_git().await?;
         let validation = boundary.git_validation()?.clone();
         progress.validation = Some(validation.clone());
@@ -1905,11 +1906,13 @@ impl<T: Transport, O: Observer> Driver<'_, T, O> {
                                 })
                         })
                     });
-                    let budget_gate_passed = task_timeout_ms.is_some_and(|limit_ms| {
-                        let elapsed_now = u128::from(options.elapsed_ms)
-                            .saturating_add(coder_started.elapsed().as_millis());
-                        elapsed_now >= u128::from((limit_ms * 82) / 100)
-                    }) && !boundary.written_files().is_empty()
+                    let budget_gate_passed = !repair_requested
+                        && task_timeout_ms.is_some_and(|limit_ms| {
+                            let elapsed_now = u128::from(options.elapsed_ms)
+                                .saturating_add(coder_started.elapsed().as_millis());
+                            elapsed_now >= u128::from((limit_ms * 82) / 100)
+                        })
+                        && !boundary.written_files().is_empty()
                         && boundary
                             .last_tests()
                             .is_some_and(|proof| proof.observed_exit() == 0)
@@ -2157,6 +2160,7 @@ impl<T: Transport, O: Observer> Driver<'_, T, O> {
                     } else if test_call(call) {
                         last_failure_sig = None;
                         repeat_failure_streak = 0;
+                        repair_requested = false;
                     }
                     if refresh {
                         for revoked in decoded.calls.iter().skip(index + 1) {
@@ -2389,6 +2393,7 @@ impl<T: Transport, O: Observer> Driver<'_, T, O> {
                         )
                     };
                     messages.push(message("user", Text::from(guidance_text.as_str())));
+                    repair_requested = true;
                     continue;
                 }
                 return Err(Handoff::Unavailable.error(
@@ -2439,6 +2444,7 @@ impl<T: Transport, O: Observer> Driver<'_, T, O> {
             if kind == "self-review" {
                 attempt.clear_self_review();
             }
+            repair_requested = true;
             messages.push(message("user", Text::from(format!("Current host finalization failed. One bounded {kind} correction is available. Correct only authorized source, gather fresh matching tests and provide a new summary. Do not repeat completed edits or treat prose as evidence.\n{reasons}").as_str())));
         }
         Err(Handoff::TurnBudget.error(format!(
