@@ -2438,6 +2438,31 @@ fn pytest_missing_fixture_detector_distinguishes_plugin_errors_from_real_failure
     assert!(!tools::Boundary::is_pytest_unbuilt_c_extension_errors(
         "E   ModuleNotFoundError: No module named 'requests'\n====== 0 passed, 2 errors in 0.12s ======"
     ));
+    assert!(tools::TS_IMPORT_HOOK.contains("/\\.[cm]?js$/.test(full)"));
+    assert_eq!(
+        tools::Boundary::extract_added_java_test_methods(
+            "+++ b/Test.java\n+    @Test\n+    public void testPutAllNullValueTransformer() {\n+    void helperMethod() {\n"
+        ),
+        vec!["testPutAllNullValueTransformer".to_owned()]
+    );
+    assert!(tools::Boundary::is_cargo_feature_gated_compile_error(
+        "error: cannot find attribute `rstest` in this scope\n50 | \"Tests must be run with `--all-features`\""
+    ));
+    assert!(!tools::Boundary::is_cargo_feature_gated_compile_error(
+        "error[E0308]: mismatched types"
+    ));
+    assert_eq!(
+        tools::Boundary::is_pytest_optional_test_dep_error(
+            "ERROR collecting tests/test_sockets.py\n    import psutil\nE   ModuleNotFoundError: No module named 'psutil'\nInterrupted: 1 error during collection"
+        ),
+        Some("psutil".to_owned())
+    );
+    assert_eq!(
+        tools::Boundary::is_pytest_optional_test_dep_error(
+            "ERROR collecting tests/test_core.py\nE   ModuleNotFoundError: No module named 'my_own_package'"
+        ),
+        None
+    );
 }
 
 #[test]

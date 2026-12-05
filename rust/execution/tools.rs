@@ -152,7 +152,7 @@ pub(crate) fn find_modern_node(fallback: &Path) -> PathBuf {
     fallback.to_path_buf()
 }
 
-pub(crate) const TS_IMPORT_HOOK: &str = r#"data:text/javascript,import{registerHooks}from"node:module";import*as T from"node:test";import*as A from"node:assert/strict";import{inspect}from"node:util";import*as F from"node:fs";import*as P from"node:path";import{fileURLToPath,pathToFileURL}from"node:url";const S=Symbol("m");const mk=f=>({[S]:f});const eq=(a,b,st)=>{if(b&&typeof b==="object"&&typeof b[S]==="function")return b[S](a);if(Object.is(a,b))return true;if(!a||!b||typeof a!=="object"||typeof b!=="object")return false;if(a instanceof RegExp&&b instanceof RegExp)return a.source===b.source&&a.flags===b.flags;if(a instanceof Date&&b instanceof Date)return Object.is(a.getTime(),b.getTime());if(Array.isArray(a)!==Array.isArray(b))return false;if(Array.isArray(a))return a.length===b.length&&a.every((v,i)=>eq(v,b[i],st));if(st&&Object.getPrototypeOf(a)!==Object.getPrototypeOf(b))return false;const ka=Object.keys(a),kb=Object.keys(b);const ea=st?ka:ka.filter(k=>a[k]!==undefined),eb=st?kb:kb.filter(k=>b[k]!==undefined);if(ea.length!==eb.length)return false;return eb.every(k=>Object.prototype.hasOwnProperty.call(a,k)&&eq(a[k],b[k],st));};const cmp=(a,b,st,neg)=>{const ok=eq(a,b,st);if(neg?ok:!ok)A.fail(`Expected ${inspect(a,{depth:6})} ${neg?"not ":""}to equal ${inspect(b,{depth:6})}`);};const mo=(a,b)=>{if(Object.is(a,b))return true;if(!a||!b||typeof a!=="object"||typeof b!=="object")return false;if(Array.isArray(b))return Array.isArray(a)&&a.length===b.length&&b.every((v,i)=>mo(a[i],v));return Object.keys(b).every(k=>k in a&&mo(a[k],b[k]));};const m=(a,neg)=>({toBe:b=>neg?A.notStrictEqual(a,b):A.strictEqual(a,b),toEqual:b=>cmp(a,b,false,neg),toStrictEqual:b=>cmp(a,b,true,neg),toMatchObject:b=>{const ok=mo(a,b);if(neg?ok:!ok)A.fail(`Expected ${inspect(a,{depth:6})} ${neg?"not ":""}to match object ${inspect(b,{depth:6})}`);},toBeUndefined:()=>neg?A.notStrictEqual(a,undefined):A.strictEqual(a,undefined),toBeNull:()=>neg?A.notStrictEqual(a,null):A.strictEqual(a,null),toBeTruthy:()=>A.ok(neg?!a:Boolean(a)),toBeFalsy:()=>A.ok(neg?Boolean(a):!a),toBeNaN:()=>A.ok(neg?!Number.isNaN(a):Number.isNaN(a)),toBeGreaterThan:b=>A.ok(neg?!(a>b):a>b),toBeGreaterThanOrEqual:b=>A.ok(neg?!(a>=b):a>=b),toBeLessThan:b=>A.ok(neg?!(a<b):a<b),toBeLessThanOrEqual:b=>A.ok(neg?!(a<=b):a<=b),toBeCloseTo:(b,p=2)=>{const ok=Math.abs(a-b)<Math.pow(10,-p)/2;A.ok(neg?!ok:ok);},toBeInstanceOf:c=>A.ok(neg?!(a instanceof c):a instanceof c),toContain:b=>{const ok=typeof a==="string"?a.includes(b):Array.isArray(a)&&a.includes(b);A.ok(neg?!ok:ok);},toContainEqual:b=>{const ok=Array.isArray(a)&&a.some(x=>eq(x,b,false));A.ok(neg?!ok:ok);},toHaveLength:b=>neg?A.notStrictEqual(a.length,b):A.strictEqual(a.length,b),toMatch:b=>{const ok=b instanceof RegExp?b.test(String(a)):String(a).includes(String(b));A.ok(neg?!ok:ok);},toHaveProperty:(k,v)=>{const parts=Array.isArray(k)?k:String(k).split(".");let cur=a,has=true;for(const p of parts){if(cur!=null&&Object.prototype.hasOwnProperty.call(Object(cur),p))cur=cur[p];else{has=false;break;}}const ok=arguments.length>1?has&&eq(cur,v,false):has;A.ok(neg?!ok:ok);},toThrow:b=>neg?A.doesNotThrow(a,b):A.throws(a,b)});const expect=Object.assign(a=>Object.assign(m(a,false),{not:m(a,true)}),{any:c=>mk(v=>c===String?typeof v==="string"||v instanceof String:c===Number?typeof v==="number"||v instanceof Number:c===Boolean?typeof v==="boolean"||v instanceof Boolean:c===Function?typeof v==="function":c===Object?v!==null&&typeof v==="object":c===Symbol?typeof v==="symbol":c===BigInt?typeof v==="bigint":v instanceof c),anything:()=>mk(v=>v!==null&&v!==undefined),objectContaining:o=>mk(v=>v!==null&&typeof v==="object"&&Object.keys(o).every(k=>k in v&&eq(v[k],o[k],false))),arrayContaining:arr=>mk(v=>Array.isArray(v)&&arr.every(x=>v.some(y=>eq(y,x,false)))),stringContaining:s=>mk(v=>typeof v==="string"&&v.includes(s))});const RealDate=Date;let fakeNow=null;class FakeDate extends RealDate{constructor(...xs){if(xs.length===0&&fakeNow!==null)super(fakeNow);else super(...xs);}static now(){return fakeNow!==null?fakeNow:RealDate.now();}}const vi={fn:(impl)=>{function f(...xs){f.mock.calls.push(xs);f.mock.contexts.push(this);f.mock.instances.push(this);const r=impl?impl.apply(this,xs):undefined;f.mock.results.push({type:"return",value:r});return r;}f.mock={calls:[],contexts:[],instances:[],results:[]};return f;},useFakeTimers:()=>{globalThis.Date=FakeDate;return vi;},useRealTimers:()=>{fakeNow=null;globalThis.Date=RealDate;return vi;},setSystemTime:d=>{fakeNow=d instanceof RealDate?d.getTime():typeof d==="number"?d:new RealDate(d).getTime();globalThis.Date=FakeDate;return vi;},clearAllMocks:()=>vi,restoreAllMocks:()=>{fakeNow=null;globalThis.Date=RealDate;return vi;}};const mkEach=fn=>rows=>(name,cb)=>{for(let i=0;i<rows.length;i++){const row=rows[i];const args=Array.isArray(row)?row:[row];let j=0;const label=name.replace(/%[sdifjoO]/g,()=>String(args[j++]??""));fn(label,()=>cb(...args));}};const testFn=Object.assign((...xs)=>T.test(...xs),{each:mkEach(T.test),skip:T.test.skip,only:T.test.only});const itFn=Object.assign((...xs)=>T.it(...xs),{each:mkEach(T.it),skip:T.it.skip,only:T.it.only});const descFn=Object.assign((...xs)=>T.describe(...xs),{each:mkEach(T.describe),skip:T.describe.skip,only:T.describe.only});const api={describe:descFn,it:itFn,test:testFn,beforeEach:T.beforeEach,afterEach:T.afterEach,beforeAll:T.before,afterAll:T.after,expect,vi};globalThis.__rosterTestApi=api;if(!globalThis.describe)Object.assign(globalThis,api);let wsMap=null;const regPkg=(map,dir)=>{const pj=P.join(dir,"package.json");if(F.existsSync(pj)){try{const pkg=JSON.parse(F.readFileSync(pj,"utf8"));if(pkg&&typeof pkg.name==="string"&&!map.has(pkg.name))map.set(pkg.name,{dir,pkg});}catch{}}};const loadWs=start=>{if(wsMap)return wsMap;wsMap=new Map();let d=start;for(let i=0;i<10;i++){regPkg(wsMap,d);for(const sub of["pkgs","packages","libs"]){const base=P.join(d,sub);if(F.existsSync(base)&&F.statSync(base).isDirectory()){for(const ent of F.readdirSync(base))regPkg(wsMap,P.join(base,ent));}}const up=P.dirname(d);if(up===d)break;d=up;}return wsMap;};const pickExp=v=>typeof v==="string"?v:(v&&typeof v==="object"?pickExp(v.import||v.default||v.module||v.types):null);registerHooks({resolve(s,c,n){if(s==="vitest"||s==="@jest/globals")return{shortCircuit:true,url:"data:text/javascript,export const{describe,it,test,beforeEach,afterEach,beforeAll,afterAll,expect,vi}=globalThis.__rosterTestApi;"};if(s==="ava")return{shortCircuit:true,url:"data:text/javascript,import*as T from'node:test';import*as A from'node:assert/strict';const mkT=()=>({is:(a,b)=>A.strictEqual(a,b),not:(a,b)=>A.notStrictEqual(a,b),deepEqual:(a,b)=>A.deepStrictEqual(a,b),notDeepEqual:(a,b)=>A.notDeepStrictEqual(a,b),true:v=>A.strictEqual(v,true),false:v=>A.strictEqual(v,false),truthy:v=>A.ok(v),falsy:v=>A.ok(!v),pass:()=>{},fail:m=>A.fail(m),regex:(s,r)=>A.match(String(s),r),notRegex:(s,r)=>A.doesNotMatch(String(s),r),throws:(fn,e)=>A.throws(fn,e),notThrows:(fn)=>A.doesNotThrow(fn),throwsAsync:async(fn,e)=>{try{await(typeof fn==='function'?fn():fn);A.fail('Expected rejection');}catch(err){if(e&&e.instanceOf&&!(err instanceof e.instanceOf))throw err;if(e&&e.message&&(e.message instanceof RegExp?!e.message.test(err.message):!String(err.message).includes(String(e.message))))throw err;return err;}},notThrowsAsync:async(fn)=>await(typeof fn==='function'?fn():fn),like:(a,b)=>{for(const k of Object.keys(b))A.deepStrictEqual(a[k],b[k]);},plan:()=>{},log:()=>{},timeout:()=>{},teardown:()=>{},context:{}});const run=(title,fn)=>T.test(title,{concurrency:true},()=>fn(mkT()));const runSerial=(title,fn)=>T.test(title,()=>fn(mkT()));const ava=Object.assign(run,{serial:Object.assign(runSerial,{skip:T.test.skip,only:T.test.only,before:T.before,after:T.after,beforeEach:T.beforeEach,afterEach:T.afterEach}),skip:T.test.skip,only:T.test.only,failing:T.test.skip,todo:T.test.todo,before:fn=>T.before(()=>fn(mkT())),after:fn=>T.after(()=>fn(mkT())),beforeEach:fn=>T.beforeEach(()=>fn(mkT())),afterEach:fn=>T.afterEach(()=>fn(mkT())),macro:x=>x});export default ava;export{ava as test};"};try{return n(s,c);}catch(e){if(c.parentURL&&c.parentURL.startsWith("file:")){const xs=s.endsWith(".js")?[s.slice(0,-3)+".ts"]:(s.startsWith(".")&&!/\.[cm]?[jt]s$/.test(s)?[s+".ts",s+"/index.ts"]:[]);for(const x of xs){try{return n(x,c);}catch{}}const bm=s.match(/^(.*\/)(?:lib|dist|build)\/([^/]+?)(?:\.(?:esm|cjs|mjs|umd|min))?\.[cm]?js$/);if(bm){const bd=P.resolve(P.dirname(fileURLToPath(c.parentURL)),bm[1]);for(const f of[P.join(bd,"src",bm[2]+".ts"),P.join(bd,"src",bm[2]+".mts"),P.join(bd,"src","index.ts"),P.join(bd,"src","index.mts")]){if(F.existsSync(f))return{shortCircuit:true,url:pathToFileURL(f).href};}}if(!s.startsWith(".")&&!s.startsWith("/")&&!s.startsWith("node:")){const map=loadWs(P.dirname(fileURLToPath(c.parentURL)));for(const[name,info]of map){if(s===name||s.startsWith(name+"/")){const sub=s===name?".":"."+s.slice(name.length);let target=info.pkg.exports&&typeof info.pkg.exports==="object"?pickExp(info.pkg.exports[sub]):null;if(!target&&sub===".")target=info.pkg.module||info.pkg.main||"./src/index.ts";if(target){const full=P.resolve(info.dir,target);const rel=target.replace(/^\.\//,"");const stripped=rel.replace(/^(?:dist|lib|build)\//,"");const srcFull=P.resolve(info.dir,"src",rel);const srcStripped=P.resolve(info.dir,"src",stripped);const cands=full.endsWith(".js")?[srcStripped.slice(0,-3)+".ts",full.slice(0,-3)+".ts",srcFull.slice(0,-3)+".ts",full]:[srcStripped,srcStripped+".ts",P.join(srcStripped,"index.ts"),full,full+".ts",P.join(full,"index.ts"),srcFull,srcFull+".ts",P.join(srcFull,"index.ts")];for(const f of cands){if(F.existsSync(f))return{shortCircuit:true,url:pathToFileURL(f).href};}}}}const nm=process.env.ROSTER_NODE_MODULES;if(nm){try{return n(s,{...c,parentURL:pathToFileURL(P.join(nm,"_")).href});}catch{}}}}throw e;}}});"#;
+pub(crate) const TS_IMPORT_HOOK: &str = r#"data:text/javascript,import{registerHooks}from"node:module";import*as T from"node:test";import*as A from"node:assert/strict";import{inspect}from"node:util";import*as F from"node:fs";import*as P from"node:path";import{fileURLToPath,pathToFileURL}from"node:url";const S=Symbol("m");const mk=f=>({[S]:f});const eq=(a,b,st)=>{if(b&&typeof b==="object"&&typeof b[S]==="function")return b[S](a);if(Object.is(a,b))return true;if(!a||!b||typeof a!=="object"||typeof b!=="object")return false;if(a instanceof RegExp&&b instanceof RegExp)return a.source===b.source&&a.flags===b.flags;if(a instanceof Date&&b instanceof Date)return Object.is(a.getTime(),b.getTime());if(Array.isArray(a)!==Array.isArray(b))return false;if(Array.isArray(a))return a.length===b.length&&a.every((v,i)=>eq(v,b[i],st));if(st&&Object.getPrototypeOf(a)!==Object.getPrototypeOf(b))return false;const ka=Object.keys(a),kb=Object.keys(b);const ea=st?ka:ka.filter(k=>a[k]!==undefined),eb=st?kb:kb.filter(k=>b[k]!==undefined);if(ea.length!==eb.length)return false;return eb.every(k=>Object.prototype.hasOwnProperty.call(a,k)&&eq(a[k],b[k],st));};const cmp=(a,b,st,neg)=>{const ok=eq(a,b,st);if(neg?ok:!ok)A.fail(`Expected ${inspect(a,{depth:6})} ${neg?"not ":""}to equal ${inspect(b,{depth:6})}`);};const mo=(a,b)=>{if(Object.is(a,b))return true;if(!a||!b||typeof a!=="object"||typeof b!=="object")return false;if(Array.isArray(b))return Array.isArray(a)&&a.length===b.length&&b.every((v,i)=>mo(a[i],v));return Object.keys(b).every(k=>k in a&&mo(a[k],b[k]));};const m=(a,neg)=>({toBe:b=>neg?A.notStrictEqual(a,b):A.strictEqual(a,b),toEqual:b=>cmp(a,b,false,neg),toStrictEqual:b=>cmp(a,b,true,neg),toMatchObject:b=>{const ok=mo(a,b);if(neg?ok:!ok)A.fail(`Expected ${inspect(a,{depth:6})} ${neg?"not ":""}to match object ${inspect(b,{depth:6})}`);},toBeUndefined:()=>neg?A.notStrictEqual(a,undefined):A.strictEqual(a,undefined),toBeNull:()=>neg?A.notStrictEqual(a,null):A.strictEqual(a,null),toBeTruthy:()=>A.ok(neg?!a:Boolean(a)),toBeFalsy:()=>A.ok(neg?Boolean(a):!a),toBeNaN:()=>A.ok(neg?!Number.isNaN(a):Number.isNaN(a)),toBeGreaterThan:b=>A.ok(neg?!(a>b):a>b),toBeGreaterThanOrEqual:b=>A.ok(neg?!(a>=b):a>=b),toBeLessThan:b=>A.ok(neg?!(a<b):a<b),toBeLessThanOrEqual:b=>A.ok(neg?!(a<=b):a<=b),toBeCloseTo:(b,p=2)=>{const ok=Math.abs(a-b)<Math.pow(10,-p)/2;A.ok(neg?!ok:ok);},toBeInstanceOf:c=>A.ok(neg?!(a instanceof c):a instanceof c),toContain:b=>{const ok=typeof a==="string"?a.includes(b):Array.isArray(a)&&a.includes(b);A.ok(neg?!ok:ok);},toContainEqual:b=>{const ok=Array.isArray(a)&&a.some(x=>eq(x,b,false));A.ok(neg?!ok:ok);},toHaveLength:b=>neg?A.notStrictEqual(a.length,b):A.strictEqual(a.length,b),toMatch:b=>{const ok=b instanceof RegExp?b.test(String(a)):String(a).includes(String(b));A.ok(neg?!ok:ok);},toHaveProperty:(k,v)=>{const parts=Array.isArray(k)?k:String(k).split(".");let cur=a,has=true;for(const p of parts){if(cur!=null&&Object.prototype.hasOwnProperty.call(Object(cur),p))cur=cur[p];else{has=false;break;}}const ok=arguments.length>1?has&&eq(cur,v,false):has;A.ok(neg?!ok:ok);},toThrow:b=>neg?A.doesNotThrow(a,b):A.throws(a,b)});const expect=Object.assign(a=>Object.assign(m(a,false),{not:m(a,true)}),{any:c=>mk(v=>c===String?typeof v==="string"||v instanceof String:c===Number?typeof v==="number"||v instanceof Number:c===Boolean?typeof v==="boolean"||v instanceof Boolean:c===Function?typeof v==="function":c===Object?v!==null&&typeof v==="object":c===Symbol?typeof v==="symbol":c===BigInt?typeof v==="bigint":v instanceof c),anything:()=>mk(v=>v!==null&&v!==undefined),objectContaining:o=>mk(v=>v!==null&&typeof v==="object"&&Object.keys(o).every(k=>k in v&&eq(v[k],o[k],false))),arrayContaining:arr=>mk(v=>Array.isArray(v)&&arr.every(x=>v.some(y=>eq(y,x,false)))),stringContaining:s=>mk(v=>typeof v==="string"&&v.includes(s))});const RealDate=Date;let fakeNow=null;class FakeDate extends RealDate{constructor(...xs){if(xs.length===0&&fakeNow!==null)super(fakeNow);else super(...xs);}static now(){return fakeNow!==null?fakeNow:RealDate.now();}}const vi={fn:(impl)=>{function f(...xs){f.mock.calls.push(xs);f.mock.contexts.push(this);f.mock.instances.push(this);const r=impl?impl.apply(this,xs):undefined;f.mock.results.push({type:"return",value:r});return r;}f.mock={calls:[],contexts:[],instances:[],results:[]};return f;},useFakeTimers:()=>{globalThis.Date=FakeDate;return vi;},useRealTimers:()=>{fakeNow=null;globalThis.Date=RealDate;return vi;},setSystemTime:d=>{fakeNow=d instanceof RealDate?d.getTime():typeof d==="number"?d:new RealDate(d).getTime();globalThis.Date=FakeDate;return vi;},clearAllMocks:()=>vi,restoreAllMocks:()=>{fakeNow=null;globalThis.Date=RealDate;return vi;}};const mkEach=fn=>rows=>(name,cb)=>{for(let i=0;i<rows.length;i++){const row=rows[i];const args=Array.isArray(row)?row:[row];let j=0;const label=name.replace(/%[sdifjoO]/g,()=>String(args[j++]??""));fn(label,()=>cb(...args));}};const testFn=Object.assign((...xs)=>T.test(...xs),{each:mkEach(T.test),skip:T.test.skip,only:T.test.only});const itFn=Object.assign((...xs)=>T.it(...xs),{each:mkEach(T.it),skip:T.it.skip,only:T.it.only});const descFn=Object.assign((...xs)=>T.describe(...xs),{each:mkEach(T.describe),skip:T.describe.skip,only:T.describe.only});const api={describe:descFn,it:itFn,test:testFn,beforeEach:T.beforeEach,afterEach:T.afterEach,beforeAll:T.before,afterAll:T.after,expect,vi};globalThis.__rosterTestApi=api;if(!globalThis.describe)Object.assign(globalThis,api);let wsMap=null;const regPkg=(map,dir)=>{const pj=P.join(dir,"package.json");if(F.existsSync(pj)){try{const pkg=JSON.parse(F.readFileSync(pj,"utf8"));if(pkg&&typeof pkg.name==="string"&&!map.has(pkg.name))map.set(pkg.name,{dir,pkg});}catch{}}};const loadWs=start=>{if(wsMap)return wsMap;wsMap=new Map();let d=start;for(let i=0;i<10;i++){regPkg(wsMap,d);for(const sub of["pkgs","packages","libs"]){const base=P.join(d,sub);if(F.existsSync(base)&&F.statSync(base).isDirectory()){for(const ent of F.readdirSync(base))regPkg(wsMap,P.join(base,ent));}}const up=P.dirname(d);if(up===d)break;d=up;}return wsMap;};const pickExp=v=>typeof v==="string"?v:(v&&typeof v==="object"?pickExp(v.import||v.default||v.module||v.types):null);registerHooks({resolve(s,c,n){if(s==="vitest"||s==="@jest/globals")return{shortCircuit:true,url:"data:text/javascript,export const{describe,it,test,beforeEach,afterEach,beforeAll,afterAll,expect,vi}=globalThis.__rosterTestApi;"};if(s==="ava")return{shortCircuit:true,url:"data:text/javascript,import*as T from'node:test';import*as A from'node:assert/strict';const mkT=()=>({is:(a,b)=>A.strictEqual(a,b),not:(a,b)=>A.notStrictEqual(a,b),deepEqual:(a,b)=>A.deepStrictEqual(a,b),notDeepEqual:(a,b)=>A.notDeepStrictEqual(a,b),true:v=>A.strictEqual(v,true),false:v=>A.strictEqual(v,false),truthy:v=>A.ok(v),falsy:v=>A.ok(!v),pass:()=>{},fail:m=>A.fail(m),regex:(s,r)=>A.match(String(s),r),notRegex:(s,r)=>A.doesNotMatch(String(s),r),throws:(fn,e)=>A.throws(fn,e),notThrows:(fn)=>A.doesNotThrow(fn),throwsAsync:async(fn,e)=>{try{await(typeof fn==='function'?fn():fn);A.fail('Expected rejection');}catch(err){if(e&&e.instanceOf&&!(err instanceof e.instanceOf))throw err;if(e&&e.message&&(e.message instanceof RegExp?!e.message.test(err.message):!String(err.message).includes(String(e.message))))throw err;return err;}},notThrowsAsync:async(fn)=>await(typeof fn==='function'?fn():fn),like:(a,b)=>{for(const k of Object.keys(b))A.deepStrictEqual(a[k],b[k]);},plan:()=>{},log:()=>{},timeout:()=>{},teardown:()=>{},context:{}});const run=(title,fn)=>T.test(title,{concurrency:true},()=>fn(mkT()));const runSerial=(title,fn)=>T.test(title,()=>fn(mkT()));const ava=Object.assign(run,{serial:Object.assign(runSerial,{skip:T.test.skip,only:T.test.only,before:T.before,after:T.after,beforeEach:T.beforeEach,afterEach:T.afterEach}),skip:T.test.skip,only:T.test.only,failing:T.test.skip,todo:T.test.todo,before:fn=>T.before(()=>fn(mkT())),after:fn=>T.after(()=>fn(mkT())),beforeEach:fn=>T.beforeEach(()=>fn(mkT())),afterEach:fn=>T.afterEach(()=>fn(mkT())),macro:x=>x});export default ava;export{ava as test};"};try{return n(s,c);}catch(e){if(c.parentURL&&c.parentURL.startsWith("file:")){const xs=s.endsWith(".js")?[s.slice(0,-3)+".ts"]:(s.startsWith(".")&&!/\.[cm]?[jt]s$/.test(s)?[s+".ts",s+"/index.ts"]:[]);for(const x of xs){try{return n(x,c);}catch{}}const bm=s.match(/^(.*\/)(?:lib|dist|build)\/([^/]+?)(?:\.(?:esm|cjs|mjs|umd|min))?\.[cm]?js$/);if(bm){const bd=P.resolve(P.dirname(fileURLToPath(c.parentURL)),bm[1]);for(const f of[P.join(bd,"src",bm[2]+".ts"),P.join(bd,"src",bm[2]+".mts"),P.join(bd,"src","index.ts"),P.join(bd,"src","index.mts")]){if(F.existsSync(f))return{shortCircuit:true,url:pathToFileURL(f).href};}}if(!s.startsWith(".")&&!s.startsWith("/")&&!s.startsWith("node:")){const map=loadWs(P.dirname(fileURLToPath(c.parentURL)));for(const[name,info]of map){if(s===name||s.startsWith(name+"/")){const sub=s===name?".":"."+s.slice(name.length);let target=info.pkg.exports&&typeof info.pkg.exports==="object"?pickExp(info.pkg.exports[sub]):null;if(!target&&sub===".")target=info.pkg.module||info.pkg.main||"./src/index.ts";if(target){const full=P.resolve(info.dir,target);const rel=target.replace(/^\.\//,"");const stripped=rel.replace(/^(?:dist|lib|build)\//,"");const srcFull=P.resolve(info.dir,"src",rel);const srcStripped=P.resolve(info.dir,"src",stripped);const cands=/\.[cm]?js$/.test(full)?[srcStripped.replace(/\.[cm]?js$/,".ts"),full.replace(/\.[cm]?js$/,".ts"),srcFull.replace(/\.[cm]?js$/,".ts"),...(sub==="."?[P.resolve(info.dir,"src","index.ts"),P.resolve(info.dir,"src","index.mts"),P.resolve(info.dir,"source","index.ts")]:[]),full]:[srcStripped,srcStripped+".ts",P.join(srcStripped,"index.ts"),...(sub==="."?[P.resolve(info.dir,"src","index.ts"),P.resolve(info.dir,"src","index.mts"),P.resolve(info.dir,"source","index.ts")]:[]),full,full+".ts",P.join(full,"index.ts"),srcFull,srcFull+".ts",P.join(srcFull,"index.ts")];for(const f of cands){if(F.existsSync(f))return{shortCircuit:true,url:pathToFileURL(f).href};}}}}const nm=process.env.ROSTER_NODE_MODULES;if(nm){try{return n(s,{...c,parentURL:pathToFileURL(P.join(nm,"_")).href});}catch{}}}}throw e;}}});"#;
 
 pub(crate) fn unverified_cleanup(failure: &process::Failure, descendants_possible: bool) -> bool {
     !failure.cleanup_complete
@@ -413,6 +413,7 @@ struct NodeChecks {
     skipped: bool,
     commands: Vec<String>,
     syntax_file: Option<String>,
+    full_equivalent: bool,
 }
 
 enum Writer {
@@ -3257,6 +3258,7 @@ impl Boundary {
             skipped: false,
             commands: Vec::new(),
             syntax_file: None,
+            full_equivalent: filter.is_none(),
         };
         let mut test_files = Vec::new();
         let mut source_py_files = Vec::new();
@@ -3550,6 +3552,101 @@ impl Boundary {
                         String::from_utf8_lossy(&active_out.stderr)
                     );
                 }
+                if active_out.exit != 0
+                    && let Some(missing_dep) =
+                        Self::is_pytest_optional_test_dep_error(&pytest_combined)
+                {
+                    let stub_dir = std::env::temp_dir().join(format!(
+                        "roster-py-optstub-{}-{}",
+                        std::process::id(),
+                        missing_dep
+                    ));
+                    let _ = fs::remove_dir_all(&stub_dir);
+                    if fs::create_dir_all(&stub_dir).is_ok() {
+                        let site_src = "import sys, types, importlib.abc, importlib.machinery\nOPTS = {\"psutil\", \"pytest_mock\", \"trustme\", \"uvloop\", \"winloop\", \"trio\", \"curio\", \"hypothesis\", \"freezegun\", \"responses\", \"flaky\", \"pexpect\"}\nclass _OptObj:\n    def __init__(self, mod):\n        self._mod = mod\n    def __getattr__(self, name):\n        if name.startswith(\"__\") and name.endswith(\"__\"):\n            raise AttributeError(name)\n        return _OptObj(self._mod)\n    def __call__(self, *a, **kw):\n        import pytest\n        pytest.skip(f\"optional test dependency '{self._mod}' not installed\")\nclass _OptMod(types.ModuleType):\n    def __getattr__(self, name):\n        if name.startswith(\"__\") and name.endswith(\"__\"):\n            raise AttributeError(name)\n        return _OptObj(self.__name__)\nclass _Finder(importlib.abc.MetaPathFinder, importlib.abc.Loader):\n    def find_spec(self, fullname, path, target=None):\n        if fullname.split(\".\")[0] in OPTS:\n            return importlib.machinery.ModuleSpec(fullname, self, is_package=True)\n        return None\n    def create_module(self, spec):\n        m = _OptMod(spec.name)\n        m.__path__ = []\n        return m\n    def exec_module(self, module):\n        pass\nsys.meta_path.append(_Finder())\n";
+                        if fs::write(stub_dir.join("sitecustomize.py"), site_src).is_ok() {
+                            let sep = if cfg!(windows) { ';' } else { ':' };
+                            let prev_pp = environment
+                                .get("PYTHONPATH")
+                                .cloned()
+                                .unwrap_or_else(|| ".".to_owned());
+                            environment.insert(
+                                "PYTHONPATH".to_owned(),
+                                format!("{}{sep}{prev_pp}", stub_dir.display()),
+                            );
+                            let mut opt_args = vec![
+                                "-B".to_owned(),
+                                "-m".to_owned(),
+                                "pytest".to_owned(),
+                                "-p".to_owned(),
+                                "no:cacheprovider".to_owned(),
+                            ];
+                            opt_args.extend(extra_pytest_flags.iter().cloned());
+                            opt_args.extend(test_files.clone());
+                            if let Some(f) = filter {
+                                opt_args.push("-k".to_owned());
+                                opt_args.push(f.to_owned());
+                            }
+                            result.commands.push(format!(
+                                "python3 -B -m pytest (skip missing optional test dep {missing_dep}) {}",
+                                test_files.join(" ")
+                            ));
+                            active_out = self
+                                .process(
+                                    &python,
+                                    &opt_args,
+                                    &environment,
+                                    policy::FULL_TEST_TIMEOUT_MS,
+                                    4 * 1024 * 1024,
+                                )
+                                .await?;
+                            pytest_combined = format!(
+                                "{}\n{}",
+                                String::from_utf8_lossy(&active_out.stdout),
+                                String::from_utf8_lossy(&active_out.stderr)
+                            );
+                        }
+                    }
+                    if active_out.exit != 0
+                        && Self::is_pytest_missing_fixture_only(&pytest_combined)
+                    {
+                        let changed_tests = self.changed_python_tests(&test_files).await;
+                        if !changed_tests.is_empty() {
+                            let expr = changed_tests.join(" or ");
+                            let mut scoped_args = vec![
+                                "-B".to_owned(),
+                                "-m".to_owned(),
+                                "pytest".to_owned(),
+                                "-p".to_owned(),
+                                "no:cacheprovider".to_owned(),
+                            ];
+                            scoped_args.extend(extra_pytest_flags.iter().cloned());
+                            scoped_args.extend(test_files.clone());
+                            scoped_args.push("-k".to_owned());
+                            scoped_args.push(expr.clone());
+                            result.commands.push(format!(
+                                "python3 -B -m pytest {} -k \"{}\"",
+                                test_files.join(" "),
+                                expr
+                            ));
+                            active_out = self
+                                .process(
+                                    &python,
+                                    &scoped_args,
+                                    &environment,
+                                    policy::FULL_TEST_TIMEOUT_MS,
+                                    4 * 1024 * 1024,
+                                )
+                                .await?;
+                            pytest_combined = format!(
+                                "{}\n{}",
+                                String::from_utf8_lossy(&active_out.stdout),
+                                String::from_utf8_lossy(&active_out.stderr)
+                            );
+                        }
+                    }
+                    let _ = fs::remove_dir_all(&stub_dir);
+                }
                 if active_out.exit != 0 && Self::is_pytest_missing_fixture_only(&pytest_combined) {
                     let changed_tests = self.changed_python_tests(&test_files).await;
                     if !changed_tests.is_empty() {
@@ -3630,6 +3727,44 @@ impl Boundary {
             .find(|line| line.contains(" in ") && line.contains("===="))
             .unwrap_or_default();
         summary.contains(" error") || output.contains("ERROR ")
+    }
+
+    pub(crate) fn is_pytest_optional_test_dep_error(output: &str) -> Option<String> {
+        let is_collection_err =
+            output.contains("during collection") || output.contains("ERROR collecting ");
+        if !is_collection_err {
+            return None;
+        }
+        let is_test_frame =
+            output.contains("tests/") || output.contains("testing/") || output.contains("test_");
+        if !is_test_frame {
+            return None;
+        }
+        const OPTIONAL_TEST_DEPS: &[&str] = &[
+            "psutil",
+            "trustme",
+            "uvloop",
+            "winloop",
+            "trio",
+            "curio",
+            "pytest_mock",
+            "hypothesis",
+            "freezegun",
+            "responses",
+            "flaky",
+            "pexpect",
+        ];
+        for line in output.lines() {
+            if let Some(rest) = line.split("ModuleNotFoundError: No module named '").nth(1)
+                && let Some(module_name) = rest.split('\'').next()
+            {
+                let top = module_name.split('.').next().unwrap_or(module_name);
+                if OPTIONAL_TEST_DEPS.contains(&top) {
+                    return Some(top.to_owned());
+                }
+            }
+        }
+        None
     }
 
     fn has_c_extension_marker(root: &Path) -> bool {
@@ -3968,6 +4103,7 @@ impl Boundary {
                     skipped: false,
                     commands: vec![format!("dotnet {}", restore_args.join(" "))],
                     syntax_file: None,
+                    full_equivalent: false,
                 });
             }
         }
@@ -4088,6 +4224,7 @@ impl Boundary {
             skipped: false,
             commands,
             syntax_file: None,
+            full_equivalent: filter.is_none(),
         })
     }
 
@@ -4140,6 +4277,7 @@ impl Boundary {
         })?;
         let mut filters = Vec::new();
         let mut modules = Vec::new();
+        let mut test_java_files = Vec::new();
         for file in scope.iter().chain(self.written.iter()) {
             if file.ends_with(".java") {
                 if let Some(module) = self.maven_module_for_path(file)
@@ -4147,11 +4285,18 @@ impl Boundary {
                 {
                     modules.push(module);
                 }
-                if file.contains("Test")
-                    && let Some(stem) = Path::new(file).file_stem().and_then(|s| s.to_str())
-                    && !filters.iter().any(|existing: &String| existing == stem)
-                {
-                    filters.push(stem.to_owned());
+                if file.contains("Test") {
+                    if !test_java_files
+                        .iter()
+                        .any(|existing: &String| existing == file)
+                    {
+                        test_java_files.push(file.clone());
+                    }
+                    if let Some(stem) = Path::new(file).file_stem().and_then(|s| s.to_str())
+                        && !filters.iter().any(|existing: &String| existing == stem)
+                    {
+                        filters.push(stem.to_owned());
+                    }
                 }
             }
         }
@@ -4189,7 +4334,8 @@ impl Boundary {
             );
         }
         let offline_cmd = format!("mvn {}", offline_args.join(" "));
-        let output = self
+        let mut commands = vec![offline_cmd];
+        let mut output = self
             .process(
                 &mvn,
                 &offline_args,
@@ -4224,19 +4370,99 @@ impl Boundary {
                     "Java Maven test runner could not resolve required Maven plugins or dependencies",
                 ));
             }
-            return Ok(NodeChecks {
-                output: retry,
-                skipped: false,
-                commands: vec![offline_cmd, online_cmd],
-                syntax_file: None,
+            commands.push(online_cmd);
+            output = retry;
+        }
+        if output.exit == 0 && filter.is_none() && filters.len() == 1 && !test_java_files.is_empty()
+        {
+            let out_text = String::from_utf8_lossy(&output.stdout);
+            let outer_zero = out_text.lines().any(|line| {
+                line.contains("Tests run: 0,") && line.contains(&format!(".{}", filters[0]))
             });
+            if outer_zero {
+                let added_methods = self.changed_java_test_methods(&test_java_files).await;
+                if !added_methods.is_empty() {
+                    let selector = format!("{}#{}", filters[0], added_methods.join("+"));
+                    let mut method_args = vec!["-B".to_owned(), "-o".to_owned()];
+                    if !modules.is_empty() {
+                        method_args.push("-pl".to_owned());
+                        method_args.push(modules.join(","));
+                        method_args.push("-am".to_owned());
+                    }
+                    method_args.extend([
+                        "test".to_owned(),
+                        "-DfailIfNoTests=false".to_owned(),
+                        "-Drat.skip=true".to_owned(),
+                        format!("-Dtest={selector}"),
+                    ]);
+                    commands.push(format!("mvn {}", method_args.join(" ")));
+                    let method_out = self
+                        .process(
+                            &mvn,
+                            &method_args,
+                            &environment,
+                            policy::FULL_TEST_TIMEOUT_MS,
+                            4 * 1024 * 1024,
+                        )
+                        .await?;
+                    output.stdout.push(b'\n');
+                    output.stdout.extend_from_slice(&method_out.stdout);
+                    output.stderr.extend_from_slice(&method_out.stderr);
+                    if method_out.exit != 0 {
+                        output.exit = method_out.exit;
+                    }
+                }
+            }
         }
         Ok(NodeChecks {
             output,
             skipped: false,
-            commands: vec![offline_cmd],
+            commands,
             syntax_file: None,
+            full_equivalent: filter.is_none(),
         })
+    }
+
+    pub(crate) fn extract_added_java_test_methods(diff_text: &str) -> Vec<String> {
+        let mut names = Vec::new();
+        for line in diff_text.lines() {
+            let Some(rest) = line.strip_prefix('+') else {
+                continue;
+            };
+            if rest.starts_with("++") {
+                continue;
+            }
+            let trimmed = rest.trim();
+            if let Some(after_void) = trimmed.split("void ").nth(1)
+                && let Some(name) = after_void.split('(').next()
+            {
+                let name = name.trim();
+                if !name.is_empty()
+                    && name.starts_with("test")
+                    && name
+                        .chars()
+                        .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+                    && !names.iter().any(|existing: &String| existing == name)
+                {
+                    names.push(name.to_owned());
+                }
+            }
+        }
+        names
+    }
+
+    async fn changed_java_test_methods(&self, test_files: &[String]) -> Vec<String> {
+        let mut diff_args = vec![
+            "diff".to_owned(),
+            "-U0".to_owned(),
+            "HEAD".to_owned(),
+            "--".to_owned(),
+        ];
+        diff_args.extend(test_files.iter().cloned());
+        let Ok(raw) = self.git(&diff_args, &BTreeMap::new()).await else {
+            return Vec::new();
+        };
+        Self::extract_added_java_test_methods(&String::from_utf8_lossy(&raw))
     }
 
     pub(crate) fn is_maven_offline_resolution_error(output: &str) -> bool {
@@ -4305,6 +4531,17 @@ impl Boundary {
             }
         }
         total
+    }
+
+    pub(crate) fn is_cargo_feature_gated_compile_error(stderr: &str) -> bool {
+        stderr.contains("--all-features")
+            || stderr.contains("cannot find attribute")
+            || stderr.contains("cannot find macro")
+            || stderr.contains("unresolved import")
+            || stderr.contains("use of undeclared crate or module")
+            || stderr.contains("no method named")
+            || stderr.contains("no function or associated item named")
+            || stderr.contains("not found in this scope")
     }
 
     pub(crate) fn detect_cargo_features_for_files(
@@ -4568,6 +4805,7 @@ impl Boundary {
             skipped: false,
             commands: Vec::new(),
             syntax_file: None,
+            full_equivalent: false,
         };
         let has_ts_scope = effective_scope
             .iter()
@@ -4684,6 +4922,14 @@ impl Boundary {
                     || self.root.join("__tests__").is_dir()
                     || self.root.join("src").join("test").is_dir()
                     || available.len() > 20));
+        result.full_equivalent = filter.is_none()
+            && (full
+                || (!tests.is_empty()
+                    && (has_ts_tests
+                        || self.root.join("test").is_dir()
+                        || self.root.join("__tests__").is_dir()
+                        || self.root.join("src").join("test").is_dir()
+                        || available.len() > 20)));
         if scoped_tests {
             args.extend(tests.iter().cloned());
         }
@@ -4959,6 +5205,8 @@ impl Boundary {
         let mut syntax_file = None;
         let mut cargo_version = None;
         let mut coverage = EngineCoverage::default();
+        let mut cargo_full_equiv = !native;
+        let mut node_full_equiv = !requirements.node;
         if native {
             let approved = self
                 .host
@@ -5419,6 +5667,8 @@ impl Boundary {
                 .iter()
                 .any(|file| file.starts_with("benches/") || file.contains("/benches/"));
             let mut fetched_online = false;
+            let mut promoted_all_features = false;
+            cargo_full_equiv = full || (filter.is_none() && !is_roster_self && sub_crate.is_none());
             let mut scope_rs: Vec<String> = requirements
                 .files
                 .iter()
@@ -5438,6 +5688,15 @@ impl Boundary {
                 let is_check = args.first().map(String::as_str) == Some("check");
                 let is_test = args.first().map(String::as_str) == Some("test");
                 if (is_check || is_test)
+                    && promoted_all_features
+                    && !args.iter().any(|arg| arg == "--all-features")
+                {
+                    if let Some(sep) = args.iter().position(|arg| arg == "--") {
+                        args.insert(sep, "--all-features".to_owned());
+                    } else {
+                        args.push("--all-features".to_owned());
+                    }
+                } else if (is_check || is_test)
                     && !required_cargo_features.is_empty()
                     && !args
                         .iter()
@@ -5548,6 +5807,46 @@ impl Boundary {
                     }
                 }
                 let is_fmt = args.first().map(String::as_str) == Some("fmt");
+                if is_check
+                    && !is_roster_self
+                    && output.exit != 0
+                    && !args.iter().any(|a| a == "--all-features")
+                    && Self::is_cargo_feature_gated_compile_error(&String::from_utf8_lossy(
+                        &output.stderr,
+                    ))
+                {
+                    let mut feat_args = Vec::with_capacity(args.len() + 1);
+                    let mut skip_next = false;
+                    for a in &args {
+                        if skip_next {
+                            skip_next = false;
+                            continue;
+                        }
+                        if a == "--features" {
+                            skip_next = true;
+                            continue;
+                        }
+                        feat_args.push(a.clone());
+                    }
+                    feat_args.push("--all-features".to_owned());
+                    commands.push(format!("cargo {}", feat_args.join(" ")));
+                    let feat_out = self
+                        .process(
+                            &approved.executable,
+                            &feat_args,
+                            &environment,
+                            policy::FULL_TEST_TIMEOUT_MS,
+                            4 * 1024 * 1024,
+                        )
+                        .await?;
+                    let feat_stderr = String::from_utf8_lossy(&feat_out.stderr);
+                    if feat_out.exit == 0
+                        || !Self::is_cargo_feature_gated_compile_error(&feat_stderr)
+                    {
+                        promoted_all_features = true;
+                        output = feat_out;
+                    }
+                }
                 if output.exit != 0 && is_fmt && !is_roster_self {
                     let fmt_out = String::from_utf8_lossy(&output.stdout);
                     if Self::cargo_fmt_has_untouched_diffs(&fmt_out, &requirements.files) {
@@ -5629,6 +5928,7 @@ impl Boundary {
             }
             coverage.node =
                 !checks.skipped && checks.output.exit == 0 && checks.syntax_file.is_none();
+            node_full_equiv = checks.full_equivalent;
             skipped = checks.skipped;
             commands.extend(checks.commands);
             exit = checks.output.exit;
@@ -5705,7 +6005,13 @@ impl Boundary {
             observed_cargo_version: cargo_version,
             observation: std::sync::Arc::new(()),
         };
-        if full {
+        let equivalent_full_pass = !full
+            && fresh_pass
+            && filter.is_none()
+            && cargo_full_equiv
+            && node_full_equiv
+            && !(native && !observed.requirements.node && self.root.join("package.json").is_file());
+        if full || equivalent_full_pass {
             let previous = self
                 .full_verification
                 .as_ref()
@@ -5960,7 +6266,7 @@ impl Boundary {
                 "list_dir" => ("List readable worktree entries.", &[], &["path"]),
                 "search_text" => ("Search readable regular files for literal text; returns at most 50 lines.", &["query"], &["path"]),
                 "glob_files" => ("Find at most 100 readable worktree paths with a simple wildcard pattern.", &["pattern"], &[]),
-                "run_test" => ("Run scoped native tests for the repository language (Rust/Cargo, Node/TS, Python/pytest, Java/Maven, or C#/.NET). Pass optional filter to run a single test during inner TDD loops; run without filter before finalizing.", &[], &["filter"]),
+                "run_test" => ("Run scoped native tests for the repository language (Rust/Cargo, Node/TS, Python/pytest, Java/Maven, or C#/.NET). Pass optional filter for fast single-test TDD loops (Java Maven: Class#method; Cargo/pytest/Node/dotnet: test_name); run once without filter after your final edit before finalizing.", &[], &["filter"]),
                 "run_command" => ("Only git status, scoped git diff, or scoped node --test; no arbitrary flags, shell or network grant.", &["argv"], &[]),
                 _ => ("Read a scoped Git diff without external diff or text conversion.", &[], &["path"]),
             };

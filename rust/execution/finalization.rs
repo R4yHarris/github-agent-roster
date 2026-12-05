@@ -562,10 +562,11 @@ impl Attempt {
         .contains(&call.name.as_str());
         if let Err(error) = &result {
             let recoverable_readonly_denial = is_readonly_call
-                && error.name == "ToolAccessError"
-                && error
-                    .message
-                    .contains("secrets, Git metadata, policy, workflows, contracts, or debug logs");
+                && (error.name == "OutsideWorktreeError"
+                    || (error.name == "ToolAccessError"
+                        && error.message.contains(
+                            "secrets, Git metadata, policy, workflows, contracts, or debug logs",
+                        )));
             if error.name != "ToolUsageError"
                 && error.name != "TypeError"
                 && error.code != Some("ENOENT")

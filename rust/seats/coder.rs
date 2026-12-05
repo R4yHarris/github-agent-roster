@@ -2136,11 +2136,21 @@ impl<T: Transport, O: Observer> Driver<'_, T, O> {
                             progress.repair(&response, chat.last_response(), config)?,
                         ));
                         if repeat_failure_streak >= 2 {
+                            let member_hint = if sig.1.contains("CS1061")
+                                || sig.1.contains("E0599")
+                                || sig.1.contains("AttributeError")
+                                || sig.1.contains("MethodNotFound")
+                                || sig.1.contains("cannot find")
+                            {
+                                " A member/method lookup failed repeatedly: call search_text or read_file on the target class/module source to verify its actual API; Original Ask requirements and real repository methods govern over unverified example names."
+                            } else {
+                                ""
+                            };
                             messages.push(message(
                                 "user",
                                 Text::from(format!(
-                                    "Stuck detector: the same failure signature repeated ({}x: {}). Stop tweaking symptoms; call git_diff to inspect your exact edits against base code, question your core assumption, and switch to a structurally different approach.",
-                                    repeat_failure_streak, sig.1
+                                    "Stuck detector: the same failure signature repeated ({}x: {}). Stop tweaking symptoms; call git_diff to inspect your exact edits against base code, question your core assumption, and switch to a structurally different approach.{}",
+                                    repeat_failure_streak, sig.1, member_hint
                                 ).as_str()),
                             ));
                         }
@@ -2225,8 +2235,14 @@ impl<T: Transport, O: Observer> Driver<'_, T, O> {
                 attempt.workspace_close(&summary)?;
             }
             if let Err(error) = attempt.workspace().require_closed() {
-                progress.correction("checklist", 2)?;
-                messages.push(message("user", Text::from(error.message.as_str())));
+                progress.correction("checklist", 4)?;
+                messages.push(message(
+                    "user",
+                    Text::from(format!(
+                        "{} Call update_checklist with {{\"items\":[{{\"id\":<n>,\"status\":\"done\",\"evidence\":\"<cite observed file path or passing run_test>\"}}]}} for every remaining pending or blocked check, then emit your concise final summary.",
+                        error.message
+                    ).as_str()),
+                ));
                 continue;
             }
             if !preparation::readme_status(boundary)? {
