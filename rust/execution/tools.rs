@@ -3706,7 +3706,10 @@ impl Boundary {
                     }
                     let _ = fs::remove_dir_all(&stub_dir);
                 }
-                if active_out.exit != 0 && Self::is_pytest_missing_fixture_only(&pytest_combined) {
+                if active_out.exit != 0
+                    && (Self::is_pytest_missing_fixture_only(&pytest_combined)
+                        || Self::is_pytest_missing_generated_data_only(&pytest_combined))
+                {
                     let changed_tests = self.changed_python_tests(&test_files).await;
                     if !changed_tests.is_empty() {
                         let expr = changed_tests.join(" or ");
@@ -3869,6 +3872,12 @@ impl Boundary {
             .find(|line| line.contains(" in ") && line.contains("===="))
             .unwrap_or_default();
         (summary.contains(" error") || output.contains("ERROR ")) && !summary.contains(" failed")
+    }
+
+    pub(crate) fn is_pytest_missing_generated_data_only(output: &str) -> bool {
+        output.contains("data files are not available")
+            || output.contains("did not build the data files")
+            || output.contains("make import-cldr")
     }
 
     async fn changed_python_tests(&self, test_files: &[String]) -> Vec<String> {
