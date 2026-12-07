@@ -2501,6 +2501,36 @@ fn pytest_missing_fixture_detector_distinguishes_plugin_errors_from_real_failure
     assert!(!tools::Boundary::is_missing_js_test_framework(
         "AssertionError: expected 1 to equal 2"
     ));
+    assert!(tools::Boundary::is_pytest_missing_generated_data_only(
+        "RuntimeError: The babel data files are not available. Just make sure to run \"make import-cldr\""
+    ));
+    assert!(!tools::Boundary::is_pytest_missing_generated_data_only(
+        "AssertionError: 1 != 2"
+    ));
+    let huge = Value::object(vec![
+        ("exit_code", Value::Number(0.0)),
+        (
+            "stdout",
+            Value::string(&format!("{}{}", "H".repeat(5000), "T".repeat(15000))),
+        ),
+    ]);
+    let bounded = coder::bound_tool_result_for_transcript("run_test", huge.clone());
+    let bounded_stdout = bounded
+        .get("stdout")
+        .and_then(Value::as_string)
+        .and_then(|t| t.to_utf8().ok())
+        .unwrap_or_default();
+    assert!(bounded_stdout.contains("truncated"));
+    assert!(bounded_stdout.starts_with(&"H".repeat(100)));
+    assert!(bounded_stdout.ends_with(&"T".repeat(100)));
+    assert!(bounded_stdout.len() < 13_000);
+    let untouched = coder::bound_tool_result_for_transcript("read_file", huge);
+    let untouched_stdout = untouched
+        .get("stdout")
+        .and_then(Value::as_string)
+        .and_then(|t| t.to_utf8().ok())
+        .unwrap_or_default();
+    assert_eq!(untouched_stdout.len(), 20_000);
 }
 
 #[test]

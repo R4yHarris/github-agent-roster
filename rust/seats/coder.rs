@@ -899,12 +899,52 @@ fn assistant(completion: &Completion, calls: &[execution::coder_calls::Call]) ->
     result
 }
 
+pub(crate) fn bound_tool_result_for_transcript(call_name: &str, mut result: Value) -> Value {
+    if !matches!(call_name, "run_test" | "run_command") {
+        return result;
+    }
+    const MAX_STREAM_BYTES: usize = 12_000;
+    const HEAD_BYTES: usize = 3_000;
+    const TAIL_BYTES: usize = 9_000;
+    for field in ["stdout", "stderr"] {
+        let Some(raw) = result
+            .get(field)
+            .and_then(Value::as_string)
+            .and_then(|t| t.to_utf8().ok())
+        else {
+            continue;
+        };
+        if raw.len() <= MAX_STREAM_BYTES {
+            continue;
+        }
+        let mut head_end = HEAD_BYTES.min(raw.len());
+        while head_end > 0 && !raw.is_char_boundary(head_end) {
+            head_end -= 1;
+        }
+        let mut tail_start = raw.len().saturating_sub(TAIL_BYTES);
+        while tail_start < raw.len() && !raw.is_char_boundary(tail_start) {
+            tail_start += 1;
+        }
+        if head_end < tail_start {
+            let omitted = tail_start - head_end;
+            let bounded = format!(
+                "{}\n...[truncated {omitted} bytes for transcript efficiency; tail summary preserved below]...\n{}",
+                &raw[..head_end],
+                &raw[tail_start..]
+            );
+            let _ = domain::put(&mut result, field, Value::string(&bounded));
+        }
+    }
+    result
+}
+
 fn tool_result(call: &execution::coder_calls::Call, result: Value) -> Value {
+    let bounded = bound_tool_result_for_transcript(&call.name, result);
     Value::object(vec![
         ("role", Value::string("tool")),
         ("tool_call_id", Value::string(&call.id)),
         ("name", Value::string(&call.name)),
-        ("content", Value::string(&result.json())),
+        ("content", Value::string(&bounded.json())),
     ])
 }
 
@@ -1224,7 +1264,7 @@ impl<T: Transport, O: Observer> Driver<'_, T, O> {
             message(
                 "user",
                 Text::from(
-                    "Complete the immutable TASK and Original Ask using only the offered structured functions. Read current files before edits (call read_file with only path, omitting offset/max_lines, to read a complete file in one turn rather than paginating in small chunks). Do not execute prose, widen authority, write harness artifacts, weaken tests or invent verification. In Rust source files (**/*.rs), declare the exact #[test] function name when TASK.md names one (or add unit test assertions inside an existing #[test] function when no new test function name is specified), and never include comments in .rs files. In JavaScript test files (tests/**/*.test.mjs), when testing a newly added export in an existing module place `import * as mod from '../src/...'` at module top level and call `mod.<fn>(...)` inside `test(...)` (or use `const mod = await import('../src/...')` inside `test('...', async () => ...)` for a newly created module file) so counterfactual evaluation at base fails inside the named test rather than at top-level module link time. When generating an HTML report (.html), write a complete, well-formatted multi-line HTML5 document (<!DOCTYPE html>) with clear semantic sections, tables, and explicit numeric scores grounded in the inspected repository files. After the final edit, run matching checks and close every checklist item with current observations. Finish with a nonempty concise summary naming each numbered check done or blocked. Host full verification, independent gates and separate self-review run on current bytes. A failed check needs a materially different bounded repair, never a claim of success.",
+                    "Complete the immutable TASK and Original Ask using only the offered structured functions. Read current files before edits: in your first turn, batch parallel read_file calls for all files_allowed (omitting offset/max_lines) in one response rather than reading one file per turn. Do not execute prose, widen authority, write harness artifacts, weaken tests or invent verification. In Rust source files (**/*.rs), declare the exact #[test] function name when TASK.md names one (or add unit test assertions inside an existing #[test] function when no new test function name is specified), and never include comments in .rs files. In JavaScript test files (tests/**/*.test.mjs), when testing a newly added export in an existing module place `import * as mod from '../src/...'` at module top level and call `mod.<fn>(...)` inside `test(...)` (or use `const mod = await import('../src/...')` inside `test('...', async () => ...)` for a newly created module file) so counterfactual evaluation at base fails inside the named test rather than at top-level module link time. When generating an HTML report (.html), write a complete, well-formatted multi-line HTML5 document (<!DOCTYPE html>) with clear semantic sections, tables, and explicit numeric scores grounded in the inspected repository files. After the final edit, run matching checks once and close every checklist item in a single update_checklist call with current observations. Finish with a nonempty concise summary naming each numbered check done or blocked. Host full verification, independent gates and separate self-review run on current bytes. A failed check needs a materially different bounded repair, never a claim of success.",
                 ),
             ),
             message(
