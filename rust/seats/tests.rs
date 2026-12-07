@@ -2388,6 +2388,10 @@ fn pytest_missing_fixture_detector_distinguishes_plugin_errors_from_real_failure
     assert!(tools::Boundary::is_pytest_addopts_plugin_error(
         "pytest.PytestConfigWarning: Unknown config option: timeout"
     ));
+    assert!(tools::Boundary::is_pytest_addopts_plugin_error(
+        "pytest.PytestUnknownMarkWarning: Unknown pytest.mark.no_cover"
+    ));
+    assert!(tools::TS_IMPORT_HOOK.contains("toMatchInlineSnapshot:"));
     assert!(!tools::Boundary::is_pytest_addopts_plugin_error(
         normal_fail
     ));
