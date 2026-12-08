@@ -119,10 +119,11 @@ pub fn repository_paths(cwd: &Path) -> Result<RepositoryPaths, Error> {
         let path = text
             .strip_prefix("gitdir: ")
             .ok_or_else(|| Error::type_error("Git worktree marker must contain a gitdir path"))?;
-        directory(&resolve(&worktree, Path::new(path))?)?
+        let normalized = normalize_cross_os_git_path(path);
+        directory(&resolve(&worktree, &normalized)?)?
     };
     let common_dir = match pointer(&git_dir.join("commondir"))? {
-        Some(path) => directory(&resolve(&git_dir, Path::new(&path))?)?,
+        Some(path) => directory(&resolve(&git_dir, &normalize_cross_os_git_path(&path))?)?,
         None => git_dir.clone(),
     };
     let repository = common_dir
@@ -141,7 +142,7 @@ pub fn repository_paths(cwd: &Path) -> Result<RepositoryPaths, Error> {
     if git_dir != common_dir {
         let backlink = pointer(&git_dir.join("gitdir"))?
             .ok_or_else(|| Error::type_error("Linked worktree registration has no Git backlink"))?;
-        let backlink = resolve(&git_dir, Path::new(&backlink))?;
+        let backlink = resolve(&git_dir, &normalize_cross_os_git_path(&backlink))?;
         secure::check_components(&backlink)?;
         if file_information(&backlink)?.identity != file_information(&marker)?.identity {
             return Err(Error::type_error(
@@ -155,6 +156,26 @@ pub fn repository_paths(cwd: &Path) -> Result<RepositoryPaths, Error> {
         common_dir,
         repository,
     })
+}
+
+pub fn normalize_cross_os_git_path(raw: &str) -> PathBuf {
+    #[cfg(unix)]
+    {
+        let bytes = raw.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && (bytes[2] == b'/' || bytes[2] == b'\\')
+        {
+            let drive = (bytes[0] as char).to_ascii_lowercase();
+            let rest = raw[3..].replace('\\', "/");
+            let wsl = PathBuf::from(format!("/mnt/{drive}/{rest}"));
+            if wsl.exists() {
+                return wsl;
+            }
+        }
+    }
+    PathBuf::from(raw)
 }
 
 pub fn resolve_contracts_path(
