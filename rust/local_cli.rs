@@ -111,6 +111,8 @@ pub enum VaultCommand {
 #[derive(Debug, Clone)]
 pub enum Command {
     Help,
+    SubcommandHelp(String),
+    Version,
     Init,
     Update { check_only: bool },
     Ask(AskCommand),
@@ -318,8 +320,61 @@ fn parse_run(args: &[String]) -> Result<Run, Error> {
     })
 }
 
+pub fn subcommand_help(name: &str) -> Option<&'static str> {
+    match name {
+        "run" => Some(
+            "Usage:\n  roster run --ask-file PATH --runtime builtin [--base trunk|current|REF] [--no-fetch|--fetch] [--skip-review]\n  roster run --issue N --runtime builtin [--base trunk|current|REF] [--no-fetch|--fetch] [--skip-review]\n  roster run --seat coder --runtime builtin [--skip-review]\n  roster run --seat coder|--ask-file PATH|--issue N --runtime openshell [--base trunk|current|REF] [--no-fetch|--fetch] [--skip-review]\n\nRuns sequential builtin seats (planner -> coder -> independent reviewer) in an isolated issue worktree.\n",
+        ),
+        "doctor" => Some(
+            "Usage:\n  roster doctor\n  roster doctor --copilot [--opt-in] [--runtime PATH] [--model ID]\n  roster doctor --openshell [--opt-in] [--approve-live] [--runtime PATH] [--prover PATH] [--gateway URL] [--policy PATH] [--provider ID]\n\nChecks local prerequisites offline without contacting GitHub or printing secret values.\n",
+        ),
+        "ask" => Some(
+            "Usage:\n  roster ask \"TEXT\"\n  roster ask --pending|--cancel|--resume [\"TEXT\"]\n\nCreates a GitHub issue when gh is available, or saves a local ask draft.\n",
+        ),
+        "history" => Some(
+            "Usage:\n  roster history list [--format json|text|summary] [--store DIR] [--repo HASH] [--issue N] [--seat NAME] [--model MODEL] [--outcome VALUE] [--since TIME] [--until TIME]\n  roster history show <session-or-run-or-record-id> [--format json|text|summary] [--store DIR]\n\nReads bounded durable provenance records without modifying the store.\n",
+        ),
+        "stats" => Some(
+            "Usage:\n  roster stats [--delivery] [--json] [--ref REVISION_OR_RANGE] [--evals PATH]\n\nReads bounded local delivery and run metrics.\n",
+        ),
+        "status" => Some(
+            "Usage:\n  roster status --issue N [--offline] [--json]\n\nReports observed state for an issue; --offline stays strictly local.\n",
+        ),
+        "fleet" => Some(
+            "Usage:\n  roster fleet list\n\nLists checked canonical fleet profiles without probing endpoints.\n",
+        ),
+        "clean" => Some(
+            "Usage:\n  roster clean [--target issue|repo|machine-history|curated-memory] [--issue N] [--store DIR] [--scope SCOPE] [--state-root PATH] [--exclude NAME]... [--execute --yes]\n\nDry-runs cleanup by default; pass --execute --yes to delete selected state.\n",
+        ),
+        "eval" => Some(
+            "Usage:\n  roster eval TARGET accept|reject|rework 1-5 y|n --local|--post [--minutes N] [--comment TEXT]\n\nRecords a human evaluation locally or posts AI-Eval to GitHub.\n",
+        ),
+        "recommend" => Some(
+            "Usage:\n  roster recommend --task-class feat|fix|docs|test [--difficulty 1-5] [--json]\n\nSuggests a model route from bounded local history.\n",
+        ),
+        "vault" => Some(
+            "Usage:\n  roster vault set NAME\n  roster vault list\n  roster vault get NAME\n\nManages encrypted local credentials without printing secrets on list.\n",
+        ),
+        "init" => Some(
+            "Usage:\n  roster init\n\nCopies review-only example configs without overwriting human-owned agent-policy.yml.\n",
+        ),
+        _ => None,
+    }
+}
+
 pub fn parse(args: &[String]) -> Result<Command, Error> {
-    if args.is_empty() || args == ["--help"] || args == ["-h"] || args == ["run", "--help"] {
+    if args.is_empty() || args == ["--help"] || args == ["-h"] {
+        return Ok(Command::Help);
+    }
+    if args == ["--version"] || args == ["-V"] || args == ["version"] {
+        return Ok(Command::Version);
+    }
+    if let [cmd, flag] = args
+        && (flag == "--help" || flag == "-h")
+    {
+        if let Some(text) = subcommand_help(cmd) {
+            return Ok(Command::SubcommandHelp(text.to_owned()));
+        }
         return Ok(Command::Help);
     }
     match args {
@@ -419,11 +474,16 @@ pub fn parse(args: &[String]) -> Result<Command, Error> {
                 fields: fields.to_vec(),
             })
         }
-        _ => Err(Error::new(
-            "NativeIntegrationError",
-            format!("Native command is not implemented or has invalid arguments.\n{HELP}"),
-        )
-        .coded("ROSTER_NATIVE_UNSUPPORTED")),
+        _ => {
+            let unknown = args.first().map(String::as_str).unwrap_or("");
+            Err(Error::new(
+                "NativeIntegrationError",
+                format!(
+                    "Native command '{unknown}' is not implemented or has invalid arguments. Run 'roster --help' to see available commands."
+                ),
+            )
+            .coded("ROSTER_NATIVE_UNSUPPORTED"))
+        }
     }
 }
 

@@ -527,6 +527,13 @@ fn run(args: &[String]) -> Result<Output, Error> {
     let command = local_cli::parse(effective_args)?;
     let value = match command {
         local_cli::Command::Help => return Ok(Output::success(local_cli::HELP.to_owned())),
+        local_cli::Command::SubcommandHelp(text) => return Ok(Output::success(text)),
+        local_cli::Command::Version => {
+            return Ok(Output::success(format!(
+                "roster {}\n",
+                env!("CARGO_PKG_VERSION")
+            )));
+        }
         local_cli::Command::Init => {
             return local_cli::initialize(
                 &env::current_dir()

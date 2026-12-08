@@ -1886,11 +1886,48 @@ impl<T: Transport, O: Observer> Driver<'_, T, O> {
                 )
             } else {
                 let (definitions, names) = offering(boundary, attempt, config, force_write)?;
+                let reserve_passing = !repair_requested
+                    && !boundary.written_files().is_empty()
+                    && boundary
+                        .last_tests()
+                        .is_some_and(|proof| proof.observed_exit() == 0);
+                let reserve_pct = task_timeout_ms.map_or(0, |limit_ms| {
+                    let elapsed_now = u128::from(options.elapsed_ms)
+                        .saturating_add(coder_started.elapsed().as_millis());
+                    ((elapsed_now * 100) / u128::from(limit_ms)) as u64
+                });
+                let (effective_defs, effective_names) = if reserve_passing && reserve_pct >= 80 {
+                    (None, Vec::new())
+                } else if reserve_passing && reserve_pct >= 75 {
+                    let only_chk: Vec<Value> = domain::items(&definitions)
+                        .map(|items| {
+                            items
+                                .iter()
+                                .filter(|def| {
+                                    def.get("function").and_then(|f| f.get("name")).is_some_and(
+                                        |n| domain::is_text(Some(n), "update_checklist"),
+                                    )
+                                })
+                                .cloned()
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if only_chk.is_empty() || attempt.workspace().require_closed().is_ok() {
+                        (None, Vec::new())
+                    } else {
+                        (
+                            Some(Value::Array(only_chk)),
+                            vec!["update_checklist".to_owned()],
+                        )
+                    }
+                } else {
+                    (Some(definitions), names)
+                };
                 let source = RetrySubject::source(boundary, &options.projection, &validation)?;
                 let completion = if let Some(sc) = synth_completion.take() {
                     sc
                 } else {
-                    let mut req = request(&messages, Some(definitions), false);
+                    let mut req = request(&messages, effective_defs, false);
                     if crate::llm::reasoning::uses_deepseek_reasoning(
                         config.as_value().get("llm").unwrap_or(&Value::Null),
                     )
@@ -1925,7 +1962,11 @@ impl<T: Transport, O: Observer> Driver<'_, T, O> {
                         "Coder response must be an actual assistant message, not a tool, user or system impersonation",
                     ));
                 }
-                let decoded = attempt.response_offering(boundary, &completion, Some(&names))?;
+                let decoded = attempt.response_offering(
+                    boundary,
+                    &completion,
+                    (!effective_names.is_empty()).then_some(effective_names.as_slice()),
+                )?;
                 if config
                     .as_value()
                     .get("tools")

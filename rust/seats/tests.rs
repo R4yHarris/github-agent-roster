@@ -2676,3 +2676,65 @@ fn rca_v5_cargo_dotnet_python_and_compaction_guards() -> Result<(), Error> {
     let _ = fs::remove_dir_all(&dir);
     Ok(())
 }
+
+#[test]
+fn systemic_cat_fixes_python_nostd_and_cli_hig() -> Result<(), Error> {
+    assert!(tools::Boundary::is_python_test_path("tests/test_types.py"));
+    assert!(tools::Boundary::is_python_test_path(
+        "tests/sub/foo_test.py"
+    ));
+    assert!(!tools::Boundary::is_python_test_path(
+        "tests/typing/typing_path.py"
+    ));
+    assert!(!tools::Boundary::is_python_test_path("tests/conftest.py"));
+    let dir = std::env::temp_dir().join(format!("roster-cat-nostd-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("src")).map_err(io)?;
+    fs::write(
+        dir.join("Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n\n[features]\nalloc = []\nstd = [\"alloc\"]\n",
+    )
+    .map_err(io)?;
+    fs::write(
+        dir.join("src").join("lib.rs"),
+        "#![no_std]\nextern crate alloc;\n",
+    )
+    .map_err(io)?;
+    assert_eq!(
+        tools::Boundary::detect_added_nostd_cargo_features(
+            &dir,
+            None,
+            &["Cargo.toml".to_owned(), "src/lib.rs".to_owned()]
+        ),
+        vec!["alloc".to_owned()]
+    );
+    assert!(
+        tools::Boundary::detect_added_nostd_cargo_features(&dir, None, &["src/lib.rs".to_owned()])
+            .is_empty()
+    );
+    let _ = fs::remove_dir_all(&dir);
+    assert!(matches!(
+        crate::local_cli::parse(&["--version".to_owned()])?,
+        crate::local_cli::Command::Version
+    ));
+    assert!(matches!(
+        crate::local_cli::parse(&["-V".to_owned()])?,
+        crate::local_cli::Command::Version
+    ));
+    match crate::local_cli::parse(&["run".to_owned(), "--help".to_owned()])? {
+        crate::local_cli::Command::SubcommandHelp(text) => {
+            assert!(text.contains("roster run --ask-file"));
+            assert!(!text.contains("roster vault set"));
+        }
+        _ => return Err(Error::type_error("Expected SubcommandHelp for run --help")),
+    }
+    let bad = crate::local_cli::parse(&["nonexistent".to_owned()]);
+    assert!(bad.is_err());
+    if let Err(err) = bad {
+        assert_eq!(err.code, Some("ROSTER_NATIVE_UNSUPPORTED"));
+        assert!(err.message.contains("nonexistent"));
+        assert!(err.message.contains("roster --help"));
+        assert!(!err.message.contains("roster vault set"));
+    }
+    Ok(())
+}

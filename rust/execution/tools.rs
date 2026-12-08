@@ -3288,11 +3288,7 @@ impl Boundary {
                 result.syntax_file = Some(file.clone());
                 return Ok(result);
             }
-            if file.starts_with("tests/")
-                || file.contains("/test_")
-                || file.starts_with("test_")
-                || file.ends_with("_test.py")
-            {
+            if Self::is_python_test_path(file) {
                 if !test_files.contains(file) {
                     test_files.push(file.clone());
                 }
@@ -3963,6 +3959,15 @@ impl Boundary {
             result.output.stdout = b"python3 -m py_compile passed".to_vec();
         }
         Ok(result)
+    }
+
+    pub(crate) fn is_python_test_path(file: &str) -> bool {
+        let norm = file.replace('\\', "/");
+        if !norm.ends_with(".py") {
+            return false;
+        }
+        let base = norm.rsplit('/').next().unwrap_or("");
+        base.starts_with("test_") || base.ends_with("_test.py")
     }
 
     pub(crate) fn detect_python_runtests_modules(
@@ -5239,6 +5244,52 @@ impl Boundary {
             }
         }
         false
+    }
+
+    pub(crate) fn detect_added_nostd_cargo_features(
+        root: &Path,
+        sub_crate: Option<&str>,
+        written: &[String],
+    ) -> Vec<String> {
+        let manifest_rel = match sub_crate {
+            Some(sc) => format!("{sc}/Cargo.toml"),
+            None => "Cargo.toml".to_owned(),
+        };
+        if !written.iter().any(|w| w.replace('\\', "/") == manifest_rel) {
+            return Vec::new();
+        }
+        let lib_path = match sub_crate {
+            Some(sc) => root.join(sc).join("src").join("lib.rs"),
+            None => root.join("src").join("lib.rs"),
+        };
+        let Ok(lib_text) = fs::read_to_string(&lib_path) else {
+            return Vec::new();
+        };
+        if !lib_text.contains("no_std") && !lib_text.contains("extern crate alloc") {
+            return Vec::new();
+        }
+        let Ok(manifest_text) = fs::read_to_string(root.join(&manifest_rel)) else {
+            return Vec::new();
+        };
+        let mut features = Vec::new();
+        let mut in_features = false;
+        for line in manifest_text.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with('[') {
+                in_features = trimmed == "[features]";
+                continue;
+            }
+            if !in_features || trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            if let Some((key, _)) = trimmed.split_once('=') {
+                let name = key.trim().trim_matches('"').trim_matches('\'');
+                if name == "alloc" {
+                    features.push(name.to_owned());
+                }
+            }
+        }
+        features
     }
 
     pub(crate) fn detect_cargo_features_for_files(
@@ -6767,6 +6818,44 @@ impl Boundary {
                     break;
                 }
                 completed += 1;
+            }
+            if completed == 3 && exit == 0 && !is_roster_self {
+                let written_vec: Vec<String> = self.written.iter().cloned().collect();
+                let nostd_feats = Self::detect_added_nostd_cargo_features(
+                    &self.root,
+                    sub_crate.as_deref(),
+                    &written_vec,
+                );
+                for feat in nostd_feats {
+                    let mut check_nostd = vec![
+                        "check".to_owned(),
+                        "--lib".to_owned(),
+                        "--no-default-features".to_owned(),
+                        "--features".to_owned(),
+                        feat.clone(),
+                        "--offline".to_owned(),
+                    ];
+                    if let Some(ref sc) = sub_crate {
+                        check_nostd.insert(1, "--manifest-path".to_owned());
+                        check_nostd.insert(2, format!("{sc}/Cargo.toml"));
+                    }
+                    commands.push(format!("cargo {}", check_nostd.join(" ")));
+                    let nostd_out = self
+                        .process(
+                            &approved.executable,
+                            &check_nostd,
+                            &environment,
+                            policy::FULL_TEST_TIMEOUT_MS,
+                            2 * 1024 * 1024,
+                        )
+                        .await?;
+                    stdout.push_str(&bytes_text(&nostd_out.stdout)?);
+                    stderr.push_str(&bytes_text(&nostd_out.stderr)?);
+                    if nostd_out.exit != 0 {
+                        exit = nostd_out.exit;
+                        break;
+                    }
+                }
             }
             if !had_root_lock {
                 let _ = fs::remove_file(self.root.join("Cargo.lock"));
