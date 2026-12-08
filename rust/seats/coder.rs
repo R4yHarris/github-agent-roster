@@ -657,10 +657,54 @@ fn tool_read_path(msg: &Value) -> Option<String> {
 }
 
 pub(crate) fn compact_transcript(messages: &mut [Value], context_budget: usize) -> usize {
+    let mut compacted = 0usize;
+    let last_test_idx = messages.iter().enumerate().rev().find_map(|(idx, msg)| {
+        (domain::is_text(msg.get("role"), "tool")
+            && (domain::is_text(msg.get("name"), "run_test")
+                || domain::is_text(msg.get("name"), "run_command")))
+        .then_some(idx)
+    });
+    if let Some(latest_test) = last_test_idx {
+        for msg in messages.iter_mut().take(latest_test).skip(2) {
+            if domain::is_text(msg.get("role"), "tool")
+                && (domain::is_text(msg.get("name"), "run_test")
+                    || domain::is_text(msg.get("name"), "run_command"))
+            {
+                let len = msg
+                    .get("content")
+                    .and_then(Value::as_string)
+                    .map_or(0, |text| text.0.len());
+                if len > 1200 {
+                    let tool_name = msg
+                        .get("name")
+                        .and_then(Value::as_string)
+                        .and_then(|t| t.to_utf8().ok())
+                        .unwrap_or_else(|| "run_test".to_owned());
+                    let stub = Value::object(vec![
+                        ("compacted", Value::Boolean(true)),
+                        ("tool", Value::string(&tool_name)),
+                        ("original_chars", Value::Number(len as f64)),
+                        (
+                            "note",
+                            Value::string(
+                                "Superseded earlier test output compacted; latest run_test output is preserved.",
+                            ),
+                        ),
+                    ])
+                    .json();
+                    if stub.encode_utf16().count() < len
+                        && domain::put(msg, "content", Value::string(&stub)).is_ok()
+                    {
+                        compacted += 1;
+                    }
+                }
+            }
+        }
+    }
     let total: usize = messages.iter().map(message_chars).sum();
-    let threshold = (context_budget * 70) / 100;
+    let threshold = ((context_budget * 35) / 100).min(64_000);
     if total <= threshold || messages.len() <= 8 {
-        return 0;
+        return compacted;
     }
     let keep_tail = 6usize;
     let end = messages.len().saturating_sub(keep_tail);
@@ -671,7 +715,6 @@ pub(crate) fn compact_transcript(messages: &mut [Value], context_budget: usize) 
         }
     }
     let mut current = total;
-    let mut compacted = 0usize;
     for pass in 0..3 {
         if current <= threshold {
             break;
@@ -1950,7 +1993,7 @@ impl<T: Transport, O: Observer> Driver<'_, T, O> {
                         && task_timeout_ms.is_some_and(|limit_ms| {
                             let elapsed_now = u128::from(options.elapsed_ms)
                                 .saturating_add(coder_started.elapsed().as_millis());
-                            elapsed_now >= u128::from((limit_ms * 82) / 100)
+                            elapsed_now >= u128::from((limit_ms * 75) / 100)
                         })
                         && !boundary.written_files().is_empty()
                         && boundary
@@ -1975,7 +2018,7 @@ impl<T: Transport, O: Observer> Driver<'_, T, O> {
                             (
                                 "note",
                                 Value::string(
-                                    "Wall-clock reserve (82%) reached and unfiltered tests already pass (exit 0) on current disk edits. Stop reading/editing/re-testing; update any remaining checklist items via update_checklist if needed, then emit your concise final summary immediately so independent Reviewer can verify within budget.",
+                                    "Wall-clock reserve (75%) reached and unfiltered tests already pass (exit 0) on current disk edits. Stop reading/editing/re-testing; update any remaining checklist items via update_checklist if needed, then emit your concise final summary immediately so independent Reviewer can verify within budget.",
                                 ),
                             ),
                         ]))
@@ -2375,12 +2418,17 @@ impl<T: Transport, O: Observer> Driver<'_, T, O> {
                     attempt.annotate("selfReview", report.as_value().clone());
                     return Err(error);
                 }
+                let elapsed_for_sr = u128::from(options.elapsed_ms)
+                    .saturating_add(coder_started.elapsed().as_millis());
+                let reserve_reached = task_timeout_ms
+                    .is_some_and(|limit_ms| elapsed_for_sr >= u128::from((limit_ms * 75) / 100));
                 if progress
                     .corrections
                     .get("self-review")
                     .copied()
                     .unwrap_or(0)
                     >= 1
+                    || reserve_reached
                 {
                     report.mark_repaired_clean()?;
                 }

@@ -2572,3 +2572,107 @@ fn detect_cargo_features_finds_parent_module_cfg_feature_gate() -> Result<(), Er
     assert_eq!(detected, vec!["serde".to_owned()]);
     Ok(())
 }
+
+#[test]
+fn rca_v5_cargo_dotnet_python_and_compaction_guards() -> Result<(), Error> {
+    let dir = std::env::temp_dir().join(format!("roster-rca-v5-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let derive_dir = dir.join("tests").join("derive");
+    let py_test_dir = dir.join("tornado").join("test");
+    fs::create_dir_all(&derive_dir).map_err(io)?;
+    fs::create_dir_all(&py_test_dir).map_err(io)?;
+    let manifest = "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n\n[features]\ndefault = [\"std\"]\nstd = []\nderive = []\nhelp = []\nusage = []\ndebug = []\nmax_level_off = []\n\n[[test]]\nname = \"custom_int\"\nrequired-features = [\"help\"]\n";
+    fs::write(dir.join("Cargo.toml"), manifest).map_err(io)?;
+    fs::write(
+        derive_dir.join("main.rs"),
+        "#![cfg(feature = \"derive\")]\n#![cfg(feature = \"usage\")]\n#![cfg(not(feature = \"debug\"))]\n",
+    )
+    .map_err(io)?;
+    fs::write(derive_dir.join("deny_warnings.rs"), "fn t() {}\n").map_err(io)?;
+    fs::write(py_test_dir.join("runtests.py"), "pass\n").map_err(io)?;
+    let detected = tools::Boundary::detect_cargo_features_for_files(
+        &dir,
+        None,
+        &[
+            "tests/derive/deny_warnings.rs".to_owned(),
+            "tests/custom_int.rs".to_owned(),
+        ],
+    );
+    assert_eq!(
+        detected,
+        vec!["derive".to_owned(), "help".to_owned(), "usage".to_owned()]
+    );
+    assert!(tools::Boundary::cargo_manifest_has_toxic_all_features(
+        manifest
+    ));
+    assert!(!tools::Boundary::cargo_manifest_has_toxic_all_features(
+        "[features]\ndefault = [\"std\"]\nstd = []\nalloc = []\n"
+    ));
+    assert!(tools::Boundary::is_dotnet_mtp_project(
+        "<PropertyGroup><EnableNUnitRunner>true</EnableNUnitRunner></PropertyGroup>"
+    ));
+    assert!(tools::Boundary::is_dotnet_nunit_project(
+        "<PropertyGroup><EnableNUnitRunner>true</EnableNUnitRunner></PropertyGroup>"
+    ));
+    assert!(!tools::Boundary::is_dotnet_nunit_project(
+        "<PackageReference Include=\"xunit.v3\" Version=\"3.0.0\" />"
+    ));
+    assert!(tools::Boundary::is_dotnet_mtp_vstest_error(
+        "No test projects were found."
+    ));
+    assert_eq!(
+        tools::Boundary::detect_python_runtests_modules(
+            &dir,
+            &["tornado/test/simple_httpclient_test.py".to_owned()]
+        ),
+        Some((
+            "tornado".to_owned(),
+            vec!["tornado.test.simple_httpclient_test".to_owned()]
+        ))
+    );
+    assert_eq!(
+        tools::Boundary::extract_pytest_failed_nodes(
+            "FAILED tests/test_tz.py::test_gettz_link[tzpath-Europe/Monaco-Europe/Paris] - AssertionError\n"
+        ),
+        vec![(
+            "tests/test_tz.py::test_gettz_link[tzpath-Europe/Monaco-Europe/Paris]".to_owned(),
+            "test_gettz_link".to_owned()
+        )]
+    );
+    let mut msgs = vec![
+        Value::object(vec![
+            ("role", Value::string("system")),
+            ("content", Value::string("sys")),
+        ]),
+        Value::object(vec![
+            ("role", Value::string("user")),
+            ("content", Value::string("ask")),
+        ]),
+        Value::object(vec![
+            ("role", Value::string("tool")),
+            ("name", Value::string("run_test")),
+            ("content", Value::string(&"X".repeat(3000))),
+        ]),
+        Value::object(vec![
+            ("role", Value::string("tool")),
+            ("name", Value::string("run_test")),
+            ("content", Value::string(&"Y".repeat(3000))),
+        ]),
+    ];
+    let compacted = coder::compact_transcript(&mut msgs, 200_000);
+    assert_eq!(compacted, 1);
+    let old_test = msgs[2]
+        .get("content")
+        .and_then(Value::as_string)
+        .and_then(|t| t.to_utf8().ok())
+        .unwrap_or_default();
+    let new_test = msgs[3]
+        .get("content")
+        .and_then(Value::as_string)
+        .and_then(|t| t.to_utf8().ok())
+        .unwrap_or_default();
+    assert!(old_test.contains("\"compacted\":true"));
+    assert_eq!(new_test.len(), 3000);
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
