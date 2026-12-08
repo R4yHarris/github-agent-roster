@@ -2392,6 +2392,12 @@ fn pytest_missing_fixture_detector_distinguishes_plugin_errors_from_real_failure
         "pytest.PytestUnknownMarkWarning: Unknown pytest.mark.no_cover"
     ));
     assert!(tools::TS_IMPORT_HOOK.contains("toMatchInlineSnapshot:"));
+    assert_eq!(
+        tools::Boundary::extract_csharp_test_classes(
+            "namespace Foo;\npublic class Issue828Tests {\n}\ninternal sealed partial class ExtraSpec {}\n"
+        ),
+        vec!["Issue828Tests".to_owned(), "ExtraSpec".to_owned()]
+    );
     assert!(!tools::Boundary::is_pytest_addopts_plugin_error(
         normal_fail
     ));

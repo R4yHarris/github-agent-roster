@@ -3707,6 +3707,56 @@ impl Boundary {
                     let _ = fs::remove_dir_all(&stub_dir);
                 }
                 if active_out.exit != 0
+                    && pytest_combined.contains("AssertionError: Unexpected logs found:")
+                {
+                    let mut runtests_mods = Vec::new();
+                    let mut runtests_pkg: Option<String> = None;
+                    for tf in &test_files {
+                        let norm = tf.replace('\\', "/");
+                        if let Some((pkg, rest)) = norm.split_once("/test/")
+                            && !pkg.contains('/')
+                            && self
+                                .root
+                                .join(pkg)
+                                .join("test")
+                                .join("runtests.py")
+                                .is_file()
+                            && let Some(stem) = rest.strip_suffix(".py")
+                        {
+                            runtests_pkg = Some(pkg.to_owned());
+                            runtests_mods.push(format!("{pkg}.test.{}", stem.replace('/', ".")));
+                        }
+                    }
+                    if let Some(pkg) = runtests_pkg
+                        && !runtests_mods.is_empty()
+                    {
+                        let mut rt_args = vec![
+                            "-B".to_owned(),
+                            "-m".to_owned(),
+                            format!("{pkg}.test.runtests"),
+                        ];
+                        rt_args.extend(runtests_mods.iter().cloned());
+                        result.commands.push(format!(
+                            "python3 -B -m {pkg}.test.runtests {}",
+                            runtests_mods.join(" ")
+                        ));
+                        active_out = self
+                            .process(
+                                &python,
+                                &rt_args,
+                                &environment,
+                                policy::FULL_TEST_TIMEOUT_MS,
+                                4 * 1024 * 1024,
+                            )
+                            .await?;
+                        pytest_combined = format!(
+                            "{}\n{}",
+                            String::from_utf8_lossy(&active_out.stdout),
+                            String::from_utf8_lossy(&active_out.stderr)
+                        );
+                    }
+                }
+                if active_out.exit != 0
                     && (Self::is_pytest_missing_fixture_only(&pytest_combined)
                         || Self::is_pytest_missing_generated_data_only(&pytest_combined))
                 {
@@ -4008,12 +4058,22 @@ impl Boundary {
         let mut filters = Vec::new();
         for file in &cs_files {
             let lower = file.to_ascii_lowercase();
-            let is_test = lower.contains("test");
-            if is_test
-                && let Some(stem) = Path::new(file).file_stem().and_then(|s| s.to_str())
-                && !filters.iter().any(|existing: &String| existing == stem)
-            {
-                filters.push(stem.to_owned());
+            let is_test = lower.contains("test") || lower.contains("spec");
+            if is_test {
+                let classes = fs::read_to_string(self.root.join(file))
+                    .map(|src| Self::extract_csharp_test_classes(&src))
+                    .unwrap_or_default();
+                if !classes.is_empty() {
+                    for cls in classes {
+                        if !filters.iter().any(|existing: &String| existing == &cls) {
+                            filters.push(cls);
+                        }
+                    }
+                } else if let Some(stem) = Path::new(file).file_stem().and_then(|s| s.to_str())
+                    && !filters.iter().any(|existing: &String| existing == stem)
+                {
+                    filters.push(stem.to_owned());
+                }
             }
             let mut dir = self.root.join(file);
             while let Some(parent) = dir.parent() {
@@ -4451,6 +4511,24 @@ impl Boundary {
             syntax_file: None,
             full_equivalent: filter.is_none(),
         })
+    }
+
+    pub(crate) fn extract_csharp_test_classes(source: &str) -> Vec<String> {
+        let mut classes = Vec::new();
+        let Ok(re) = regex(
+            r"(?m)^\s*(?:public|internal)\s+(?:sealed\s+|partial\s+|static\s+)*class\s+([A-Za-z_][A-Za-z0-9_]*)",
+        ) else {
+            return classes;
+        };
+        for cap in re.captures_iter(source) {
+            if let Some(m) = cap.get(1) {
+                let name = m.as_str().to_owned();
+                if !classes.iter().any(|existing: &String| existing == &name) {
+                    classes.push(name);
+                }
+            }
+        }
+        classes
     }
 
     pub(crate) fn is_dotnet_mtp_vstest_error(output: &str) -> bool {
@@ -6227,8 +6305,14 @@ impl Boundary {
                             4 * 1024 * 1024,
                         )
                         .await?;
-                    if Self::cargo_executed_test_count(&String::from_utf8_lossy(&feat_out.stdout))
-                        > 0
+                    let feat_stdout = String::from_utf8_lossy(&feat_out.stdout);
+                    let feat_combined = format!(
+                        "{feat_stdout}\n{}",
+                        String::from_utf8_lossy(&feat_out.stderr)
+                    );
+                    if Self::cargo_executed_test_count(&feat_stdout) > 0
+                        || (feat_out.exit != 0
+                            && !Self::is_cargo_offline_resolution_error(&feat_combined))
                     {
                         output = feat_out;
                     }
