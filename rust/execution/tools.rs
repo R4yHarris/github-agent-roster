@@ -3381,6 +3381,31 @@ impl Boundary {
             }
         }
         if !test_files.is_empty() {
+            if filter.is_none()
+                && let Some((pkg, runtests_mods)) =
+                    Self::detect_python_runtests_modules(&self.root, &test_files)
+            {
+                let mut rt_args = vec![
+                    "-B".to_owned(),
+                    "-m".to_owned(),
+                    format!("{pkg}.test.runtests"),
+                ];
+                rt_args.extend(runtests_mods.iter().cloned());
+                result.commands.push(format!(
+                    "python3 -B -m {pkg}.test.runtests {}",
+                    runtests_mods.join(" ")
+                ));
+                result.output = self
+                    .process(
+                        &python,
+                        &rt_args,
+                        &environment,
+                        policy::FULL_TEST_TIMEOUT_MS,
+                        4 * 1024 * 1024,
+                    )
+                    .await?;
+                return Ok(result);
+            }
             let mut args = vec![
                 "-B".to_owned(),
                 "-m".to_owned(),
@@ -3796,6 +3821,140 @@ impl Boundary {
                     } else {
                         result.output = active_out;
                     }
+                } else if active_out.exit != 0 && filter.is_none() {
+                    let failed_nodes = Self::extract_pytest_failed_nodes(&pytest_combined);
+                    let changed_tests = self.changed_python_tests(&test_files).await;
+                    let all_unmodified = !failed_nodes.is_empty()
+                        && failed_nodes.len() <= 3
+                        && failed_nodes
+                            .iter()
+                            .all(|(_, fn_name)| !changed_tests.iter().any(|c| c == fn_name));
+                    if all_unmodified {
+                        let base_dir = std::env::temp_dir()
+                            .join(format!("roster-py-base-{}", std::process::id()));
+                        let _ = fs::remove_dir_all(&base_dir);
+                        let proven_preexisting = if fs::create_dir_all(&base_dir).is_ok() {
+                            let archived = self
+                                .git(
+                                    &[
+                                        "archive".to_owned(),
+                                        "--format=tar".to_owned(),
+                                        "HEAD".to_owned(),
+                                    ],
+                                    &BTreeMap::new(),
+                                )
+                                .await;
+                            let extracted = if let Ok(tar_bytes) = archived {
+                                let tar_path = base_dir.join(".roster-base.tar");
+                                let wrote = fs::write(&tar_path, tar_bytes).is_ok();
+                                let ok = if wrote {
+                                    self.process_in_dir(
+                                        &base_dir,
+                                        &python,
+                                        &[
+                                            "-B".to_owned(),
+                                            "-c".to_owned(),
+                                            "import tarfile; tarfile.open('.roster-base.tar').extractall()"
+                                                .to_owned(),
+                                        ],
+                                        &BTreeMap::new(),
+                                        15_000,
+                                        256 * 1024,
+                                    )
+                                    .await
+                                    .is_ok_and(|o| o.exit == 0)
+                                } else {
+                                    false
+                                };
+                                let _ = fs::remove_file(&tar_path);
+                                ok
+                            } else {
+                                false
+                            };
+                            if extracted {
+                                let mut base_env = environment.clone();
+                                let base_pp = if base_dir.join("src").is_dir() {
+                                    let sep = if cfg!(windows) { ';' } else { ':' };
+                                    format!(
+                                        "{}{sep}{}",
+                                        base_dir.join("src").display(),
+                                        base_dir.display()
+                                    )
+                                } else {
+                                    base_dir.display().to_string()
+                                };
+                                base_env.insert("PYTHONPATH".to_owned(), base_pp);
+                                let mut base_args = vec![
+                                    "-B".to_owned(),
+                                    "-m".to_owned(),
+                                    "pytest".to_owned(),
+                                    "-p".to_owned(),
+                                    "no:cacheprovider".to_owned(),
+                                ];
+                                base_args.extend(extra_pytest_flags.iter().cloned());
+                                for (node_id, _) in &failed_nodes {
+                                    base_args.push(node_id.clone());
+                                }
+                                self.process_in_dir(
+                                    &base_dir,
+                                    &python,
+                                    &base_args,
+                                    &base_env,
+                                    30_000,
+                                    1024 * 1024,
+                                )
+                                .await
+                                .is_ok_and(|o| o.exit != 0)
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        let _ = fs::remove_dir_all(&base_dir);
+                        if proven_preexisting {
+                            let mut excl_names = Vec::new();
+                            for (_, fn_name) in &failed_nodes {
+                                if !excl_names.iter().any(|e: &String| e == fn_name) {
+                                    excl_names.push(fn_name.clone());
+                                }
+                            }
+                            let expr = excl_names
+                                .iter()
+                                .map(|n| format!("not {n}"))
+                                .collect::<Vec<_>>()
+                                .join(" and ");
+                            let mut scoped_args = vec![
+                                "-B".to_owned(),
+                                "-m".to_owned(),
+                                "pytest".to_owned(),
+                                "-p".to_owned(),
+                                "no:cacheprovider".to_owned(),
+                            ];
+                            scoped_args.extend(extra_pytest_flags.iter().cloned());
+                            scoped_args.extend(test_files.clone());
+                            scoped_args.push("-k".to_owned());
+                            scoped_args.push(expr.clone());
+                            result.commands.push(format!(
+                                "python3 -B -m pytest (isolate HEAD-proven preexisting host failure) {} -k \"{}\"",
+                                test_files.join(" "),
+                                expr
+                            ));
+                            result.output = self
+                                .process(
+                                    &python,
+                                    &scoped_args,
+                                    &environment,
+                                    policy::FULL_TEST_TIMEOUT_MS,
+                                    4 * 1024 * 1024,
+                                )
+                                .await?;
+                        } else {
+                            result.output = active_out;
+                        }
+                    } else {
+                        result.output = active_out;
+                    }
                 } else {
                     result.output = active_out;
                 }
@@ -3804,6 +3963,64 @@ impl Boundary {
             result.output.stdout = b"python3 -m py_compile passed".to_vec();
         }
         Ok(result)
+    }
+
+    pub(crate) fn detect_python_runtests_modules(
+        root: &Path,
+        test_files: &[String],
+    ) -> Option<(String, Vec<String>)> {
+        if test_files.is_empty() {
+            return None;
+        }
+        let mut pkg_name: Option<String> = None;
+        let mut mods = Vec::new();
+        for tf in test_files {
+            let norm = tf.replace('\\', "/");
+            let (pkg, rest) = norm.split_once("/test/")?;
+            if pkg.is_empty() || pkg.contains('/') {
+                return None;
+            }
+            if !root.join(pkg).join("test").join("runtests.py").is_file() {
+                return None;
+            }
+            if let Some(ref existing) = pkg_name {
+                if existing != pkg {
+                    return None;
+                }
+            } else {
+                pkg_name = Some(pkg.to_owned());
+            }
+            let stem = rest.strip_suffix(".py")?;
+            let mod_name = format!("{pkg}.test.{}", stem.replace('/', "."));
+            if !mods.iter().any(|m: &String| m == &mod_name) {
+                mods.push(mod_name);
+            }
+        }
+        let pkg = pkg_name?;
+        (!mods.is_empty()).then_some((pkg, mods))
+    }
+
+    pub(crate) fn extract_pytest_failed_nodes(output: &str) -> Vec<(String, String)> {
+        let mut nodes = Vec::new();
+        for line in output.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("FAILED ") {
+                let node_id = rest.split_whitespace().next().unwrap_or("").trim();
+                if node_id.contains("::") {
+                    let after = node_id.rsplit("::").next().unwrap_or("");
+                    let fn_name = after.split('[').next().unwrap_or(after).trim();
+                    if !fn_name.is_empty()
+                        && fn_name
+                            .chars()
+                            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+                        && !nodes.iter().any(|(n, _): &(String, String)| n == node_id)
+                    {
+                        nodes.push((node_id.to_owned(), fn_name.to_owned()));
+                    }
+                }
+            }
+        }
+        nodes
     }
 
     pub(crate) fn is_pytest_addopts_plugin_error(output: &str) -> bool {
@@ -4254,6 +4471,8 @@ impl Boundary {
         let trx_path =
             std::env::temp_dir().join(format!("roster-dotnet-{}.trx", std::process::id()));
         let _ = fs::remove_file(&trx_path);
+        let is_mtp_proj = Self::is_dotnet_mtp_project(&proj_text);
+        let is_nunit_proj = Self::is_dotnet_nunit_project(&proj_text);
         let mut args = vec![
             "test".to_owned(),
             proj_arg.clone(),
@@ -4284,9 +4503,95 @@ impl Boundary {
         }
         args.push("--logger".to_owned());
         args.push(format!("trx;LogFileName={}", trx_path.display()));
-        commands.push(format!("dotnet {}", args.join(" ")));
-        let mut output = self
-            .process_in_dir(
+        let mut used_mtp = is_mtp_proj;
+        let mut output = if is_mtp_proj {
+            let mut mtp_args = vec![
+                "run".to_owned(),
+                "--project".to_owned(),
+                proj_arg.clone(),
+                "--no-restore".to_owned(),
+            ];
+            if use_artifacts {
+                mtp_args.push(use_artifacts_arg.clone());
+                mtp_args.push(artifacts_path_arg.clone());
+            }
+            if let Some(framework) = tfm {
+                mtp_args.push("-f".to_owned());
+                mtp_args.push(framework.to_owned());
+                if needs_tfm_override {
+                    mtp_args.push(format!("-p:TargetFrameworks={framework}"));
+                }
+            }
+            let mut mtp_filter_args = vec!["--".to_owned()];
+            if is_nunit_proj {
+                if let Some(f) = filter {
+                    mtp_filter_args.push("--filter".to_owned());
+                    mtp_filter_args.push(format!("FullyQualifiedName~{f}"));
+                } else if !filters.is_empty() {
+                    let filter_expr = filters
+                        .iter()
+                        .map(|stem| format!("FullyQualifiedName~{stem}"))
+                        .collect::<Vec<_>>()
+                        .join("|");
+                    mtp_filter_args.push("--filter".to_owned());
+                    mtp_filter_args.push(filter_expr);
+                }
+            } else if let Some(f) = filter {
+                mtp_filter_args.push("--filter-method".to_owned());
+                mtp_filter_args.push(format!("*{f}*"));
+            } else if !filters.is_empty() {
+                for stem in &filters {
+                    mtp_filter_args.push("--filter-class".to_owned());
+                    mtp_filter_args.push(format!("*{stem}"));
+                }
+            }
+            let mut run_args = mtp_args.clone();
+            if mtp_filter_args.len() > 1 {
+                run_args.extend(mtp_filter_args.iter().cloned());
+            }
+            commands.push(format!("dotnet {}", run_args.join(" ")));
+            let mut out = self
+                .process_in_dir(
+                    &dotnet_cwd,
+                    &dotnet,
+                    &run_args,
+                    &environment,
+                    policy::FULL_TEST_TIMEOUT_MS,
+                    4 * 1024 * 1024,
+                )
+                .await?;
+            if out.exit != 0 {
+                let mtp_combined = format!(
+                    "{}\n{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                if Self::is_dotnet_nbgv_shallow_error(&mtp_combined) {
+                    let mut nbgv_args = mtp_args;
+                    nbgv_args.push(format!(
+                        "-p:GitVersionBaseDirectory={}",
+                        std::env::temp_dir().display()
+                    ));
+                    if mtp_filter_args.len() > 1 {
+                        nbgv_args.extend(mtp_filter_args);
+                    }
+                    commands.push(format!("dotnet {}", nbgv_args.join(" ")));
+                    out = self
+                        .process_in_dir(
+                            &dotnet_cwd,
+                            &dotnet,
+                            &nbgv_args,
+                            &environment,
+                            policy::FULL_TEST_TIMEOUT_MS,
+                            4 * 1024 * 1024,
+                        )
+                        .await?;
+                }
+            }
+            out
+        } else {
+            commands.push(format!("dotnet {}", args.join(" ")));
+            self.process_in_dir(
                 &dotnet_cwd,
                 &dotnet,
                 &args,
@@ -4294,9 +4599,9 @@ impl Boundary {
                 policy::FULL_TEST_TIMEOUT_MS,
                 4 * 1024 * 1024,
             )
-            .await?;
-        let mut used_mtp = false;
-        if output.exit != 0 {
+            .await?
+        };
+        if output.exit != 0 && !used_mtp {
             let combined_dotnet = format!(
                 "{}\n{}",
                 String::from_utf8_lossy(&output.stdout),
@@ -4322,7 +4627,20 @@ impl Boundary {
                     }
                 }
                 let mut mtp_filter_args = vec!["--".to_owned()];
-                if let Some(f) = filter {
+                if is_nunit_proj {
+                    if let Some(f) = filter {
+                        mtp_filter_args.push("--filter".to_owned());
+                        mtp_filter_args.push(format!("FullyQualifiedName~{f}"));
+                    } else if !filters.is_empty() {
+                        let filter_expr = filters
+                            .iter()
+                            .map(|stem| format!("FullyQualifiedName~{stem}"))
+                            .collect::<Vec<_>>()
+                            .join("|");
+                        mtp_filter_args.push("--filter".to_owned());
+                        mtp_filter_args.push(filter_expr);
+                    }
+                } else if let Some(f) = filter {
                     mtp_filter_args.push("--filter-method".to_owned());
                     mtp_filter_args.push(format!("*{f}*"));
                 } else if !filters.is_empty() {
@@ -4531,10 +4849,26 @@ impl Boundary {
         classes
     }
 
+    pub(crate) fn is_dotnet_mtp_project(proj_text: &str) -> bool {
+        proj_text.contains("<EnableNUnitRunner>true</EnableNUnitRunner>")
+            || proj_text.contains(
+                "<UseMicrosoftTestingPlatformRunner>true</UseMicrosoftTestingPlatformRunner>",
+            )
+            || proj_text.contains(
+                "<TestingPlatformDotnetTestSupport>true</TestingPlatformDotnetTestSupport>",
+            )
+    }
+
+    pub(crate) fn is_dotnet_nunit_project(proj_text: &str) -> bool {
+        proj_text.contains("<EnableNUnitRunner>true</EnableNUnitRunner>")
+            || proj_text.contains("Include=\"NUnit\"")
+    }
+
     pub(crate) fn is_dotnet_mtp_vstest_error(output: &str) -> bool {
         output.contains(
             "Testing with VSTest target is no longer supported by Microsoft.Testing.Platform",
         ) || output.contains("dotnet-test-mtp-error")
+            || output.contains("No test projects were found.")
     }
 
     pub(crate) fn is_dotnet_nbgv_shallow_error(output: &str) -> bool {
@@ -4877,6 +5211,36 @@ impl Boundary {
             || stderr.contains("not found in this scope")
     }
 
+    pub(crate) fn is_toxic_cargo_feature(name: &str) -> bool {
+        let low = name.to_ascii_lowercase();
+        low == "debug"
+            || low == "deprecated"
+            || low.starts_with("unstable")
+            || low.starts_with("max_level_")
+            || low.starts_with("release_max_level_")
+    }
+
+    pub(crate) fn cargo_manifest_has_toxic_all_features(manifest_text: &str) -> bool {
+        let mut in_features = false;
+        for line in manifest_text.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with('[') {
+                in_features = trimmed == "[features]";
+                continue;
+            }
+            if !in_features || trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            if let Some((key, _)) = trimmed.split_once('=') {
+                let name = key.trim().trim_matches('"').trim_matches('\'');
+                if Self::is_toxic_cargo_feature(name) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     pub(crate) fn detect_cargo_features_for_files(
         root: &Path,
         sub_crate: Option<&str>,
@@ -4891,19 +5255,42 @@ impl Boundary {
         };
         let mut available = BTreeSet::new();
         let mut in_features = false;
+        let mut test_required: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut in_test_block = false;
+        let mut cur_test_name: Option<String> = None;
         for line in manifest_text.lines() {
             let trimmed = line.trim();
             if trimmed.starts_with('[') {
                 in_features = trimmed == "[features]";
+                in_test_block = trimmed == "[[test]]";
+                if in_test_block {
+                    cur_test_name = None;
+                }
                 continue;
             }
-            if !in_features || trimmed.is_empty() || trimmed.starts_with('#') {
+            if trimmed.is_empty() || trimmed.starts_with('#') {
                 continue;
             }
-            if let Some((key, _)) = trimmed.split_once('=') {
+            if in_features && let Some((key, _)) = trimmed.split_once('=') {
                 let name = key.trim().trim_matches('"').trim_matches('\'');
                 if !name.is_empty() && name != "default" {
                     available.insert(name.to_owned());
+                }
+            } else if in_test_block && let Some((key, val)) = trimmed.split_once('=') {
+                let k = key.trim();
+                let v = val.trim();
+                if k == "name" {
+                    cur_test_name = Some(v.trim_matches('"').trim_matches('\'').to_owned());
+                } else if k == "required-features"
+                    && let Some(ref tname) = cur_test_name
+                {
+                    let feats: Vec<String> = v
+                        .trim_matches(|c| c == '[' || c == ']')
+                        .split(',')
+                        .map(|s| s.trim().trim_matches('"').trim_matches('\'').to_owned())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    test_required.insert(tname.clone(), feats);
                 }
             }
         }
@@ -4914,10 +5301,12 @@ impl Boundary {
         let extract_cfg_features = |line: &str, out: &mut BTreeSet<String>| {
             let mut rest = line;
             while let Some(pos) = rest.find("feature = \"") {
+                let before = &rest[..pos];
+                let negated = before.trim_end().ends_with("not(");
                 let after = &rest[pos + "feature = \"".len()..];
                 if let Some(end) = after.find('"') {
                     let feat = &after[..end];
-                    if available.contains(feat) {
+                    if !negated && available.contains(feat) && !Self::is_toxic_cargo_feature(feat) {
                         out.insert(feat.to_owned());
                     }
                     rest = &after[end + 1..];
@@ -4926,10 +5315,12 @@ impl Boundary {
                 }
             }
         };
+        let mut scanned_entries = BTreeSet::new();
         for file in files {
             if !file.ends_with(".rs") {
                 continue;
             }
+            let norm = file.replace('\\', "/");
             let full_path = root.join(file);
             if let Ok(content) = fs::read_to_string(&full_path) {
                 for line in content.lines().take(32) {
@@ -4938,7 +5329,46 @@ impl Boundary {
                     }
                 }
             }
-            let norm = file.replace('\\', "/");
+            let rel_tests = if let Some(sc) = sub_crate {
+                norm.strip_prefix(&format!("{sc}/tests/"))
+            } else {
+                norm.strip_prefix("tests/")
+            };
+            if let Some(rest) = rel_tests {
+                if let Some((dir, _)) = rest.split_once('/') {
+                    if let Some(req) = test_required.get(dir) {
+                        for f in req {
+                            if available.contains(f) && !Self::is_toxic_cargo_feature(f) {
+                                detected.insert(f.clone());
+                            }
+                        }
+                    }
+                    let base_dir = match sub_crate {
+                        Some(sc) => root.join(sc).join("tests").join(dir),
+                        None => root.join("tests").join(dir),
+                    };
+                    for entry in ["main.rs", "mod.rs"] {
+                        let ep = base_dir.join(entry);
+                        if scanned_entries.insert(ep.clone())
+                            && let Ok(content) = fs::read_to_string(&ep)
+                        {
+                            for line in content.lines().take(32) {
+                                if line.contains("#![cfg(") && line.contains("feature = \"") {
+                                    extract_cfg_features(line, &mut detected);
+                                }
+                            }
+                        }
+                    }
+                } else if let Some(stem) = rest.strip_suffix(".rs")
+                    && let Some(req) = test_required.get(stem)
+                {
+                    for f in req {
+                        if available.contains(f) && !Self::is_toxic_cargo_feature(f) {
+                            detected.insert(f.clone());
+                        }
+                    }
+                }
+            }
             let Some((parent_dir, file_name)) = norm.rsplit_once('/') else {
                 continue;
             };
@@ -5298,24 +5728,26 @@ impl Boundary {
                 String::from_utf8_lossy(&node_out.stdout),
                 String::from_utf8_lossy(&node_out.stderr)
             );
-            if !ts_mode && Self::is_missing_js_test_framework(&combined) {
+            let canonical_nm = [
+                Some(self.root.join("node_modules")),
+                self.root
+                    .parent()
+                    .and_then(Path::parent)
+                    .map(|p| p.join("node_modules")),
+            ]
+            .into_iter()
+            .flatten()
+            .find(|p| p.is_dir());
+            if !ts_mode
+                && (Self::is_missing_js_test_framework(&combined)
+                    || (canonical_nm.is_some()
+                        && (combined.contains("ERR_MODULE_NOT_FOUND")
+                            || combined.contains("Cannot find package"))))
+            {
                 let modern_node = find_modern_node(&node);
                 let mut hook_env = environment.clone();
-                for cand in [
-                    Some(self.root.join("node_modules")),
-                    self.root
-                        .parent()
-                        .and_then(Path::parent)
-                        .map(|p| p.join("node_modules")),
-                ]
-                .into_iter()
-                .flatten()
-                {
-                    if cand.is_dir() {
-                        hook_env
-                            .insert("ROSTER_NODE_MODULES".to_owned(), cand.display().to_string());
-                        break;
-                    }
+                if let Some(cand) = canonical_nm {
+                    hook_env.insert("ROSTER_NODE_MODULES".to_owned(), cand.display().to_string());
                 }
                 let hook_spec = Self::ts_import_hook_specifier();
                 let mut hargs = vec!["--import".to_owned(), hook_spec];
@@ -6091,6 +6523,13 @@ impl Boundary {
                 .collect();
             scope_rs.sort();
             scope_rs.dedup();
+            let manifest_for_guard = match sub_crate.as_deref() {
+                Some(sc) => self.root.join(sc).join("Cargo.toml"),
+                None => self.root.join("Cargo.toml"),
+            };
+            let allow_all_features_fallback = fs::read_to_string(&manifest_for_guard)
+                .map(|txt| !Self::cargo_manifest_has_toxic_all_features(&txt))
+                .unwrap_or(true);
             let required_cargo_features = if !is_roster_self {
                 Self::detect_cargo_features_for_files(&self.root, sub_crate.as_deref(), &scope_rs)
             } else {
@@ -6222,6 +6661,7 @@ impl Boundary {
                 let is_fmt = args.first().map(String::as_str) == Some("fmt");
                 if is_check
                     && !is_roster_self
+                    && allow_all_features_fallback
                     && output.exit != 0
                     && !args.iter().any(|a| a == "--all-features")
                     && Self::is_cargo_feature_gated_compile_error(&String::from_utf8_lossy(
@@ -6269,6 +6709,7 @@ impl Boundary {
                 }
                 if is_test
                     && !is_roster_self
+                    && allow_all_features_fallback
                     && !args.iter().any(|a| a == "--all-features")
                     && output.exit == 0
                     && Self::cargo_executed_test_count(&String::from_utf8_lossy(&output.stdout))
