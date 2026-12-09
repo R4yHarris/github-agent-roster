@@ -4837,21 +4837,36 @@ impl Boundary {
     }
 
     pub(crate) fn extract_csharp_test_classes(source: &str) -> Vec<String> {
-        let mut classes = Vec::new();
+        let mut all_classes = Vec::new();
         let Ok(re) = regex(
             r"(?m)^\s*(?:public|internal)\s+(?:sealed\s+|partial\s+|static\s+)*class\s+([A-Za-z_][A-Za-z0-9_]*)",
         ) else {
-            return classes;
+            return all_classes;
         };
         for cap in re.captures_iter(source) {
             if let Some(m) = cap.get(1) {
                 let name = m.as_str().to_owned();
-                if !classes.iter().any(|existing: &String| existing == &name) {
-                    classes.push(name);
+                if !all_classes
+                    .iter()
+                    .any(|existing: &String| existing == &name)
+                {
+                    all_classes.push(name);
                 }
             }
         }
-        classes
+        let test_named: Vec<String> = all_classes
+            .iter()
+            .filter(|name| {
+                let low = name.to_ascii_lowercase();
+                low.contains("test") || low.contains("spec") || low.contains("issue")
+            })
+            .cloned()
+            .collect();
+        if !test_named.is_empty() {
+            test_named
+        } else {
+            all_classes.into_iter().take(4).collect()
+        }
     }
 
     pub(crate) fn is_dotnet_mtp_project(proj_text: &str) -> bool {
