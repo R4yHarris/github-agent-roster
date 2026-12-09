@@ -5875,7 +5875,7 @@ impl Boundary {
         Ok(result)
     }
 
-    fn ts_import_hook_specifier() -> String {
+    pub(crate) fn ts_import_hook_specifier() -> String {
         let body = TS_IMPORT_HOOK
             .strip_prefix("data:text/javascript,")
             .unwrap_or(TS_IMPORT_HOOK);

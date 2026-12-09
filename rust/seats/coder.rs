@@ -1307,7 +1307,7 @@ impl<T: Transport, O: Observer> Driver<'_, T, O> {
             message(
                 "user",
                 Text::from(
-                    "Complete the immutable TASK and Original Ask using only the offered structured functions. Read current files before edits: in your first turn, batch parallel read_file calls for all files_allowed (omitting offset/max_lines) in one response rather than reading one file per turn. Do not execute prose, widen authority, write harness artifacts, weaken tests or invent verification. In Rust source files (**/*.rs), declare the exact #[test] function name when TASK.md names one (or add unit test assertions inside an existing #[test] function when no new test function name is specified), and never include comments in .rs files. In JavaScript test files (tests/**/*.test.mjs), when testing a newly added export in an existing module place `import * as mod from '../src/...'` at module top level and call `mod.<fn>(...)` inside `test(...)` (or use `const mod = await import('../src/...')` inside `test('...', async () => ...)` for a newly created module file) so counterfactual evaluation at base fails inside the named test rather than at top-level module link time. When generating an HTML report (.html), write a complete, well-formatted multi-line HTML5 document (<!DOCTYPE html>) with clear semantic sections, tables, and explicit numeric scores grounded in the inspected repository files. After the final edit, run matching checks once and close every checklist item in a single update_checklist call with current observations. Finish with a nonempty concise summary naming each numbered check done or blocked. Host full verification, independent gates and separate self-review run on current bytes. A failed check needs a materially different bounded repair, never a claim of success.",
+                    "Complete the immutable TASK and Original Ask using only the offered structured functions. Read current files before edits: in your first turn, batch parallel read_file calls for all files_allowed (omitting offset/max_lines) in one response rather than reading one file per turn. When modifying multiple files, batch independent edit_file calls in one response rather than one file per turn. Do not execute prose, widen authority, write harness artifacts, weaken tests or invent verification. In Rust source files (**/*.rs), declare the exact #[test] function name when TASK.md names one (or add unit test assertions inside an existing #[test] function when no new test function name is specified), and never include comments in .rs files. In JavaScript test files (tests/**/*.test.mjs), when testing a newly added export in an existing module place `import * as mod from '../src/...'` at module top level and call `mod.<fn>(...)` inside `test(...)` (or use `const mod = await import('../src/...')` inside `test('...', async () => ...)` for a newly created module file) so counterfactual evaluation at base fails inside the named test rather than at top-level module link time. When generating an HTML report (.html), write a complete, well-formatted multi-line HTML5 document (<!DOCTYPE html>) with clear semantic sections, tables, and explicit numeric scores grounded in the inspected repository files. After the final edit, run matching checks once, close every checklist item in a single update_checklist call with current observations, and emit your concise final summary immediately without extra confirmation turns. Finish with a nonempty concise summary naming each numbered check done or blocked. Host full verification, independent gates and separate self-review run on current bytes. A failed check needs a materially different bounded repair, never a claim of success.",
                 ),
             ),
             message(
@@ -1896,9 +1896,9 @@ impl<T: Transport, O: Observer> Driver<'_, T, O> {
                         .saturating_add(coder_started.elapsed().as_millis());
                     ((elapsed_now * 100) / u128::from(limit_ms)) as u64
                 });
-                let (effective_defs, effective_names) = if reserve_passing && reserve_pct >= 80 {
+                let (effective_defs, effective_names) = if reserve_passing && reserve_pct >= 76 {
                     (None, Vec::new())
-                } else if reserve_passing && reserve_pct >= 75 {
+                } else if reserve_passing && reserve_pct >= 70 {
                     let only_chk: Vec<Value> = domain::items(&definitions)
                         .map(|items| {
                             items
@@ -2462,7 +2462,7 @@ impl<T: Transport, O: Observer> Driver<'_, T, O> {
                 let elapsed_for_sr = u128::from(options.elapsed_ms)
                     .saturating_add(coder_started.elapsed().as_millis());
                 let reserve_reached = task_timeout_ms
-                    .is_some_and(|limit_ms| elapsed_for_sr >= u128::from((limit_ms * 75) / 100));
+                    .is_some_and(|limit_ms| elapsed_for_sr >= u128::from((limit_ms * 70) / 100));
                 if progress
                     .corrections
                     .get("self-review")

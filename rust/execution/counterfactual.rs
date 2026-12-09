@@ -229,7 +229,7 @@ pub(crate) async fn run_one(
             }
             args.push("--experimental-transform-types".to_owned());
             args.push("--import".to_owned());
-            args.push(tools::TS_IMPORT_HOOK.to_owned());
+            args.push(tools::Boundary::ts_import_hook_specifier());
         }
         let name_pattern = node_test_name_pattern(&target.names);
         let is_flat_file = fs::read_to_string(directory.join(&target.file))
@@ -254,6 +254,51 @@ pub(crate) async fn run_one(
                 evidence::MAX_DIFF_BYTES,
             )
             .await?;
+        if !run.success() && !ts_mode {
+            let combined = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&run.stdout),
+                String::from_utf8_lossy(&run.stderr)
+            );
+            if tools::Boundary::is_missing_js_test_framework(&combined)
+                || combined.contains("ERR_MODULE_NOT_FOUND")
+            {
+                let modern_node = tools::find_modern_node(node);
+                let mut hook_env = env.clone();
+                for cand in [
+                    Some(owner.root().join("node_modules")),
+                    owner
+                        .root()
+                        .parent()
+                        .and_then(Path::parent)
+                        .map(|p| p.join("node_modules")),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    if cand.is_dir() {
+                        hook_env
+                            .insert("ROSTER_NODE_MODULES".to_owned(), cand.display().to_string());
+                        break;
+                    }
+                }
+                let mut hargs = vec![
+                    "--import".to_owned(),
+                    tools::Boundary::ts_import_hook_specifier(),
+                ];
+                hargs.extend(args.iter().cloned());
+                return owner
+                    .run(
+                        directory,
+                        &modern_node,
+                        &hargs,
+                        &hook_env,
+                        approval.timeout(),
+                        evidence::MAX_DIFF_BYTES,
+                    )
+                    .await;
+            }
+        }
         if !run.success() && ts_mode {
             let combined = format!(
                 "{}\n{}",
