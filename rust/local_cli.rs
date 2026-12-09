@@ -358,6 +358,33 @@ pub fn subcommand_help(name: &str) -> Option<&'static str> {
         "init" => Some(
             "Usage:\n  roster init\n\nCopies review-only example configs without overwriting human-owned agent-policy.yml.\n",
         ),
+        "question" => Some(
+            "Usage:\n  roster question [--files PATH,PATH --] TEXT\n\nRuns a bounded read-only repository question against explicitly allowed files.\n",
+        ),
+        "bench" => Some(
+            "Usage:\n  roster bench\n\nRuns local repository benchmark diagnostics against configured models.\n",
+        ),
+        "learn" => Some(
+            "Usage:\n  roster learn --recurring\n\nWrites human-reviewable recurring failure proposals into .roster/proposals without mutating active rules.\n",
+        ),
+        "onboard" => Some(
+            "Usage:\n  roster onboard [--discover]\n\nConfigures a local model endpoint and repository permissions interactively.\n",
+        ),
+        "update" => Some(
+            "Usage:\n  roster update [--check]\n\nChecks for or applies a native roster binary update.\n",
+        ),
+        "resume" => Some(
+            "Usage:\n  roster resume N --green --yes\n\nAuthorizes product restore for an existing green issue worktree without running seats.\n",
+        ),
+        "recipe" => Some(
+            "Usage:\n  roster recipe validate PATH\n\nValidates a RECIPE.yml seat specification against the native schema.\n",
+        ),
+        "catalog" => Some(
+            "Usage:\n  roster catalog parse ROOT FIELD... < catalog.yml\n\nParses bounded catalog YAML fields from standard input.\n",
+        ),
+        "arguments" => Some(
+            "Usage:\n  roster arguments split < arguments.txt\n\nSplits shell-style argument lines from standard input into JSON.\n",
+        ),
         _ => None,
     }
 }

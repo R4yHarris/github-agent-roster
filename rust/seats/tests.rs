@@ -2738,5 +2738,42 @@ fn systemic_cat_fixes_python_nostd_and_cli_hig() -> Result<(), Error> {
     }
     assert!(tools::TS_IMPORT_HOOK.contains("stripTypeScriptTypes"));
     assert!(tools::TS_IMPORT_HOOK.contains("s+\".js\",s+\"/index.js\""));
+    for cmd in [
+        "run",
+        "doctor",
+        "ask",
+        "history",
+        "stats",
+        "status",
+        "fleet",
+        "clean",
+        "eval",
+        "recommend",
+        "vault",
+        "init",
+        "question",
+        "bench",
+        "learn",
+        "onboard",
+        "update",
+        "resume",
+        "recipe",
+        "catalog",
+        "arguments",
+    ] {
+        match crate::local_cli::parse(&[cmd.to_owned(), "--help".to_owned()])? {
+            crate::local_cli::Command::SubcommandHelp(text) => {
+                assert!(text.contains(&format!("roster {cmd}")));
+                assert!(text.lines().count() < 12);
+            }
+            _ => {
+                return Err(Error::type_error(format!(
+                    "Expected SubcommandHelp for {cmd} --help"
+                )));
+            }
+        }
+    }
+    let spec = tools::Boundary::ts_import_hook_specifier();
+    assert!(spec.starts_with("file://") || spec.starts_with("data:"));
     Ok(())
 }
