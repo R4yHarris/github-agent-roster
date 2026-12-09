@@ -318,6 +318,9 @@ pub(crate) async fn run_one(
     env.insert("CARGO_NET_OFFLINE".to_owned(), "true".to_owned());
     env.insert("RUSTUP_AUTO_INSTALL".to_owned(), "0".to_owned());
     env.insert("CARGO_TERM_COLOR".to_owned(), "never".to_owned());
+    env.insert("CARGO_INCREMENTAL".to_owned(), "0".to_owned());
+    env.insert("CARGO_PROFILE_DEV_DEBUG".to_owned(), "0".to_owned());
+    env.insert("CARGO_PROFILE_TEST_DEBUG".to_owned(), "0".to_owned());
     env.insert(
         "CARGO_TARGET_DIR".to_owned(),
         scratch

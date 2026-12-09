@@ -2736,5 +2736,7 @@ fn systemic_cat_fixes_python_nostd_and_cli_hig() -> Result<(), Error> {
         assert!(err.message.contains("roster --help"));
         assert!(!err.message.contains("roster vault set"));
     }
+    assert!(tools::TS_IMPORT_HOOK.contains("stripTypeScriptTypes"));
+    assert!(tools::TS_IMPORT_HOOK.contains("s+\".js\",s+\"/index.js\""));
     Ok(())
 }
