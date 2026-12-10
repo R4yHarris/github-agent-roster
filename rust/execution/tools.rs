@@ -6175,6 +6175,17 @@ impl Boundary {
                 }
             }
             let is_roster_self = self.root.join("rust").join("shell.rs").is_file();
+            if !is_roster_self {
+                let current = environment.get("RUSTFLAGS").cloned().unwrap_or_default();
+                if !current.contains("--cap-lints") {
+                    let updated = if current.trim().is_empty() {
+                        "--cap-lints warn".to_owned()
+                    } else {
+                        format!("{current} --cap-lints warn")
+                    };
+                    environment.insert("RUSTFLAGS".to_owned(), updated);
+                }
+            }
             let has_root_cargo = self.root.join("Cargo.toml").is_file();
             let had_root_lock = self.root.join("Cargo.lock").is_file();
             let has_root_rs = has_root_cargo

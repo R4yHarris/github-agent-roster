@@ -366,6 +366,17 @@ pub(crate) async fn run_one(
     env.insert("CARGO_INCREMENTAL".to_owned(), "0".to_owned());
     env.insert("CARGO_PROFILE_DEV_DEBUG".to_owned(), "0".to_owned());
     env.insert("CARGO_PROFILE_TEST_DEBUG".to_owned(), "0".to_owned());
+    if !directory.join("rust").join("shell.rs").is_file() {
+        let current = env.get("RUSTFLAGS").cloned().unwrap_or_default();
+        if !current.contains("--cap-lints") {
+            let updated = if current.trim().is_empty() {
+                "--cap-lints warn".to_owned()
+            } else {
+                format!("{current} --cap-lints warn")
+            };
+            env.insert("RUSTFLAGS".to_owned(), updated);
+        }
+    }
     env.insert(
         "CARGO_TARGET_DIR".to_owned(),
         scratch

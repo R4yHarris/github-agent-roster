@@ -2333,6 +2333,18 @@ impl<T: Transport, O: Observer> Driver<'_, T, O> {
             let mut request =
                 critic::request(task, context.map(|context| &context.definitions), &defects);
             domain::put(&mut request, "stream", Value::Boolean(false))?;
+            if crate::llm::reasoning::uses_deepseek_reasoning(
+                config.get("llm").unwrap_or(&Value::Null),
+            )
+            .unwrap_or(false)
+            {
+                let _ = domain::put(&mut request, "reasoning_effort", Value::string("none"));
+                let _ = domain::put(
+                    &mut request,
+                    "chat_template_kwargs",
+                    Value::object(vec![("thinking", Value::Boolean(false))]),
+                );
+            }
             let retry = crate::request::retry_command_for_task(Some(&assignment.task));
             let received = chat
                 .complete(
