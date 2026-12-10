@@ -1664,7 +1664,7 @@ impl<T: Transport, O: Observer> Driver<'_, T, O> {
                 }
                 let mut continuation_blocked = None;
                 if raised.is_some() || perspective.is_some() {
-                    if let Err(error) = budget.check() {
+                    if let Err(error) = budget.check_continuation() {
                         continuation_blocked = Some(continuation::blocked_failure(&coder, error));
                     } else {
                     let count = if raised.is_some() {
@@ -1783,7 +1783,7 @@ impl<T: Transport, O: Observer> Driver<'_, T, O> {
                     && review.status() == reviewer::Status::Fail && review.failure().is_none()
                     && orchestration.counts.review_repairs < MAX_REVIEW_REPAIRS
                 {
-                    if let Err(error) = budget.check() {
+                    if let Err(error) = budget.check_continuation() {
                         break (coder, Some(review), Status::Unverified, Some(error));
                     }
                     let (findings, unmet) = continuation::findings(&review, boundary)?;

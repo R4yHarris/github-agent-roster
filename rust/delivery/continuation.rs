@@ -8,6 +8,7 @@ use crate::llm::http::{Request, Response};
 pub const MAX_REVIEW_REPAIRS: u32 = 2;
 pub const MAX_RESCOPES: u32 = 2;
 pub const MAX_PERSPECTIVES: u32 = 2;
+pub const CONTINUATION_RESERVE_PERCENT: u64 = 70;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Counts {
@@ -40,6 +41,7 @@ pub struct History {
 
 pub(super) struct Budget {
     limit: Option<u32>,
+    task_timeout_ms: Option<u64>,
     sent: Cell<u32>,
     started: Instant,
     last_started_ms: Cell<Option<u32>>,
@@ -101,8 +103,15 @@ impl Budget {
                     })
             })
             .transpose()?;
+        let task_timeout_ms = config
+            .as_value()
+            .get("seat")
+            .and_then(|seat| seat.get("task_timeout_ms"))
+            .and_then(|value| domain::safe_integer(Some(value)))
+            .filter(|value| *value > 0);
         Ok(Self {
             limit,
+            task_timeout_ms,
             sent: Cell::new(0),
             started: Instant::now(),
             last_started_ms: Cell::new(None),
@@ -167,6 +176,33 @@ impl Budget {
         }
         Ok(())
     }
+
+    pub(super) fn check_continuation(&self) -> Result<(), Error> {
+        self.check()?;
+        let elapsed_ms = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        check_continuation_budget(self.task_timeout_ms, elapsed_ms)
+    }
+}
+
+pub(super) fn check_continuation_budget(
+    task_timeout_ms: Option<u64>,
+    elapsed_ms: u64,
+) -> Result<(), Error> {
+    let Some(timeout_ms) = task_timeout_ms.filter(|value| *value > 0) else {
+        return Ok(());
+    };
+    let lhs = u128::from(elapsed_ms).saturating_mul(100);
+    let rhs = u128::from(timeout_ms).saturating_mul(u128::from(CONTINUATION_RESERVE_PERCENT));
+    if lhs >= rhs {
+        return Err(Error::new(
+            "ContinuationBudgetError",
+            format!(
+                "Invocation wall-clock budget ({elapsed_ms}ms of {timeout_ms}ms) reached the {CONTINUATION_RESERVE_PERCENT}% continuation guard; preserving previous seat artifacts instead of starting a late fresh attempt."
+            ),
+        )
+        .coded("ROSTER_CONTINUATION_BUDGET"));
+    }
+    Ok(())
 }
 
 pub(super) struct TransportBudget<'a, T> {
@@ -356,4 +392,30 @@ pub(super) fn continuation(
     }
     text.0.extend(findings.0);
     Ok(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn continuation_budget_allows_unbounded_or_early_attempts() {
+        assert!(check_continuation_budget(None, 599_000).is_ok());
+        assert!(check_continuation_budget(Some(0), 599_000).is_ok());
+        assert!(check_continuation_budget(Some(600_000), 419_999).is_ok());
+    }
+
+    #[test]
+    fn continuation_budget_blocks_late_fresh_attempts() {
+        let at_threshold = check_continuation_budget(Some(600_000), 420_000);
+        assert!(matches!(
+            at_threshold,
+            Err(error) if error.code == Some("ROSTER_CONTINUATION_BUDGET")
+        ));
+        let late = check_continuation_budget(Some(600_000), 540_000);
+        assert!(matches!(
+            late,
+            Err(error) if error.code == Some("ROSTER_CONTINUATION_BUDGET")
+        ));
+    }
 }
