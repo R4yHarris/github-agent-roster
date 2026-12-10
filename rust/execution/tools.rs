@@ -3498,7 +3498,10 @@ impl Boundary {
                         String::from_utf8_lossy(&active_out.stderr)
                     );
                 }
-                if active_out.exit != 0 && Self::is_pytest_conftest_import_error(&pytest_combined) {
+                if active_out.exit != 0
+                    && Self::is_pytest_conftest_import_error(&pytest_combined)
+                    && Self::is_pytest_optional_test_dep_error(&pytest_combined).is_none()
+                {
                     let mut noconf_args = vec![
                         "-B".to_owned(),
                         "-m".to_owned(),
@@ -3643,7 +3646,7 @@ impl Boundary {
                     ));
                     let _ = fs::remove_dir_all(&stub_dir);
                     if fs::create_dir_all(&stub_dir).is_ok() {
-                        let site_src = "import sys, types, importlib.abc, importlib.machinery\nOPTS = {\"psutil\", \"pytest_mock\", \"trustme\", \"uvloop\", \"winloop\", \"trio\", \"curio\", \"hypothesis\", \"freezegun\", \"responses\", \"flaky\", \"pexpect\"}\nclass _OptObj:\n    def __init__(self, mod):\n        self._mod = mod\n    def __getattr__(self, name):\n        if name.startswith(\"__\") and name.endswith(\"__\"):\n            raise AttributeError(name)\n        return _OptObj(self._mod)\n    def __call__(self, *a, **kw):\n        import pytest\n        pytest.skip(f\"optional test dependency '{self._mod}' not installed\")\nclass _OptMod(types.ModuleType):\n    def __getattr__(self, name):\n        if name.startswith(\"__\") and name.endswith(\"__\"):\n            raise AttributeError(name)\n        return _OptObj(self.__name__)\nclass _Finder(importlib.abc.MetaPathFinder, importlib.abc.Loader):\n    def find_spec(self, fullname, path, target=None):\n        if fullname.split(\".\")[0] in OPTS:\n            return importlib.machinery.ModuleSpec(fullname, self, is_package=True)\n        return None\n    def create_module(self, spec):\n        m = _OptMod(spec.name)\n        m.__path__ = []\n        return m\n    def exec_module(self, module):\n        pass\nsys.meta_path.append(_Finder())\n";
+                        let site_src = "import os, sys, types, importlib.abc, importlib.machinery\nOPTS = {\"psutil\", \"pytest_mock\", \"trustme\", \"uvloop\", \"winloop\", \"trio\", \"curio\", \"hypothesis\", \"freezegun\", \"responses\", \"flaky\", \"pexpect\"}\nclass _OptObj:\n    def __init__(self, mod):\n        self._mod = mod\n    def __getattr__(self, name):\n        if name.startswith(\"__\") and name.endswith(\"__\"):\n            raise AttributeError(name)\n        return _OptObj(self._mod)\n    def __call__(self, *a, **kw):\n        import pytest\n        if os.environ.get(\"PYTEST_CURRENT_TEST\"):\n            pytest.skip(f\"optional test dependency '{self._mod}' not installed\")\n        if len(a) == 1 and not kw and callable(a[0]) and not isinstance(a[0], _OptObj):\n            return pytest.mark.skip(reason=f\"optional test dependency '{self._mod}' not installed\")(a[0])\n        return _OptObj(self._mod)\nclass _OptMod(types.ModuleType):\n    def __getattr__(self, name):\n        if name.startswith(\"__\") and name.endswith(\"__\"):\n            raise AttributeError(name)\n        return _OptObj(self.__name__)\nclass _Finder(importlib.abc.MetaPathFinder, importlib.abc.Loader):\n    def find_spec(self, fullname, path, target=None):\n        if fullname.split(\".\")[0] in OPTS:\n            return importlib.machinery.ModuleSpec(fullname, self, is_package=True)\n        return None\n    def create_module(self, spec):\n        m = _OptMod(spec.name)\n        m.__path__ = []\n        return m\n    def exec_module(self, module):\n        pass\nsys.meta_path.append(_Finder())\n";
                         if fs::write(stub_dir.join("sitecustomize.py"), site_src).is_ok() {
                             let sep = if cfg!(windows) { ';' } else { ':' };
                             let prev_pp = environment
@@ -4757,6 +4760,26 @@ impl Boundary {
                         "Repository requires a newer C# /langversion than the installed .NET SDK supports",
                     ));
                 }
+                if !used_mtp && Self::is_dotnet_analyzer_or_refasm_error(&final_dotnet) {
+                    let mut relax_args = args.clone();
+                    relax_args.push("-p:TreatWarningsAsErrors=false".to_owned());
+                    relax_args.push("-p:WarningsAsErrors=".to_owned());
+                    relax_args.push("-p:RunAnalyzers=false".to_owned());
+                    if final_dotnet.contains("error RA0001:") {
+                        relax_args.push("-p:AnnotatedReferenceAssemblyVersion=10.0.0".to_owned());
+                    }
+                    commands.push(format!("dotnet {}", relax_args.join(" ")));
+                    output = self
+                        .process_in_dir(
+                            &dotnet_cwd,
+                            &dotnet,
+                            &relax_args,
+                            &environment,
+                            policy::FULL_TEST_TIMEOUT_MS,
+                            4 * 1024 * 1024,
+                        )
+                        .await?;
+                }
             }
         }
         if output.exit == 0 && !used_mtp {
@@ -4837,21 +4860,42 @@ impl Boundary {
     }
 
     pub(crate) fn extract_csharp_test_classes(source: &str) -> Vec<String> {
-        let mut classes = Vec::new();
+        let mut all_classes = Vec::new();
         let Ok(re) = regex(
             r"(?m)^\s*(?:public|internal)\s+(?:sealed\s+|partial\s+|static\s+)*class\s+([A-Za-z_][A-Za-z0-9_]*)",
         ) else {
-            return classes;
+            return all_classes;
         };
         for cap in re.captures_iter(source) {
             if let Some(m) = cap.get(1) {
                 let name = m.as_str().to_owned();
-                if !classes.iter().any(|existing: &String| existing == &name) {
-                    classes.push(name);
+                if !all_classes
+                    .iter()
+                    .any(|existing: &String| existing == &name)
+                {
+                    all_classes.push(name);
                 }
             }
         }
-        classes
+        let test_named: Vec<String> = all_classes
+            .iter()
+            .filter(|name| {
+                let low = name.to_ascii_lowercase();
+                low.contains("test") || low.contains("spec") || low.contains("issue")
+            })
+            .cloned()
+            .collect();
+        if !test_named.is_empty() {
+            test_named
+        } else {
+            all_classes.into_iter().take(4).collect()
+        }
+    }
+
+    pub(crate) fn is_dotnet_analyzer_or_refasm_error(output: &str) -> bool {
+        output.contains("error RA0001:")
+            || output.contains("error xUnit")
+            || (output.contains("Warning As Error:") && output.contains(": error "))
     }
 
     pub(crate) fn is_dotnet_mtp_project(proj_text: &str) -> bool {
