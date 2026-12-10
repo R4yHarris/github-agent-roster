@@ -408,7 +408,7 @@ pub fn commands() -> &'static [CommandPage] {
             description: "Exit with code 0; bare exit is also accepted.",
             example: "/q",
             flags: &[],
-            aliases: &["q"],
+            aliases: &["q", "exit"],
         },
         CommandPage {
             name: "question",
@@ -17124,7 +17124,8 @@ mod tests {
         let (completions, _) = complete_command("/qu");
         assert_eq!(completions, vec!["/question", "/queue", "/quit"]);
         let quit_help = format_help("/q").ok_or_else(|| Error::new("TestError", "help"))?;
-        assert!(quit_help.contains("Aliases: /q; bare exit"));
+        assert!(quit_help.contains("Aliases: /q, /exit; bare exit"));
+        assert_eq!(canonical_command("exit"), "quit");
         let map_help = format_help("/map").ok_or_else(|| Error::new("TestError", "map help"))?;
         assert!(map_help.contains("Write a filename-only repo map"));
         assert!(format_help("unknown-command").is_none());

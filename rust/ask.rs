@@ -1270,7 +1270,8 @@ pub async fn answer_repository_question<T: Transport>(
         .get("llm")
         .cloned()
         .unwrap_or_else(|| Value::object(Vec::new()));
-    put(&mut chat_llm, "max_tokens", Value::Number(1024.0))?;
+    put(&mut chat_llm, "max_tokens", Value::Number(2048.0))?;
+    put(&mut chat_llm, "effort", Value::string("none"))?;
     put(&mut chat_llm, "thinking", Value::Boolean(false))?;
     put(&mut chat_config, "llm", chat_llm)?;
     let admission = Admission::default();
@@ -1472,7 +1473,8 @@ pub async fn ask_side_question<T: Transport>(
         .get("llm")
         .cloned()
         .unwrap_or_else(|| Value::object(Vec::new()));
-    put(&mut chat_llm, "max_tokens", Value::Number(1024.0))?;
+    put(&mut chat_llm, "max_tokens", Value::Number(2048.0))?;
+    put(&mut chat_llm, "effort", Value::string("none"))?;
     put(&mut chat_llm, "thinking", Value::Boolean(false))?;
     put(&mut chat_config, "llm", chat_llm)?;
     let admission = Admission::default();
