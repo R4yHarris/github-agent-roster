@@ -2654,25 +2654,61 @@ fn rca_v5_cargo_dotnet_python_and_compaction_guards() -> Result<(), Error> {
             ("content", Value::string(&"X".repeat(3000))),
         ]),
         Value::object(vec![
+            ("role", Value::string("assistant")),
+            ("content", Value::string("step")),
+        ]),
+        Value::object(vec![
+            ("role", Value::string("user")),
+            ("content", Value::string("cont")),
+        ]),
+        Value::object(vec![
+            ("role", Value::string("assistant")),
+            ("content", Value::string("step2")),
+        ]),
+        Value::object(vec![
+            ("role", Value::string("user")),
+            ("content", Value::string("cont2")),
+        ]),
+        Value::object(vec![
+            ("role", Value::string("assistant")),
+            ("content", Value::string("step3")),
+        ]),
+        Value::object(vec![
             ("role", Value::string("tool")),
             ("name", Value::string("run_test")),
             ("content", Value::string(&"Y".repeat(3000))),
         ]),
     ];
-    let compacted = coder::compact_transcript(&mut msgs, 200_000);
+    assert_eq!(coder::compact_transcript(&mut msgs, 200_000), 0);
+    let compacted = coder::compact_transcript(&mut msgs, 5_000);
     assert_eq!(compacted, 1);
     let old_test = msgs[2]
         .get("content")
         .and_then(Value::as_string)
         .and_then(|t| t.to_utf8().ok())
         .unwrap_or_default();
-    let new_test = msgs[3]
+    let new_test = msgs[8]
         .get("content")
         .and_then(Value::as_string)
         .and_then(|t| t.to_utf8().ok())
         .unwrap_or_default();
     assert!(old_test.contains("\"compacted\":true"));
     assert_eq!(new_test.len(), 3000);
+    assert!(tools::Boundary::is_dotnet_analyzer_or_refasm_error(
+        "error RA0001: There is more than one PackageDownload"
+    ));
+    assert!(tools::Boundary::is_dotnet_analyzer_or_refasm_error(
+        "GuardAgainstExpression.cs(54,10): error xUnit1016: MemberData must reference a public member."
+    ));
+    assert!(!tools::Boundary::is_dotnet_analyzer_or_refasm_error(
+        "Failed! - Failed: 1, Passed: 63"
+    ));
+    assert_eq!(
+        tools::Boundary::extract_csharp_test_classes(
+            "public class ScanningTests {}\npublic class HelperFixture {}\n"
+        ),
+        vec!["ScanningTests".to_owned()]
+    );
     let _ = fs::remove_dir_all(&dir);
     Ok(())
 }

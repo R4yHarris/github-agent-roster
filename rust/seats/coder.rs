@@ -657,6 +657,13 @@ fn tool_read_path(msg: &Value) -> Option<String> {
 }
 
 pub(crate) fn compact_transcript(messages: &mut [Value], context_budget: usize) -> usize {
+    let total: usize = messages.iter().map(message_chars).sum();
+    let trigger = (context_budget * 80) / 100;
+    if total <= trigger || messages.len() <= 8 {
+        return 0;
+    }
+    let threshold = (context_budget * 55) / 100;
+    let mut current = total;
     let mut compacted = 0usize;
     let last_test_idx = messages.iter().enumerate().rev().find_map(|(idx, msg)| {
         (domain::is_text(msg.get("role"), "tool")
@@ -666,6 +673,9 @@ pub(crate) fn compact_transcript(messages: &mut [Value], context_budget: usize) 
     });
     if let Some(latest_test) = last_test_idx {
         for msg in messages.iter_mut().take(latest_test).skip(2) {
+            if current <= threshold {
+                break;
+            }
             if domain::is_text(msg.get("role"), "tool")
                 && (domain::is_text(msg.get("name"), "run_test")
                     || domain::is_text(msg.get("name"), "run_command"))
@@ -692,18 +702,16 @@ pub(crate) fn compact_transcript(messages: &mut [Value], context_budget: usize) 
                         ),
                     ])
                     .json();
-                    if stub.encode_utf16().count() < len
-                        && domain::put(msg, "content", Value::string(&stub)).is_ok()
-                    {
+                    let stub_len = stub.encode_utf16().count();
+                    if stub_len < len && domain::put(msg, "content", Value::string(&stub)).is_ok() {
+                        current = current.saturating_sub(len - stub_len);
                         compacted += 1;
                     }
                 }
             }
         }
     }
-    let total: usize = messages.iter().map(message_chars).sum();
-    let threshold = ((context_budget * 35) / 100).min(64_000);
-    if total <= threshold || messages.len() <= 8 {
+    if current <= threshold {
         return compacted;
     }
     let keep_tail = 6usize;
@@ -714,7 +722,6 @@ pub(crate) fn compact_transcript(messages: &mut [Value], context_budget: usize) 
             latest_read_by_path.insert(path, idx);
         }
     }
-    let mut current = total;
     for pass in 0..3 {
         if current <= threshold {
             break;
