@@ -129,8 +129,10 @@ impl Decoder {
         };
         let raw = domain::items(raw)
             .ok_or_else(|| malformed("LLM coder returned malformed tool calls"))?;
-        if raw.len() > 8 || raw.iter().map(|call| call.json().len()).sum::<usize>() > 131_072 {
-            return Err(malformed("Coder tool batch exceeds eight calls or 128 KiB"));
+        if raw.len() > 16 || raw.iter().map(|call| call.json().len()).sum::<usize>() > 131_072 {
+            return Err(malformed(
+                "Coder tool batch exceeds sixteen calls or 128 KiB",
+            ));
         }
         let has_real = raw.iter().any(|call| {
             domain::is_text(call.get("type"), "function")

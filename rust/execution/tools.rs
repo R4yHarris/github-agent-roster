@@ -724,9 +724,9 @@ pub fn parse_calls(
     let calls = domain::items(calls).ok_or_else(|| {
         Error::type_error("Native tool calls must be a structured function array")
     })?;
-    if calls.len() > 8 || calls.iter().map(|call| call.json().len()).sum::<usize>() > 131_072 {
+    if calls.len() > 16 || calls.iter().map(|call| call.json().len()).sum::<usize>() > 131_072 {
         return Err(Error::type_error(
-            "Native tool calls exceed eight calls or 128 KiB",
+            "Native tool calls exceed sixteen calls or 128 KiB",
         ));
     }
     let mut ids = used_ids.to_vec();
@@ -4026,7 +4026,7 @@ impl Boundary {
             return false;
         }
         let base = norm.rsplit('/').next().unwrap_or("");
-        base.starts_with("test_") || base.ends_with("_test.py")
+        base.starts_with("test_") || base.starts_with("tests_") || base.ends_with("_test.py")
     }
 
     pub(crate) fn detect_python_runtests_modules(
@@ -4429,7 +4429,8 @@ impl Boundary {
                     .unwrap_or(0);
                 cand_major <= sdk_major && props_text.contains(candidate)
             });
-        let needs_tfm_override = tfm.is_some()
+        environment.insert("DOTNET_ROLL_FORWARD".to_owned(), "Major".to_owned());
+        let mut needs_tfm_override = tfm.is_some()
             && regex(r"net([0-9]+)\.0")?
                 .captures_iter(&props_text)
                 .any(|cap| {
@@ -4437,6 +4438,7 @@ impl Boundary {
                         .and_then(|m| m.as_str().parse::<u32>().ok())
                         .is_some_and(|maj| maj > sdk_major)
                 });
+        let needs_test_frameworks_override = proj_text.contains("$(TestFrameworks)");
         let use_artifacts = !(proj_text.contains("bin\\$(") || proj_text.contains("bin/$("));
         let artifacts_dir = std::env::temp_dir().join(format!(
             "roster-dotnet-artifacts-{}",
@@ -4522,6 +4524,41 @@ impl Boundary {
                     restore_out = retry;
                 }
             }
+            if restore_out.exit != 0
+                && let Some(framework) = tfm
+            {
+                let err_combined = format!(
+                    "{}\n{}",
+                    String::from_utf8_lossy(&restore_out.stdout),
+                    String::from_utf8_lossy(&restore_out.stderr)
+                );
+                if err_combined.contains("MSB4057")
+                    || err_combined.contains("portable-net")
+                    || err_combined.contains("_GetRestoreSettingsPerFramework")
+                {
+                    let mut tfm_restore = online_restore_args.clone();
+                    if !needs_tfm_override {
+                        tfm_restore.push(format!("-p:TargetFrameworks={framework}"));
+                    }
+                    if needs_test_frameworks_override {
+                        tfm_restore.push(format!("-p:TestFrameworks={framework}"));
+                    }
+                    let retry = self
+                        .process_in_dir(
+                            &dotnet_cwd,
+                            &dotnet,
+                            &tfm_restore,
+                            &environment,
+                            policy::FULL_TEST_TIMEOUT_MS,
+                            1024 * 1024,
+                        )
+                        .await?;
+                    if retry.exit == 0 {
+                        needs_tfm_override = true;
+                        restore_out = retry;
+                    }
+                }
+            }
             if restore_out.exit != 0 {
                 return Ok(NodeChecks {
                     output: restore_out,
@@ -4551,6 +4588,9 @@ impl Boundary {
             args.push(framework.to_owned());
             if needs_tfm_override {
                 args.push(format!("-p:TargetFrameworks={framework}"));
+                if needs_test_frameworks_override {
+                    args.push(format!("-p:TestFrameworks={framework}"));
+                }
             }
         }
         if let Some(f) = filter {
@@ -7510,5 +7550,13 @@ mod rca_v7_tests {
         let decoded = bytes_text_lossy(raw);
         assert!(decoded.contains("hello "));
         assert!(decoded.contains(" world"));
+    }
+
+    #[test]
+    fn python_test_path_recognizes_tests_plural_prefix() {
+        assert!(Boundary::is_python_test_path("tests/tests_concurrent.py"));
+        assert!(Boundary::is_python_test_path("tests/test_text.py"));
+        assert!(Boundary::is_python_test_path("pkg/foo_test.py"));
+        assert!(!Boundary::is_python_test_path("tests/typing/check.py"));
     }
 }
