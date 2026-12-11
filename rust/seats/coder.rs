@@ -1903,9 +1903,9 @@ impl<T: Transport, O: Observer> Driver<'_, T, O> {
                         .saturating_add(coder_started.elapsed().as_millis());
                     ((elapsed_now * 100) / u128::from(limit_ms)) as u64
                 });
-                let (effective_defs, effective_names) = if reserve_passing && reserve_pct >= 76 {
+                let (effective_defs, effective_names) = if reserve_passing && reserve_pct >= 66 {
                     (None, Vec::new())
-                } else if reserve_passing && reserve_pct >= 70 {
+                } else if reserve_passing && reserve_pct >= 60 {
                     let only_chk: Vec<Value> = domain::items(&definitions)
                         .map(|items| {
                             items
@@ -2041,7 +2041,7 @@ impl<T: Transport, O: Observer> Driver<'_, T, O> {
                         && task_timeout_ms.is_some_and(|limit_ms| {
                             let elapsed_now = u128::from(options.elapsed_ms)
                                 .saturating_add(coder_started.elapsed().as_millis());
-                            elapsed_now >= u128::from((limit_ms * 75) / 100)
+                            elapsed_now >= u128::from((limit_ms * 62) / 100)
                         })
                         && !boundary.written_files().is_empty()
                         && boundary
@@ -2469,7 +2469,7 @@ impl<T: Transport, O: Observer> Driver<'_, T, O> {
                 let elapsed_for_sr = u128::from(options.elapsed_ms)
                     .saturating_add(coder_started.elapsed().as_millis());
                 let reserve_reached = task_timeout_ms
-                    .is_some_and(|limit_ms| elapsed_for_sr >= u128::from((limit_ms * 70) / 100));
+                    .is_some_and(|limit_ms| elapsed_for_sr >= u128::from((limit_ms * 60) / 100));
                 if progress
                     .corrections
                     .get("self-review")

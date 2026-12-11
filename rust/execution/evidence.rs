@@ -447,14 +447,14 @@ impl Changes {
             None
         } else if names == [file] {
             Some(Text::from(
-                tools::bytes_text(
+                tools::bytes_text_lossy(
                     &boundary
                         .git(
                             &["show".to_owned(), format!("{head}:{file}")],
                             &BTreeMap::new(),
                         )
                         .await?,
-                )?
+                )
                 .as_str(),
             ))
         } else {
