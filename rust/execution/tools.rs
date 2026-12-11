@@ -4092,7 +4092,9 @@ impl Boundary {
             || output.contains("PytestConfigWarning: Unknown config option:")
             || output.contains("PytestUnknownMarkWarning:")
             || (output.contains("unrecognized arguments:")
-                && (output.contains("--cov")
+                && (output.contains("inifile:")
+                    || output.contains("pytest: error:")
+                    || output.contains("--cov")
                     || output.contains("--numprocesses")
                     || output.contains(" -n")))
     }
@@ -4419,7 +4421,7 @@ impl Boundary {
                     .and_then(|m| m.parse::<u32>().ok())
             })
             .unwrap_or(10);
-        let tfm = ["net10.0", "net9.0", "net8.0", "net6.0"]
+        let mut tfm = ["net10.0", "net9.0", "net8.0", "net6.0"]
             .into_iter()
             .find(|candidate| {
                 let cand_major = candidate
@@ -4524,9 +4526,7 @@ impl Boundary {
                     restore_out = retry;
                 }
             }
-            if restore_out.exit != 0
-                && let Some(framework) = tfm
-            {
+            if restore_out.exit != 0 {
                 let err_combined = format!(
                     "{}\n{}",
                     String::from_utf8_lossy(&restore_out.stdout),
@@ -4536,13 +4536,21 @@ impl Boundary {
                     || err_combined.contains("portable-net")
                     || err_combined.contains("_GetRestoreSettingsPerFramework")
                 {
+                    let fallback_tfm = tfm.unwrap_or(if sdk_major >= 10 {
+                        "net10.0"
+                    } else if sdk_major >= 9 {
+                        "net9.0"
+                    } else {
+                        "net8.0"
+                    });
                     let mut tfm_restore = online_restore_args.clone();
                     if !needs_tfm_override {
-                        tfm_restore.push(format!("-p:TargetFrameworks={framework}"));
+                        tfm_restore.push(format!("-p:TargetFrameworks={fallback_tfm}"));
                     }
                     if needs_test_frameworks_override {
-                        tfm_restore.push(format!("-p:TestFrameworks={framework}"));
+                        tfm_restore.push(format!("-p:TestFrameworks={fallback_tfm}"));
                     }
+                    tfm_restore.push(format!("-p:LibraryFrameworks={fallback_tfm}"));
                     let retry = self
                         .process_in_dir(
                             &dotnet_cwd,
@@ -4554,6 +4562,7 @@ impl Boundary {
                         )
                         .await?;
                     if retry.exit == 0 {
+                        tfm = Some(fallback_tfm);
                         needs_tfm_override = true;
                         restore_out = retry;
                     }
@@ -4588,6 +4597,7 @@ impl Boundary {
             args.push(framework.to_owned());
             if needs_tfm_override {
                 args.push(format!("-p:TargetFrameworks={framework}"));
+                args.push(format!("-p:LibraryFrameworks={framework}"));
                 if needs_test_frameworks_override {
                     args.push(format!("-p:TestFrameworks={framework}"));
                 }
@@ -7558,5 +7568,14 @@ mod rca_v7_tests {
         assert!(Boundary::is_python_test_path("tests/test_text.py"));
         assert!(Boundary::is_python_test_path("pkg/foo_test.py"));
         assert!(!Boundary::is_python_test_path("tests/typing/check.py"));
+    }
+
+    #[test]
+    fn pytest_addopts_plugin_error_detects_inifile_unrecognized_flags() {
+        let out = "ERROR: usage: python -m pytest [options]\npython -m pytest: error: unrecognized arguments: --asyncio-mode=strict\n  inifile: /repo/pyproject.toml\n";
+        assert!(Boundary::is_pytest_addopts_plugin_error(out));
+        assert!(!Boundary::is_pytest_addopts_plugin_error(
+            "1 failed in 0.2s"
+        ));
     }
 }

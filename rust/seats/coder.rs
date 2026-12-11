@@ -2354,7 +2354,7 @@ impl<T: Transport, O: Observer> Driver<'_, T, O> {
                 messages.push(message(
                     "user",
                     Text::from(format!(
-                        "{} Call update_checklist with {{\"items\":[{{\"id\":<n>,\"status\":\"done\",\"evidence\":\"<cite observed file path or passing run_test>\"}}]}} for every remaining pending or blocked check, then emit your concise final summary.",
+                        "{} Call update_checklist with {{\"items\":[{{\"id\":<n>,\"status\":\"done\",\"evidence\":\"<cite observed file path or passing run_test>\"}}]}} for every remaining pending or blocked check, then emit your concise final summary. When unfiltered run_test already exited 0 on current edits, mark suite/regression checks done citing that passing run_test observation (do not leave them blocked solely because the harness scopes tests to the task's test files).",
                         error.message
                     ).as_str()),
                 ));
