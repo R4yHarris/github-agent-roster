@@ -625,6 +625,6 @@ pub fn read_product(root: &Path, file: &str, maximum: u64) -> Result<Option<Text
         return Err(denied("Evidence reads require stable single-link files"));
     }
     Ok(Some(Text::from(
-        tools::bytes_text(&snapshot.bytes)?.as_str(),
+        tools::bytes_text_lossy(&snapshot.bytes).as_str(),
     )))
 }
