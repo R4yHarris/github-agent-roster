@@ -2480,7 +2480,7 @@ impl Boundary {
                     "write_file content must be text",
                 )?;
                 if let Some(previous) = &previous {
-                    let old = bytes_text(&previous.bytes)?;
+                    let old = bytes_text_lossy(&previous.bytes);
                     if !file.ends_with(".md")
                         && old.encode_utf16().count() > 2000
                         && value.encode_utf16().count() * 10 < old.encode_utf16().count() * 6
@@ -2512,12 +2512,12 @@ impl Boundary {
                 if old == new {
                     return Err(usage("edit_file old_string and new_string are identical"));
                 }
-                let source = bytes_text(
+                let source = bytes_text_lossy(
                     &previous
                         .as_ref()
                         .ok_or_else(|| usage("edit_file requires an existing regular file"))?
                         .bytes,
-                )?;
+                );
                 let mut count = source.matches(&old).count();
                 if count == 1 {
                     content = Some(source.replacen(&old, &new, 1));
@@ -2687,7 +2687,7 @@ impl Boundary {
                     }
                     let snapshot = regular(&self.root, &file, MAX_FILE_BYTES)?
                         .ok_or_else(|| denied("Checkpoint product disappeared"))?;
-                    let source = bytes_text(&snapshot.bytes)?;
+                    let source = bytes_text_lossy(&snapshot.bytes);
                     let has_secret = if self.root.join("rust").join("shell.rs").is_file() {
                         planning::memory::redact(&Text::from(source.as_str()), &self.redaction)
                             != Text::from(source.as_str())

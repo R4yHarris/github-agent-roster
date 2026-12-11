@@ -1903,33 +1903,13 @@ impl<T: Transport, O: Observer> Driver<'_, T, O> {
                         .saturating_add(coder_started.elapsed().as_millis());
                     ((elapsed_now * 100) / u128::from(limit_ms)) as u64
                 });
-                let (effective_defs, effective_names) = if reserve_passing && reserve_pct >= 76 {
-                    (None, Vec::new())
-                } else if reserve_passing && reserve_pct >= 70 {
-                    let only_chk: Vec<Value> = domain::items(&definitions)
-                        .map(|items| {
-                            items
-                                .iter()
-                                .filter(|def| {
-                                    def.get("function").and_then(|f| f.get("name")).is_some_and(
-                                        |n| domain::is_text(Some(n), "update_checklist"),
-                                    )
-                                })
-                                .cloned()
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    if only_chk.is_empty() || attempt.workspace().require_closed().is_ok() {
-                        (None, Vec::new())
-                    } else {
-                        (
-                            Some(Value::Array(only_chk)),
-                            vec!["update_checklist".to_owned()],
-                        )
-                    }
-                } else {
-                    (Some(definitions), names)
-                };
+                let (effective_defs, effective_names) = reserve_tool_offering(
+                    definitions,
+                    names,
+                    reserve_passing,
+                    reserve_pct,
+                    attempt.workspace().require_closed().is_ok(),
+                );
                 let source = RetrySubject::source(boundary, &options.projection, &validation)?;
                 let completion = if let Some(sc) = synth_completion.take() {
                     sc
@@ -2041,7 +2021,7 @@ impl<T: Transport, O: Observer> Driver<'_, T, O> {
                         && task_timeout_ms.is_some_and(|limit_ms| {
                             let elapsed_now = u128::from(options.elapsed_ms)
                                 .saturating_add(coder_started.elapsed().as_millis());
-                            elapsed_now >= u128::from((limit_ms * 75) / 100)
+                            elapsed_now >= u128::from((limit_ms * 62) / 100)
                         })
                         && !boundary.written_files().is_empty()
                         && boundary
@@ -2469,7 +2449,7 @@ impl<T: Transport, O: Observer> Driver<'_, T, O> {
                 let elapsed_for_sr = u128::from(options.elapsed_ms)
                     .saturating_add(coder_started.elapsed().as_millis());
                 let reserve_reached = task_timeout_ms
-                    .is_some_and(|limit_ms| elapsed_for_sr >= u128::from((limit_ms * 70) / 100));
+                    .is_some_and(|limit_ms| elapsed_for_sr >= u128::from((limit_ms * 60) / 100));
                 if progress
                     .corrections
                     .get("self-review")
@@ -2586,5 +2566,83 @@ impl<T: Transport, O: Observer> Driver<'_, T, O> {
         Err(Handoff::TurnBudget.error(format!(
             "Native coder turn budget ({turns}) exhausted; current work remains unverified"
         )))
+    }
+}
+
+fn reserve_tool_offering(
+    definitions: Value,
+    names: Vec<String>,
+    reserve_passing: bool,
+    reserve_pct: u64,
+    checklist_closed: bool,
+) -> (Option<Value>, Vec<String>) {
+    if !reserve_passing || reserve_pct < 60 {
+        return (Some(definitions), names);
+    }
+    if checklist_closed {
+        return (None, Vec::new());
+    }
+    let only_chk: Vec<Value> = domain::items(&definitions)
+        .map(|items| {
+            items
+                .iter()
+                .filter(|def| {
+                    def.get("function")
+                        .and_then(|f| f.get("name"))
+                        .is_some_and(|n| domain::is_text(Some(n), "update_checklist"))
+                })
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    if only_chk.is_empty() {
+        (None, Vec::new())
+    } else {
+        (
+            Some(Value::Array(only_chk)),
+            vec!["update_checklist".to_owned()],
+        )
+    }
+}
+
+#[cfg(test)]
+mod reserve_tests {
+    use super::*;
+
+    fn sample_defs() -> (Value, Vec<String>) {
+        let mk = |name: &str| {
+            Value::object(vec![(
+                "function",
+                Value::object(vec![("name", Value::string(name))]),
+            )])
+        };
+        (
+            Value::Array(vec![
+                mk("read_file"),
+                mk("edit_file"),
+                mk("update_checklist"),
+            ]),
+            vec![
+                "read_file".to_owned(),
+                "edit_file".to_owned(),
+                "update_checklist".to_owned(),
+            ],
+        )
+    }
+
+    #[test]
+    fn reserve_keeps_update_checklist_even_past_66_percent_until_closed() {
+        let (defs, names) = sample_defs();
+        let (eff_defs, eff_names) = reserve_tool_offering(defs, names, true, 88, false);
+        assert!(eff_defs.is_some());
+        assert_eq!(eff_names, vec!["update_checklist".to_owned()]);
+    }
+
+    #[test]
+    fn reserve_strips_all_tools_once_checklist_closed_at_60_percent() {
+        let (defs, names) = sample_defs();
+        let (eff_defs, eff_names) = reserve_tool_offering(defs, names, true, 60, true);
+        assert!(eff_defs.is_none());
+        assert!(eff_names.is_empty());
     }
 }
