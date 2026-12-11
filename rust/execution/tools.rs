@@ -621,6 +621,9 @@ impl ReadOnly<'_> {
                     }
                 }
             } else if metadata.is_file() {
+                if metadata.len() > MAX_FILE_BYTES {
+                    continue;
+                }
                 let (_, _, value) = match self
                     .boundary
                     .read_file_value(&Value::object(vec![("path", Value::string(&path))]), true)
@@ -2147,6 +2150,11 @@ impl Boundary {
         let mut matches = Vec::new();
         let mut total = 0_u64;
         for file in self.readable_files(&file)? {
+            if fs::symlink_metadata(self.root.join(&file))
+                .is_ok_and(|meta| meta.is_file() && meta.len() > MAX_FILE_BYTES)
+            {
+                continue;
+            }
             let Some(snapshot) = regular(&self.root, &file, MAX_FILE_BYTES)? else {
                 continue;
             };
@@ -2888,7 +2896,7 @@ impl Boundary {
                 } else if planning::forbidden_read(&file) || private_path(&file) {
                     audit.insert(file, format!("protected:{stamp}"));
                 } else if metadata.is_file() {
-                    let snapshot = regular(&self.root, &file, MAX_FILE_BYTES)?
+                    let snapshot = regular(&self.root, &file, MAX_BASE_BLOB_BYTES)?
                         .ok_or_else(|| denied("Audit file disappeared"))?;
                     bytes += snapshot.bytes.len() as u64;
                     if bytes > MAX_SNAPSHOT_BYTES {

@@ -332,11 +332,11 @@ pub fn capture(
                 String::new()
             } else if metadata.is_file() {
                 paths::ensure_local_path(&file, &root)?;
-                let snapshot = secure::read(&file, MAX_FILE_BYTES)?
+                let snapshot = secure::read(&file, MAX_BASE_BLOB_BYTES)?
                     .ok_or_else(|| denied("Evidence file disappeared"))?;
                 if information.links != 1
                     || snapshot.identity != information.identity
-                    || !secure::unchanged(&file, &snapshot, MAX_FILE_BYTES)?
+                    || !secure::unchanged(&file, &snapshot, MAX_BASE_BLOB_BYTES)?
                 {
                     return Err(denied("Evidence requires stable regular single-link files"));
                 }

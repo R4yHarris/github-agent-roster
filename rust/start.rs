@@ -2321,8 +2321,8 @@ async fn modules(
             }
             if parts.first() != Some(&"160000") {
                 let size = parts.get(3).and_then(|size| size.parse::<u64>().ok())
-                    .filter(|size| *size <= crate::execution::MAX_FILE_BYTES)
-                    .ok_or_else(|| Error::type_error("Selected local base contains a blob exceeding the 16 MiB per-file bound"))?;
+                    .filter(|size| *size <= crate::execution::MAX_BASE_BLOB_BYTES)
+                    .ok_or_else(|| Error::type_error("Selected local base contains a blob exceeding the 64 MiB per-file bound"))?;
                 checkout_bytes = checkout_bytes
                     .checked_add(size)
                     .filter(|size| *size <= crate::execution::MAX_SNAPSHOT_BYTES)
