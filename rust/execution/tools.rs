@@ -799,6 +799,103 @@ pub(crate) fn bytes_text(bytes: &[u8]) -> Result<String, Error> {
         .map_err(|_| Error::type_error("Native tool output must be valid UTF-8"))
 }
 
+pub(crate) fn bytes_text_lossy(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+pub(crate) fn slice_large_source(
+    all_lines: &[&str],
+    keywords: &[String],
+    max_bytes: usize,
+    include_mod_tests: bool,
+    gap_line: fn(usize, usize, usize) -> String,
+) -> String {
+    let total = all_lines.len();
+    let max_hits = (total / 5).clamp(4, 16);
+    let mut ranked: Vec<(&str, Vec<usize>)> = Vec::new();
+    for kw in keywords {
+        let mut hits = Vec::new();
+        for (idx, line) in all_lines.iter().enumerate() {
+            if line.contains(kw.as_str()) {
+                hits.push(idx);
+                if hits.len() > max_hits {
+                    break;
+                }
+            }
+        }
+        if !hits.is_empty() && hits.len() <= max_hits {
+            ranked.push((kw.as_str(), hits));
+        }
+    }
+    ranked.sort_by_key(|(_, hits)| hits.len());
+    let build =
+        |head: usize, tail: usize, before: usize, after: usize, kw_limit: usize| -> String {
+            let mut include = vec![false; total];
+            for slot in include.iter_mut().take(total.min(head)) {
+                *slot = true;
+            }
+            for slot in include.iter_mut().skip(total.saturating_sub(tail)) {
+                *slot = true;
+            }
+            if include_mod_tests {
+                for (idx, line) in all_lines.iter().enumerate() {
+                    if line.trim().starts_with("mod tests") {
+                        let start = idx.saturating_sub(5);
+                        let end = (idx + 80).min(total);
+                        for slot in &mut include[start..end] {
+                            *slot = true;
+                        }
+                    }
+                }
+            }
+            for (_, hits) in ranked.iter().take(kw_limit) {
+                for &idx in hits {
+                    let start = idx.saturating_sub(before);
+                    let end = (idx + after).min(total);
+                    for slot in &mut include[start..end] {
+                        *slot = true;
+                    }
+                }
+            }
+            let mut excerpt: Vec<String> = Vec::new();
+            let mut gap_start: Option<usize> = None;
+            for (idx, &keep) in include.iter().enumerate() {
+                if keep {
+                    if let Some(start) = gap_start.take() {
+                        excerpt.push(gap_line(start + 1, idx, total));
+                    }
+                    excerpt.push(all_lines[idx].to_owned());
+                } else if gap_start.is_none() {
+                    gap_start = Some(idx);
+                }
+            }
+            if let Some(start) = gap_start {
+                excerpt.push(gap_line(start + 1, total, total));
+            }
+            excerpt.join("\n")
+        };
+    let first = build(80, 80, 25, 35, ranked.len());
+    if first.len() <= max_bytes {
+        return first;
+    }
+    let second = build(50, 50, 10, 15, 6);
+    if second.len() <= max_bytes {
+        return second;
+    }
+    let mut bounded = String::with_capacity(max_bytes.min(second.len()));
+    for line in second.lines() {
+        if bounded.len() + line.len() + 1 > max_bytes.saturating_sub(120) {
+            bounded.push_str(&gap_line(1, total, total));
+            break;
+        }
+        if !bounded.is_empty() {
+            bounded.push('\n');
+        }
+        bounded.push_str(line);
+    }
+    bounded
+}
+
 impl Boundary {
     pub fn read_only(&self) -> Result<ReadOnly<'_>, Error> {
         self.check()?;
@@ -1705,7 +1802,7 @@ impl Boundary {
             let Some(snapshot) = regular(&self.root, &allowed, MAX_FILE_BYTES)? else {
                 continue;
             };
-            let source = bytes_text(&snapshot.bytes)?;
+            let source = bytes_text_lossy(&snapshot.bytes);
             for captures in pattern.captures_iter(&source) {
                 let Some(relative) = captures.get(1) else {
                     continue;
@@ -1795,14 +1892,13 @@ impl Boundary {
             }
         }
         let snapshot = regular(&self.root, &file, MAX_FILE_BYTES)?.ok_or_else(|| Error::new("Error", format!("read_file: {file} does not exist. Use list_dir or search_text to find the right path")).coded("ENOENT"))?;
-        let source = bytes_text(&snapshot.bytes)?;
+        let source = bytes_text_lossy(&snapshot.bytes);
         self.check()?;
         let source =
             planning::memory::redact(&Text::from(source.as_str()), &self.redaction).to_utf8()?;
         if counts.iter().all(Option::is_none) {
             if source.len() > 48_000 {
                 let all_lines: Vec<&str> = source.lines().collect();
-                let total = all_lines.len();
                 let mut search_str = self.task.to_utf8().unwrap_or_default();
                 search_str.push(' ');
                 search_str.push_str(&self.assignment.ask.to_utf8().unwrap_or_default());
@@ -1831,57 +1927,17 @@ impl Boundary {
                         }
                     }
                 }
-                let mut include = vec![false; total];
-                for slot in include.iter_mut().take(total.min(80)) {
-                    *slot = true;
-                }
-                for slot in include.iter_mut().skip(total.saturating_sub(80)) {
-                    *slot = true;
-                }
-                for (idx, line) in all_lines.iter().enumerate() {
-                    if line.trim().starts_with("mod tests") {
-                        let start = idx.saturating_sub(5);
-                        let end = (idx + 120).min(total);
-                        for slot in &mut include[start..end] {
-                            *slot = true;
-                        }
-                    }
-                    if keywords.iter().any(|kw| line.contains(kw.as_str())) {
-                        let start = idx.saturating_sub(35);
-                        let end = (idx + 45).min(total);
-                        for slot in &mut include[start..end] {
-                            *slot = true;
-                        }
-                    }
-                }
-                let mut excerpt: Vec<String> = Vec::new();
-                let mut gap_start: Option<usize> = None;
-                for (idx, &keep) in include.iter().enumerate() {
-                    if keep {
-                        if let Some(start) = gap_start.take() {
-                            excerpt.push(format!(
-                                "// ... [lines {}..={} omitted of {}; call read_file with offset={} and max_lines=200] ...",
-                                start + 1,
-                                idx,
-                                total,
-                                start + 1
-                            ));
-                        }
-                        excerpt.push(all_lines[idx].to_owned());
-                    } else if gap_start.is_none() {
-                        gap_start = Some(idx);
-                    }
-                }
-                if let Some(start) = gap_start {
-                    excerpt.push(format!(
-                        "// ... [lines {}..={} omitted of {}; call read_file with offset={} and max_lines=200] ...",
-                        start + 1,
-                        total,
-                        total,
-                        start + 1
-                    ));
-                }
-                let joined = excerpt.join("\n");
+                let joined = slice_large_source(
+                    &all_lines,
+                    &keywords,
+                    44_000,
+                    true,
+                    |start, end, total| {
+                        format!(
+                            "// ... [lines {start}..={end} omitted of {total}; call read_file with offset={start} and max_lines=200] ..."
+                        )
+                    },
+                );
                 if joined.len() < source.len() {
                     return Ok((file, snapshot, Value::string(&joined)));
                 }
@@ -5864,7 +5920,10 @@ impl Boundary {
                 return Ok(result);
             }
             if ts_mode
-                && Self::is_node_ts_transform_limitation(&combined)
+                && (Self::is_node_ts_transform_limitation(&combined)
+                    || combined.contains("ERR_MODULE_NOT_FOUND")
+                    || combined.contains("Cannot find package")
+                    || Self::is_missing_js_test_framework(&combined))
                 && let Some(vitest) = self.find_local_vitest()
             {
                 let mut vargs = vec![
@@ -5881,6 +5940,10 @@ impl Boundary {
                 if !tests.is_empty() {
                     vargs.extend(tests.iter().cloned());
                 }
+                let mut venv = environment.clone();
+                if let Some(cand) = &canonical_nm {
+                    venv.insert("NODE_PATH".to_owned(), cand.display().to_string());
+                }
                 result
                     .commands
                     .push(format!("vitest run --no-cache {}", tests.join(" ")));
@@ -5888,7 +5951,7 @@ impl Boundary {
                     .process(
                         &run_node,
                         &vargs,
-                        &environment,
+                        &venv,
                         policy::FULL_TEST_TIMEOUT_MS,
                         4 * 1024 * 1024,
                     )
@@ -6864,9 +6927,9 @@ impl Boundary {
                     }
                 }
                 if !(is_metadata && output.exit == 0) {
-                    stdout.push_str(&bytes_text(&output.stdout)?);
+                    stdout.push_str(&bytes_text_lossy(&output.stdout));
                 }
-                stderr.push_str(&bytes_text(&output.stderr)?);
+                stderr.push_str(&bytes_text_lossy(&output.stderr));
                 if output.exit != 0 {
                     exit = output.exit;
                     break;
@@ -6903,8 +6966,8 @@ impl Boundary {
                             2 * 1024 * 1024,
                         )
                         .await?;
-                    stdout.push_str(&bytes_text(&nostd_out.stdout)?);
-                    stderr.push_str(&bytes_text(&nostd_out.stderr)?);
+                    stdout.push_str(&bytes_text_lossy(&nostd_out.stdout));
+                    stderr.push_str(&bytes_text_lossy(&nostd_out.stderr));
                     if nostd_out.exit != 0 {
                         exit = nostd_out.exit;
                         break;
@@ -6935,8 +6998,8 @@ impl Boundary {
             skipped = checks.skipped;
             commands.extend(checks.commands);
             exit = checks.output.exit;
-            stdout.push_str(&bytes_text(&checks.output.stdout)?);
-            stderr.push_str(&bytes_text(&checks.output.stderr)?);
+            stdout.push_str(&bytes_text_lossy(&checks.output.stdout));
+            stderr.push_str(&bytes_text_lossy(&checks.output.stderr));
             syntax_file = checks.syntax_file;
         }
         self.check()?;
@@ -7409,5 +7472,43 @@ impl Boundary {
             segments,
         )
         .map(|path| path.path)
+    }
+}
+
+#[cfg(test)]
+mod rca_v7_tests {
+    use super::*;
+
+    #[test]
+    fn slice_large_source_filters_ubiquitous_keywords_and_caps_bytes() {
+        let mut owned = Vec::new();
+        for idx in 0..800 {
+            if idx == 400 {
+                owned.push("def rare_target_symbol(x): return x + 1".to_owned());
+            } else {
+                owned.push(format!(
+                    "def common_helper_{idx}(): return more_itertools_common_token({idx})"
+                ));
+            }
+        }
+        let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
+        let keywords = vec![
+            "more_itertools_common_token".to_owned(),
+            "rare_target_symbol".to_owned(),
+        ];
+        let sliced = slice_large_source(&refs, &keywords, 16_000, false, |s, e, t| {
+            format!("... omitted {s}..={e} of {t} ...")
+        });
+        assert!(sliced.contains("rare_target_symbol"));
+        assert!(sliced.contains("... omitted "));
+        assert!(sliced.len() <= 16_000);
+    }
+
+    #[test]
+    fn bytes_text_lossy_handles_non_utf8_bytes() {
+        let raw = b"hello \xff world";
+        let decoded = bytes_text_lossy(raw);
+        assert!(decoded.contains("hello "));
+        assert!(decoded.contains(" world"));
     }
 }

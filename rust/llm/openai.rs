@@ -193,12 +193,137 @@ pub fn parse_completion(payload: &Value, requested_model: &Text) -> Result<Compl
         })?;
     let mut message = message.clone();
     domain::remove(&mut message, "reasoning_content")?;
+    recover_dsml_tool_calls(&mut message)?;
     Ok(Completion {
         message,
         usage: usage.cloned(),
         model: model.clone(),
         finish_reason: reason.cloned(),
     })
+}
+
+fn recover_dsml_tool_calls(message: &mut Value) -> Result<(), Failure> {
+    let has_calls = message
+        .get("tool_calls")
+        .and_then(domain::items)
+        .is_some_and(|items| !items.is_empty());
+    if has_calls {
+        return Ok(());
+    }
+    let Some(raw) = message
+        .get("content")
+        .and_then(Value::as_string)
+        .and_then(|text| text.to_utf8().ok())
+    else {
+        return Ok(());
+    };
+    if !raw.contains("<｜DSML｜") || !raw.contains("invoke") {
+        return Ok(());
+    }
+    let mut recovered = Vec::new();
+    let mut cursor = raw.as_str();
+    let mut index = 0usize;
+    while let Some(pos) = cursor.find("<｜DSML｜") {
+        let after = &cursor[pos + "<｜DSML｜".len()..];
+        let trimmed = after.trim_start();
+        if let Some(rest) = trimmed.strip_prefix("invoke") {
+            let Some(gt) = rest.find('>') else {
+                break;
+            };
+            let header = &rest[..gt];
+            let name = header
+                .split("name=\"")
+                .nth(1)
+                .and_then(|part| part.split('"').next())
+                .filter(|name| !name.is_empty());
+            let body_start = &rest[gt + 1..];
+            let Some(close_idx) = body_start.find("</｜DSML｜") else {
+                break;
+            };
+            let mut body_end = close_idx;
+            let mut search_from = 0usize;
+            while let Some(rel) = body_start[search_from..].find("</｜DSML｜") {
+                let candidate = search_from + rel;
+                let close_after = body_start[candidate + "</｜DSML｜".len()..].trim_start();
+                if close_after.starts_with("invoke>") {
+                    body_end = candidate;
+                    break;
+                }
+                search_from = candidate + "</｜DSML｜".len();
+            }
+            let body = &body_start[..body_end];
+            if let Some(tool_name) = name {
+                let mut params = Vec::new();
+                let mut pcur = body;
+                while let Some(ppos) = pcur.find("<｜DSML｜") {
+                    let pafter = pcur[ppos + "<｜DSML｜".len()..].trim_start();
+                    if let Some(prest) = pafter.strip_prefix("parameter") {
+                        let Some(pgt) = prest.find('>') else {
+                            break;
+                        };
+                        let pheader = &prest[..pgt];
+                        let pname = pheader
+                            .split("name=\"")
+                            .nth(1)
+                            .and_then(|part| part.split('"').next())
+                            .filter(|part| !part.is_empty());
+                        let is_string = !pheader.contains("string=\"false\"");
+                        let val_start = &prest[pgt + 1..];
+                        let Some(pclose) = val_start.find("</｜DSML｜") else {
+                            break;
+                        };
+                        let raw_val = &val_start[..pclose];
+                        if let Some(key) = pname {
+                            let val = if is_string {
+                                Value::string(raw_val)
+                            } else {
+                                crate::json::parse(&Text::from(raw_val.trim()))
+                                    .unwrap_or_else(|_| Value::string(raw_val))
+                            };
+                            params.push((key, val));
+                        }
+                        let after_close = &val_start[pclose + "</｜DSML｜".len()..];
+                        let Some(end_gt) = after_close.find('>') else {
+                            break;
+                        };
+                        pcur = &after_close[end_gt + 1..];
+                    } else {
+                        pcur = pafter;
+                    }
+                }
+                index += 1;
+                let args_json = Value::object(params).json();
+                recovered.push(Value::object(vec![
+                    ("id", Value::string(&format!("dsml_call_{index}"))),
+                    ("type", Value::string("function")),
+                    (
+                        "function",
+                        Value::object(vec![
+                            ("name", Value::string(tool_name)),
+                            ("arguments", Value::string(&args_json)),
+                        ]),
+                    ),
+                ]));
+            }
+            let after_invoke = &body_start[body_end + "</｜DSML｜".len()..];
+            let Some(end_gt) = after_invoke.find('>') else {
+                break;
+            };
+            cursor = &after_invoke[end_gt + 1..];
+        } else {
+            cursor = trimmed;
+        }
+    }
+    if !recovered.is_empty() {
+        let prefix = raw
+            .split("<｜DSML｜")
+            .next()
+            .map(str::trim)
+            .unwrap_or_default();
+        put(message, "content", Value::string(prefix))?;
+        put(message, "tool_calls", Value::Array(recovered))?;
+    }
+    Ok(())
 }
 
 pub fn reported_usage(usage: Option<&Value>) -> Option<Value> {
@@ -1227,6 +1352,85 @@ impl<O: Observer> Attempt<'_, '_, O> {
         } else {
             self.control.emit(self.observer, event, None).await?;
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod dsml_tests {
+    use super::*;
+
+    #[test]
+    fn parse_completion_recovers_leaked_dsml_tool_calls() -> Result<(), Failure> {
+        let dsml = "Done testing.\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"update_checklist\">\n<｜DSML｜ parameter name=\"items\" string=\"false\">[{\"id\": 1, \"status\": \"done\", \"evidence\": \"cargo test ok\"}]</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>";
+        let payload = Value::object(vec![
+            ("model", Value::string("deepseek-v4.1-flash")),
+            (
+                "choices",
+                Value::Array(vec![Value::object(vec![
+                    (
+                        "message",
+                        Value::object(vec![
+                            ("role", Value::string("assistant")),
+                            ("content", Value::string(dsml)),
+                        ]),
+                    ),
+                    ("finish_reason", Value::string("stop")),
+                ])]),
+            ),
+        ]);
+        let completion = parse_completion(&payload, &Text::from("deepseek-v4.1-flash"))?;
+        let calls = completion
+            .message
+            .get("tool_calls")
+            .and_then(domain::items)
+            .ok_or_else(|| Failure::chat("expected recovered tool_calls", Category::Response))?;
+        assert_eq!(calls.len(), 1);
+        let func = calls[0]
+            .get("function")
+            .ok_or_else(|| Failure::chat("missing function", Category::Response))?;
+        assert_eq!(
+            func.get("name").and_then(Value::as_string),
+            Some(&Text::from("update_checklist"))
+        );
+        let args = func
+            .get("arguments")
+            .and_then(Value::as_string)
+            .and_then(|t| crate::json::parse(t).ok())
+            .ok_or_else(|| Failure::chat("arguments should parse as JSON", Category::Response))?;
+        assert_eq!(
+            args.get("items")
+                .and_then(domain::items)
+                .map(<[Value]>::len),
+            Some(1)
+        );
+        assert_eq!(
+            completion.message.get("content").and_then(Value::as_string),
+            Some(&Text::from("Done testing."))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn parse_completion_leaves_plain_text_untouched() -> Result<(), Failure> {
+        let payload = Value::object(vec![
+            ("model", Value::string("deepseek-v4.1-flash")),
+            (
+                "choices",
+                Value::Array(vec![Value::object(vec![
+                    (
+                        "message",
+                        Value::object(vec![
+                            ("role", Value::string("assistant")),
+                            ("content", Value::string("All checks passed cleanly.")),
+                        ]),
+                    ),
+                    ("finish_reason", Value::string("stop")),
+                ])]),
+            ),
+        ]);
+        let completion = parse_completion(&payload, &Text::from("deepseek-v4.1-flash"))?;
+        assert!(completion.message.get("tool_calls").is_none());
         Ok(())
     }
 }
