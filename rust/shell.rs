@@ -3618,11 +3618,74 @@ impl ShellSession {
                     .get("seat")
                     .and_then(|s| s.get("context_chars"))
                     .and_then(|v| domain::safe_integer(Some(v)));
-                let out = format_context_readout(
-                    self.last_measured_seat.as_ref(),
-                    budget,
-                    Some(&self.environment),
-                )?;
+                let fallback_measured = if self.last_measured_seat.is_none()
+                    && (self
+                        .display
+                        .get("contextUsed")
+                        .is_some_and(|v| *v != Value::Null)
+                        || self
+                            .display
+                            .get("outputTokens")
+                            .is_some_and(|v| *v != Value::Null))
+                {
+                    let provider = self
+                        .config
+                        .get("llm")
+                        .and_then(|l| l.get("provider"))
+                        .cloned()
+                        .filter(|v| *v != Value::Null)
+                        .unwrap_or_else(|| Value::string("local"));
+                    Some(Value::object(vec![
+                        (
+                            "seat",
+                            self.display.get("seat").cloned().unwrap_or(Value::Null),
+                        ),
+                        ("provider", provider),
+                        (
+                            "model",
+                            self.display.get("model").cloned().unwrap_or(Value::Null),
+                        ),
+                        (
+                            "effort",
+                            self.display.get("effort").cloned().unwrap_or(Value::Null),
+                        ),
+                        (
+                            "input",
+                            self.display
+                                .get("contextUsed")
+                                .cloned()
+                                .unwrap_or(Value::Null),
+                        ),
+                        (
+                            "output",
+                            self.display
+                                .get("outputTokens")
+                                .cloned()
+                                .unwrap_or(Value::Null),
+                        ),
+                        (
+                            "contextMax",
+                            self.display
+                                .get("contextMax")
+                                .cloned()
+                                .unwrap_or(Value::Null),
+                        ),
+                        (
+                            "finishReason",
+                            self.display
+                                .get("lastFinishReason")
+                                .cloned()
+                                .unwrap_or(Value::Null),
+                        ),
+                    ]))
+                } else {
+                    None
+                };
+                let measured = self
+                    .last_measured_seat
+                    .as_ref()
+                    .or(fallback_measured.as_ref());
+                let out = format_context_readout(measured, budget, Some(&self.environment))?;
                 Ok(ShellAction::Continue(self.redact_text(&out)?))
             }
             "usage" => {
@@ -4488,9 +4551,15 @@ impl ShellSession {
                     .last_worktree
                     .clone()
                     .unwrap_or_else(|| self.current_root());
+                let last_test = self
+                    .display
+                    .get("lastTestName")
+                    .and_then(Value::as_string)
+                    .and_then(|t| t.to_utf8().ok())
+                    .filter(|s| !s.trim().is_empty());
                 let recap = crate::start::format_run_recap(
                     &wt,
-                    None,
+                    last_test.as_deref(),
                     self.last_finish_reason.as_deref(),
                     Some(&self.environment),
                 )?;
@@ -11943,9 +12012,7 @@ impl crate::llm::control::Observer for ShellLiveObserver<'_> {
                 let tool_name = clean_display(event.get("name"), "");
                 if tool_name == "run_test" {
                     let _ = domain::put(self.display, "state", Value::string("testing"));
-                    let _ = domain::put(self.display, "lastTestName", Value::string("node --test"));
-                } else if !tool_name.is_empty() {
-                    let _ = domain::put(self.display, "lastTestName", Value::string(&tool_name));
+                    let _ = domain::put(self.display, "lastTestName", Value::string("run_test"));
                 }
             }
             "http" => {

@@ -1402,7 +1402,7 @@ pub async fn ask_side_question<T: Transport>(
     check_signal(options.signal)?;
     let context = if let Some(task_source) = artifacts::read(worktree_path, "TASK.md")? {
         let document = task::parse(&Value::String(task_source), &task::Authority::default())?;
-        Value::object(vec![
+        let mut fields = vec![
             ("outcome", Value::String(document.title)),
             (
                 "files",
@@ -1425,7 +1425,47 @@ pub async fn ask_side_question<T: Transport>(
                         .collect(),
                 ),
             ),
-        ])
+        ];
+        if let Ok(Some(result_snap)) = secure::read(&worktree_path.join("RESULT.md"), 65_536) {
+            let result_utf8 = String::from_utf8_lossy(&result_snap.bytes);
+            let checks_line = result_utf8
+                .lines()
+                .find(|line| line.starts_with("Checks:"))
+                .map(str::trim);
+            if let Some(line) = checks_line {
+                fields.push(("result_checks", Value::string(line)));
+            }
+            let summary_excerpt = result_utf8
+                .split("## Summary")
+                .nth(1)
+                .or_else(|| result_utf8.split("## Verification").nth(1))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.chars().take(1500).collect::<String>());
+            if let Some(excerpt) = summary_excerpt {
+                fields.push(("result_summary", Value::string(&excerpt)));
+            }
+        }
+        if let Ok(Some(review_snap)) = secure::read(&worktree_path.join("REVIEW.md"), 65_536) {
+            let review_utf8 = String::from_utf8_lossy(&review_snap.bytes);
+            if let Some(verdict) = review_utf8
+                .lines()
+                .find(|line| line.starts_with("Verdict:"))
+                .map(str::trim)
+            {
+                fields.push(("review_verdict", Value::string(verdict)));
+            }
+            let review_checks: Vec<Value> = review_utf8
+                .lines()
+                .filter(|line| line.starts_with("- {\"id\":"))
+                .take(12)
+                .map(Value::string)
+                .collect();
+            if !review_checks.is_empty() {
+                fields.push(("review_checks", Value::Array(review_checks)));
+            }
+        }
+        Value::object(fields)
     } else if let Some(ask) = options.run_ask {
         let req = intake::requirements(&Value::string(ask), true)?;
         Value::object(vec![
