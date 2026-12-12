@@ -4692,7 +4692,46 @@ impl Boundary {
                     String::from_utf8_lossy(&out.stdout),
                     String::from_utf8_lossy(&out.stderr)
                 );
-                if Self::is_dotnet_nbgv_shallow_error(&mtp_combined) {
+                if Self::is_xunit_v3_unknown_filter_option(&mtp_combined)
+                    && let Some(xunit_filter_args) =
+                        Self::rewrite_xunit_v3_cli_filter_args(&mtp_filter_args)
+                {
+                    let mut xunit_args = mtp_args.clone();
+                    xunit_args.extend(xunit_filter_args);
+                    commands.push(format!("dotnet {}", xunit_args.join(" ")));
+                    out = self
+                        .process_in_dir(
+                            &dotnet_cwd,
+                            &dotnet,
+                            &xunit_args,
+                            &environment,
+                            policy::FULL_TEST_TIMEOUT_MS,
+                            4 * 1024 * 1024,
+                        )
+                        .await?;
+                    if out.exit != 0 {
+                        let xunit_out = format!(
+                            "{}\n{}",
+                            String::from_utf8_lossy(&out.stdout),
+                            String::from_utf8_lossy(&out.stderr)
+                        );
+                        if xunit_out.contains("Total: 0")
+                            || xunit_out.contains("error: unknown option:")
+                        {
+                            commands.push(format!("dotnet {}", mtp_args.join(" ")));
+                            out = self
+                                .process_in_dir(
+                                    &dotnet_cwd,
+                                    &dotnet,
+                                    &mtp_args,
+                                    &environment,
+                                    policy::FULL_TEST_TIMEOUT_MS,
+                                    4 * 1024 * 1024,
+                                )
+                                .await?;
+                        }
+                    }
+                } else if Self::is_dotnet_nbgv_shallow_error(&mtp_combined) {
                     let mut nbgv_args = mtp_args;
                     nbgv_args.push(format!(
                         "-p:GitVersionBaseDirectory={}",
@@ -4797,7 +4836,46 @@ impl Boundary {
                         String::from_utf8_lossy(&output.stdout),
                         String::from_utf8_lossy(&output.stderr)
                     );
-                    if Self::is_dotnet_nbgv_shallow_error(&mtp_combined) {
+                    if Self::is_xunit_v3_unknown_filter_option(&mtp_combined)
+                        && let Some(xunit_filter_args) =
+                            Self::rewrite_xunit_v3_cli_filter_args(&mtp_filter_args)
+                    {
+                        let mut xunit_args = mtp_args.clone();
+                        xunit_args.extend(xunit_filter_args);
+                        commands.push(format!("dotnet {}", xunit_args.join(" ")));
+                        output = self
+                            .process_in_dir(
+                                &dotnet_cwd,
+                                &dotnet,
+                                &xunit_args,
+                                &environment,
+                                policy::FULL_TEST_TIMEOUT_MS,
+                                4 * 1024 * 1024,
+                            )
+                            .await?;
+                        if output.exit != 0 {
+                            let xunit_out = format!(
+                                "{}\n{}",
+                                String::from_utf8_lossy(&output.stdout),
+                                String::from_utf8_lossy(&output.stderr)
+                            );
+                            if xunit_out.contains("Total: 0")
+                                || xunit_out.contains("error: unknown option:")
+                            {
+                                commands.push(format!("dotnet {}", mtp_args.join(" ")));
+                                output = self
+                                    .process_in_dir(
+                                        &dotnet_cwd,
+                                        &dotnet,
+                                        &mtp_args,
+                                        &environment,
+                                        policy::FULL_TEST_TIMEOUT_MS,
+                                        4 * 1024 * 1024,
+                                    )
+                                    .await?;
+                            }
+                        }
+                    } else if Self::is_dotnet_nbgv_shallow_error(&mtp_combined) {
                         let mut nbgv_args = mtp_args;
                         nbgv_args.push(format!(
                             "-p:GitVersionBaseDirectory={}",
@@ -5048,6 +5126,31 @@ impl Boundary {
             || proj_text.contains(
                 "<TestingPlatformDotnetTestSupport>true</TestingPlatformDotnetTestSupport>",
             )
+    }
+
+    pub(crate) fn is_xunit_v3_unknown_filter_option(output: &str) -> bool {
+        output.contains("unknown option: --filter-")
+            || output.contains("Unrecognized option '--filter-")
+            || output.contains("Unrecognized command or argument '--filter-")
+    }
+
+    pub(crate) fn rewrite_xunit_v3_cli_filter_args(args: &[String]) -> Option<Vec<String>> {
+        let mut changed = false;
+        let rewritten = args
+            .iter()
+            .map(|arg| match arg.as_str() {
+                "--filter-class" => {
+                    changed = true;
+                    "-class".to_owned()
+                }
+                "--filter-method" => {
+                    changed = true;
+                    "-method".to_owned()
+                }
+                _ => arg.clone(),
+            })
+            .collect();
+        changed.then_some(rewritten)
     }
 
     pub(crate) fn msbuild_worktree_isolation_args(root: &Path, proj_path: &Path) -> Vec<String> {
@@ -7694,5 +7797,30 @@ mod rca_v7_tests {
         assert_eq!(bench_args, vec!["check", "--all-targets", "--offline"]);
         let _ = fs::remove_dir_all(&base);
         Ok(())
+    }
+
+    #[test]
+    fn xunit_v3_unknown_filter_rewrites_mtp_flags_to_native_cli_flags() {
+        assert!(Boundary::is_xunit_v3_unknown_filter_option(
+            "error: unknown option: --filter-class\n"
+        ));
+        assert!(!Boundary::is_xunit_v3_unknown_filter_option("Passed! 10"));
+        let args = vec![
+            "--".to_owned(),
+            "--filter-class".to_owned(),
+            "*ScanningTests".to_owned(),
+            "--filter-method".to_owned(),
+            "*TestA*".to_owned(),
+        ];
+        assert_eq!(
+            Boundary::rewrite_xunit_v3_cli_filter_args(&args),
+            Some(vec![
+                "--".to_owned(),
+                "-class".to_owned(),
+                "*ScanningTests".to_owned(),
+                "-method".to_owned(),
+                "*TestA*".to_owned(),
+            ])
+        );
     }
 }
