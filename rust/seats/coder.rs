@@ -2449,7 +2449,7 @@ impl<T: Transport, O: Observer> Driver<'_, T, O> {
                 let elapsed_for_sr = u128::from(options.elapsed_ms)
                     .saturating_add(coder_started.elapsed().as_millis());
                 let reserve_reached = task_timeout_ms
-                    .is_some_and(|limit_ms| elapsed_for_sr >= u128::from((limit_ms * 60) / 100));
+                    .is_some_and(|limit_ms| elapsed_for_sr >= u128::from((limit_ms * 50) / 100));
                 if progress
                     .corrections
                     .get("self-review")
@@ -2576,7 +2576,7 @@ fn reserve_tool_offering(
     reserve_pct: u64,
     checklist_closed: bool,
 ) -> (Option<Value>, Vec<String>) {
-    if !reserve_passing || reserve_pct < 60 {
+    if !reserve_passing || reserve_pct < 50 {
         return (Some(definitions), names);
     }
     if checklist_closed {
@@ -2639,9 +2639,13 @@ mod reserve_tests {
     }
 
     #[test]
-    fn reserve_strips_all_tools_once_checklist_closed_at_60_percent() {
+    fn reserve_strips_all_tools_once_checklist_closed_at_50_percent() {
         let (defs, names) = sample_defs();
-        let (eff_defs, eff_names) = reserve_tool_offering(defs, names, true, 60, true);
+        let (eff_defs, eff_names) =
+            reserve_tool_offering(defs.clone(), names.clone(), true, 49, true);
+        assert!(eff_defs.is_some());
+        assert_eq!(eff_names.len(), 3);
+        let (eff_defs, eff_names) = reserve_tool_offering(defs, names, true, 50, true);
         assert!(eff_defs.is_none());
         assert!(eff_names.is_empty());
     }
