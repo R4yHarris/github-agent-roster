@@ -656,6 +656,108 @@ fn tool_read_path(msg: &Value) -> Option<String> {
         .and_then(|t| t.to_utf8().ok())
 }
 
+pub(crate) fn compact_superseded_outputs(messages: &mut [Value]) -> usize {
+    if messages.len() <= 4 {
+        return 0;
+    }
+    let mut compacted = 0usize;
+    let last_test_idx = messages.iter().enumerate().rev().find_map(|(idx, msg)| {
+        (domain::is_text(msg.get("role"), "tool")
+            && (domain::is_text(msg.get("name"), "run_test")
+                || domain::is_text(msg.get("name"), "run_command")))
+        .then_some(idx)
+    });
+    let mut latest_read_by_path: BTreeMap<String, usize> = BTreeMap::new();
+    for (idx, msg) in messages.iter().enumerate() {
+        if let Some(path) = tool_read_path(msg) {
+            latest_read_by_path.insert(path, idx);
+        }
+    }
+    let old_write_cutoff = messages.len().saturating_sub(4);
+    for (idx, msg) in messages.iter_mut().enumerate().skip(2) {
+        if domain::is_text(msg.get("role"), "tool") {
+            let is_stale_test = last_test_idx.is_some_and(|latest| idx < latest)
+                && (domain::is_text(msg.get("name"), "run_test")
+                    || domain::is_text(msg.get("name"), "run_command"));
+            let is_stale_read = tool_read_path(msg).is_some_and(|path| {
+                latest_read_by_path
+                    .get(&path)
+                    .is_some_and(|&latest| idx < latest)
+            });
+            if !is_stale_test && !is_stale_read {
+                continue;
+            }
+            let len = msg
+                .get("content")
+                .and_then(Value::as_string)
+                .map_or(0, |text| text.0.len());
+            if len <= 1200 {
+                continue;
+            }
+            let tool_name = msg
+                .get("name")
+                .and_then(Value::as_string)
+                .and_then(|t| t.to_utf8().ok())
+                .unwrap_or_else(|| "tool".to_owned());
+            let note = if is_stale_test {
+                "Superseded earlier test output compacted; latest run_test output is preserved."
+            } else {
+                "Superseded earlier file read compacted; latest read of this file is preserved."
+            };
+            let stub = Value::object(vec![
+                ("compacted", Value::Boolean(true)),
+                ("tool", Value::string(&tool_name)),
+                ("original_chars", Value::Number(len as f64)),
+                ("note", Value::string(note)),
+            ])
+            .json();
+            if stub.encode_utf16().count() < len
+                && domain::put(msg, "content", Value::string(&stub)).is_ok()
+            {
+                compacted += 1;
+            }
+        } else if idx < old_write_cutoff
+            && domain::is_text(msg.get("role"), "assistant")
+            && let Some(calls) = msg.get("tool_calls").and_then(domain::items)
+        {
+            let mut updated_calls = calls.to_vec();
+            let mut changed = false;
+            for call in &mut updated_calls {
+                if let Some(func) = call.get("function")
+                    && let Some(args_text) = func.get("arguments").and_then(Value::as_string)
+                    && args_text.0.len() > 2000
+                {
+                    let len = args_text.0.len();
+                    let name = func
+                        .get("name")
+                        .and_then(Value::as_string)
+                        .and_then(|t| t.to_utf8().ok())
+                        .unwrap_or_else(|| "tool".to_owned());
+                    let stub = Value::object(vec![
+                        ("compacted", Value::Boolean(true)),
+                        ("tool", Value::string(&name)),
+                        ("original_chars", Value::Number(len as f64)),
+                    ])
+                    .json();
+                    if stub.encode_utf16().count() < len {
+                        let mut new_func = func.clone();
+                        if domain::put(&mut new_func, "arguments", Value::string(&stub)).is_ok()
+                            && domain::put(call, "function", new_func).is_ok()
+                        {
+                            compacted += 1;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if changed {
+                let _ = domain::put(msg, "tool_calls", Value::Array(updated_calls));
+            }
+        }
+    }
+    compacted
+}
+
 pub(crate) fn compact_transcript(messages: &mut [Value], context_budget: usize) -> usize {
     let total: usize = messages.iter().map(message_chars).sum();
     let trigger = (context_budget * 80) / 100;
@@ -1409,6 +1511,7 @@ impl<T: Transport, O: Observer> Driver<'_, T, O> {
         progress.validation = Some(validation.clone());
         progress.stages.push("tool_loop".to_owned());
         let mut wrote_in_this_attempt = false;
+        let mut force_checklist_tool = false;
         for _ in 0..turns {
             self.check(boundary)?;
             pack.require_current(boundary)?;
@@ -1417,18 +1520,19 @@ impl<T: Transport, O: Observer> Driver<'_, T, O> {
                 .as_ref()
                 .ok_or_else(|| execution::denied("Current coder context artifact is missing"))?
                 .require_current(boundary, false)?;
+            compact_superseded_outputs(&mut messages);
             compact_transcript(&mut messages, context_budget);
             let elapsed_total_ms =
                 u128::from(options.elapsed_ms).saturating_add(coder_started.elapsed().as_millis());
             if !wrap_up_sent
                 && let Some(limit_ms) = task_timeout_ms
-                && elapsed_total_ms >= u128::from((limit_ms * 65) / 100)
+                && elapsed_total_ms >= u128::from((limit_ms * 55) / 100)
             {
                 wrap_up_sent = true;
                 messages.push(message(
                     "user",
                     Text::from(
-                        "Time budget notice: 65% of the task wall-clock budget has elapsed; reserve the remaining budget for finalization and independent review. Finish any remaining edit now, run matching tests once, update every checklist item with current evidence, and emit your concise final summary.",
+                        "Time budget notice: 55% of the task wall-clock budget has elapsed; reserve the remaining budget for finalization and independent review. Finish any remaining edit now, run matching tests once, update every checklist item with current evidence, and emit your concise final summary.",
                     ),
                 ));
             }
@@ -1915,6 +2019,10 @@ impl<T: Transport, O: Observer> Driver<'_, T, O> {
                     sc
                 } else {
                     let mut req = request(&messages, effective_defs, false);
+                    let enforce_checklist = force_checklist_tool
+                        || (effective_names.len() == 1 && effective_names[0] == "update_checklist");
+                    force_checklist_tool = false;
+                    apply_checklist_tool_choice(&mut req, &effective_names, enforce_checklist);
                     if crate::llm::reasoning::uses_deepseek_reasoning(
                         config.as_value().get("llm").unwrap_or(&Value::Null),
                     )
@@ -2186,6 +2294,7 @@ impl<T: Transport, O: Observer> Driver<'_, T, O> {
                     {
                         recent_reads.insert(key, (edit_epoch, msg_idx));
                     }
+                    compact_superseded_outputs(&mut messages);
                     compact_transcript(&mut messages, context_budget);
                     bounded_request(&request(&messages, None, false), context_budget)?;
                     self.emit(
@@ -2351,6 +2460,7 @@ impl<T: Transport, O: Observer> Driver<'_, T, O> {
             }
             if let Err(error) = attempt.workspace().require_closed() {
                 progress.correction("checklist", 4)?;
+                force_checklist_tool = true;
                 messages.push(message(
                     "user",
                     Text::from(format!(
@@ -2569,6 +2679,31 @@ impl<T: Transport, O: Observer> Driver<'_, T, O> {
     }
 }
 
+fn apply_checklist_tool_choice(
+    req: &mut Value,
+    effective_names: &[String],
+    enforce_checklist: bool,
+) {
+    if enforce_checklist
+        && req.get("tools").is_some()
+        && effective_names
+            .iter()
+            .any(|name| name == "update_checklist")
+    {
+        let _ = domain::put(
+            req,
+            "tool_choice",
+            Value::object(vec![
+                ("type", Value::string("function")),
+                (
+                    "function",
+                    Value::object(vec![("name", Value::string("update_checklist"))]),
+                ),
+            ]),
+        );
+    }
+}
+
 fn reserve_tool_offering(
     definitions: Value,
     names: Vec<String>,
@@ -2648,5 +2783,74 @@ mod reserve_tests {
         let (eff_defs, eff_names) = reserve_tool_offering(defs, names, true, 50, true);
         assert!(eff_defs.is_none());
         assert!(eff_names.is_empty());
+    }
+
+    #[test]
+    fn compact_superseded_outputs_folds_stale_tests_and_duplicate_reads_early() {
+        let mut msgs = vec![
+            Value::object(vec![
+                ("role", Value::string("system")),
+                ("content", Value::string("s")),
+            ]),
+            Value::object(vec![
+                ("role", Value::string("user")),
+                ("content", Value::string("u")),
+            ]),
+            Value::object(vec![
+                ("role", Value::string("tool")),
+                ("name", Value::string("run_test")),
+                ("content", Value::string(&"X".repeat(3000))),
+            ]),
+            Value::object(vec![
+                ("role", Value::string("tool")),
+                ("name", Value::string("read_file")),
+                (
+                    "content",
+                    Value::string(&format!(
+                        "{{\"path\":\"src/lib.rs\",\"content\":\"{}\"}}",
+                        "A".repeat(2500)
+                    )),
+                ),
+            ]),
+            Value::object(vec![
+                ("role", Value::string("tool")),
+                ("name", Value::string("run_test")),
+                ("content", Value::string(&"Y".repeat(3000))),
+            ]),
+            Value::object(vec![
+                ("role", Value::string("tool")),
+                ("name", Value::string("read_file")),
+                (
+                    "content",
+                    Value::string(&format!(
+                        "{{\"path\":\"src/lib.rs\",\"content\":\"{}\"}}",
+                        "B".repeat(2500)
+                    )),
+                ),
+            ]),
+        ];
+        assert_eq!(compact_superseded_outputs(&mut msgs), 2);
+        let text_of = |msg: &Value| {
+            msg.get("content")
+                .and_then(Value::as_string)
+                .and_then(|t| t.to_utf8().ok())
+                .unwrap_or_default()
+        };
+        assert!(text_of(&msgs[2]).contains("\"compacted\":true"));
+        assert!(!text_of(&msgs[4]).contains("\"compacted\":true"));
+        assert!(text_of(&msgs[3]).contains("\"compacted\":true"));
+        assert!(!text_of(&msgs[5]).contains("\"compacted\":true"));
+    }
+
+    #[test]
+    fn checklist_tool_choice_forces_update_checklist_when_offered() {
+        let (defs, names) = sample_defs();
+        let mut req = Value::object(vec![("tools", defs)]);
+        apply_checklist_tool_choice(&mut req, &names, true);
+        let choice = req
+            .get("tool_choice")
+            .and_then(|c| c.get("function"))
+            .and_then(|f| f.get("name"));
+        assert!(domain::is_text(choice, "update_checklist"));
     }
 }
