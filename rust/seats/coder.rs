@@ -656,11 +656,13 @@ fn tool_read_path(msg: &Value) -> Option<String> {
         .and_then(|t| t.to_utf8().ok())
 }
 
-pub(crate) fn compact_superseded_outputs(messages: &mut [Value]) -> usize {
+pub(crate) fn compact_superseded_outputs_if_needed(
+    messages: &mut [Value],
+    min_reclaim_chars: usize,
+) -> usize {
     if messages.len() <= 4 {
         return 0;
     }
-    let mut compacted = 0usize;
     let last_test_idx = messages.iter().enumerate().rev().find_map(|(idx, msg)| {
         (domain::is_text(msg.get("role"), "tool")
             && (domain::is_text(msg.get("name"), "run_test")
@@ -674,6 +676,46 @@ pub(crate) fn compact_superseded_outputs(messages: &mut [Value]) -> usize {
         }
     }
     let old_write_cutoff = messages.len().saturating_sub(4);
+    if min_reclaim_chars > 0 {
+        let mut reclaimable = 0usize;
+        for (idx, msg) in messages.iter().enumerate().skip(2) {
+            if domain::is_text(msg.get("role"), "tool") {
+                let is_stale_test = last_test_idx.is_some_and(|latest| idx < latest)
+                    && (domain::is_text(msg.get("name"), "run_test")
+                        || domain::is_text(msg.get("name"), "run_command"));
+                let is_stale_read = tool_read_path(msg).is_some_and(|path| {
+                    latest_read_by_path
+                        .get(&path)
+                        .is_some_and(|&latest| idx < latest)
+                });
+                if is_stale_test || is_stale_read {
+                    let len = msg
+                        .get("content")
+                        .and_then(Value::as_string)
+                        .map_or(0, |text| text.0.len());
+                    if len > 1200 {
+                        reclaimable = reclaimable.saturating_add(len);
+                    }
+                }
+            } else if idx < old_write_cutoff
+                && domain::is_text(msg.get("role"), "assistant")
+                && let Some(calls) = msg.get("tool_calls").and_then(domain::items)
+            {
+                for call in calls {
+                    if let Some(func) = call.get("function")
+                        && let Some(args_text) = func.get("arguments").and_then(Value::as_string)
+                        && args_text.0.len() > 2000
+                    {
+                        reclaimable = reclaimable.saturating_add(args_text.0.len());
+                    }
+                }
+            }
+        }
+        if reclaimable < min_reclaim_chars {
+            return 0;
+        }
+    }
+    let mut compacted = 0usize;
     for (idx, msg) in messages.iter_mut().enumerate().skip(2) {
         if domain::is_text(msg.get("role"), "tool") {
             let is_stale_test = last_test_idx.is_some_and(|latest| idx < latest)
@@ -1520,7 +1562,7 @@ impl<T: Transport, O: Observer> Driver<'_, T, O> {
                 .as_ref()
                 .ok_or_else(|| execution::denied("Current coder context artifact is missing"))?
                 .require_current(boundary, false)?;
-            compact_superseded_outputs(&mut messages);
+            compact_superseded_outputs_if_needed(&mut messages, 48_000);
             compact_transcript(&mut messages, context_budget);
             let elapsed_total_ms =
                 u128::from(options.elapsed_ms).saturating_add(coder_started.elapsed().as_millis());
@@ -2294,7 +2336,7 @@ impl<T: Transport, O: Observer> Driver<'_, T, O> {
                     {
                         recent_reads.insert(key, (edit_epoch, msg_idx));
                     }
-                    compact_superseded_outputs(&mut messages);
+                    compact_superseded_outputs_if_needed(&mut messages, 48_000);
                     compact_transcript(&mut messages, context_budget);
                     bounded_request(&request(&messages, None, false), context_budget)?;
                     self.emit(
@@ -2829,7 +2871,7 @@ mod reserve_tests {
                 ),
             ]),
         ];
-        assert_eq!(compact_superseded_outputs(&mut msgs), 2);
+        assert_eq!(compact_superseded_outputs_if_needed(&mut msgs, 0), 2);
         let text_of = |msg: &Value| {
             msg.get("content")
                 .and_then(Value::as_string)
@@ -2840,6 +2882,36 @@ mod reserve_tests {
         assert!(!text_of(&msgs[4]).contains("\"compacted\":true"));
         assert!(text_of(&msgs[3]).contains("\"compacted\":true"));
         assert!(!text_of(&msgs[5]).contains("\"compacted\":true"));
+    }
+
+    #[test]
+    fn compact_superseded_preserves_kv_prefix_below_reclaim_threshold() {
+        let mut msgs = vec![
+            Value::object(vec![
+                ("role", Value::string("system")),
+                ("content", Value::string("s")),
+            ]),
+            Value::object(vec![
+                ("role", Value::string("user")),
+                ("content", Value::string("u")),
+            ]),
+            Value::object(vec![
+                ("role", Value::string("tool")),
+                ("name", Value::string("run_test")),
+                ("content", Value::string(&"X".repeat(3000))),
+            ]),
+            Value::object(vec![
+                ("role", Value::string("tool")),
+                ("name", Value::string("run_test")),
+                ("content", Value::string(&"Y".repeat(3000))),
+            ]),
+            Value::object(vec![
+                ("role", Value::string("assistant")),
+                ("content", Value::string("ok")),
+            ]),
+        ];
+        assert_eq!(compact_superseded_outputs_if_needed(&mut msgs, 48_000), 0);
+        assert_eq!(compact_superseded_outputs_if_needed(&mut msgs, 2_000), 1);
     }
 
     #[test]
