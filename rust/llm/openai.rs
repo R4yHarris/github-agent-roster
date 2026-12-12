@@ -776,6 +776,19 @@ impl Chat {
                 Text::from("APERTURE_API_KEY"),
                 self.key_name("ROSTER_API_KEY"),
             ]
+        } else if self.endpoint.contains("openrouter.ai") {
+            vec![
+                Text::from("OPENROUTER_API_KEY"),
+                self.key_name("ROSTER_API_KEY"),
+            ]
+        } else if self.endpoint.contains("models.github.ai")
+            || self.endpoint.contains("models.inference.ai.azure.com")
+        {
+            vec![
+                Text::from("GITHUB_TOKEN"),
+                Text::from("GH_TOKEN"),
+                self.key_name("ROSTER_API_KEY"),
+            ]
         } else {
             vec![self.key_name("OPENAI_API_KEY")]
         }
