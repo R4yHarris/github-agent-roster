@@ -4459,6 +4459,7 @@ impl Boundary {
         ));
         let use_artifacts_arg = "-p:UseArtifactsOutput=true".to_owned();
         let artifacts_path_arg = format!("-p:ArtifactsPath={}", artifacts_dir.display());
+        let msbuild_isolation_args = Self::msbuild_worktree_isolation_args(&self.root, &proj_path);
         let mut commands = Vec::new();
         let proj_stem = proj_path
             .file_stem()
@@ -4493,6 +4494,7 @@ impl Boundary {
                 online_restore_args.push(use_artifacts_arg.clone());
                 online_restore_args.push(artifacts_path_arg.clone());
             }
+            online_restore_args.extend(msbuild_isolation_args.iter().cloned());
             online_restore_args.push("-p:NuGetAudit=false".to_owned());
             online_restore_args.push("-p:WarningsNotAsErrors=NU1603".to_owned());
             let mut restore_args = online_restore_args.clone();
@@ -4600,6 +4602,7 @@ impl Boundary {
             args.push(use_artifacts_arg.clone());
             args.push(artifacts_path_arg.clone());
         }
+        args.extend(msbuild_isolation_args.iter().cloned());
         if let Some(framework) = tfm {
             args.push("-f".to_owned());
             args.push(framework.to_owned());
@@ -4637,6 +4640,7 @@ impl Boundary {
                 mtp_args.push(use_artifacts_arg.clone());
                 mtp_args.push(artifacts_path_arg.clone());
             }
+            mtp_args.extend(msbuild_isolation_args.iter().cloned());
             if let Some(framework) = tfm {
                 mtp_args.push("-f".to_owned());
                 mtp_args.push(framework.to_owned());
@@ -4741,6 +4745,7 @@ impl Boundary {
                     mtp_args.push(use_artifacts_arg.clone());
                     mtp_args.push(artifacts_path_arg.clone());
                 }
+                mtp_args.extend(msbuild_isolation_args.iter().cloned());
                 if let Some(framework) = tfm {
                     mtp_args.push("-f".to_owned());
                     mtp_args.push(framework.to_owned());
@@ -4836,6 +4841,7 @@ impl Boundary {
                     gen_restore.push(use_artifacts_arg.clone());
                     gen_restore.push(artifacts_path_arg.clone());
                 }
+                gen_restore.extend(msbuild_isolation_args.iter().cloned());
                 gen_restore.push("-p:NuGetAudit=false".to_owned());
                 gen_restore.push("-p:WarningsNotAsErrors=NU1603".to_owned());
                 commands.push(format!("dotnet {}", gen_restore.join(" ")));
@@ -4919,6 +4925,7 @@ impl Boundary {
                     unfiltered_args.push("-p:UseArtifactsOutput=true".to_owned());
                     unfiltered_args.push(format!("-p:ArtifactsPath={}", artifacts_dir.display()));
                 }
+                unfiltered_args.extend(msbuild_isolation_args.iter().cloned());
                 if let Some(framework) = tfm {
                     unfiltered_args.push("-f".to_owned());
                     unfiltered_args.push(framework.to_owned());
@@ -5020,6 +5027,43 @@ impl Boundary {
             || proj_text.contains(
                 "<TestingPlatformDotnetTestSupport>true</TestingPlatformDotnetTestSupport>",
             )
+    }
+
+    pub(crate) fn msbuild_worktree_isolation_args(root: &Path, proj_path: &Path) -> Vec<String> {
+        let mut args = Vec::new();
+        for (filename, property) in [
+            ("Directory.Packages.props", "ImportDirectoryPackagesProps"),
+            ("Directory.Build.props", "ImportDirectoryBuildProps"),
+            ("Directory.Build.targets", "ImportDirectoryBuildTargets"),
+        ] {
+            let mut present = false;
+            let mut scan = proj_path.parent();
+            while let Some(dir) = scan {
+                if !dir.starts_with(root) {
+                    break;
+                }
+                if dir.join(filename).is_file() {
+                    present = true;
+                    break;
+                }
+                if dir == root {
+                    break;
+                }
+                scan = dir.parent();
+            }
+            if !present {
+                for sub in ["src", "test", "tests", "lib"] {
+                    if root.join(sub).join(filename).is_file() {
+                        present = true;
+                        break;
+                    }
+                }
+            }
+            if !present {
+                args.push(format!("-p:{property}=false"));
+            }
+        }
+        args
     }
 
     pub(crate) fn is_dotnet_nunit_project(proj_text: &str) -> bool {
@@ -7585,5 +7629,34 @@ mod rca_v7_tests {
         assert!(!Boundary::is_pytest_addopts_plugin_error(
             "1 failed in 0.2s"
         ));
+    }
+
+    #[test]
+    fn msbuild_worktree_isolation_blocks_parent_repo_directory_props() -> std::io::Result<()> {
+        let base = std::env::temp_dir().join(format!("roster-msbuild-iso-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let wt = base.join(".worktrees").join("local-1");
+        let proj_dir = wt.join("test").join("App.Tests");
+        fs::create_dir_all(&proj_dir)?;
+        fs::write(base.join("Directory.Packages.props"), "<Project />")?;
+        fs::write(wt.join("Directory.Build.props"), "<Project />")?;
+        let proj = proj_dir.join("App.Tests.csproj");
+        fs::write(&proj, "<Project />")?;
+        let args = Boundary::msbuild_worktree_isolation_args(&wt, &proj);
+        assert!(
+            args.iter()
+                .any(|a| a == "-p:ImportDirectoryPackagesProps=false")
+        );
+        assert!(
+            !args
+                .iter()
+                .any(|a| a == "-p:ImportDirectoryBuildProps=false")
+        );
+        assert!(
+            args.iter()
+                .any(|a| a == "-p:ImportDirectoryBuildTargets=false")
+        );
+        let _ = fs::remove_dir_all(&base);
+        Ok(())
     }
 }
