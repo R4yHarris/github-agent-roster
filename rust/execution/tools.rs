@@ -5019,6 +5019,27 @@ impl Boundary {
             || (output.contains("Warning As Error:") && output.contains(": error "))
     }
 
+    pub(crate) fn lockfree_cargo_check_args(root: &Path, has_bench_scope: bool) -> Vec<String> {
+        if has_bench_scope {
+            return vec![
+                "check".to_owned(),
+                "--all-targets".to_owned(),
+                "--offline".to_owned(),
+            ];
+        }
+        let primary = if root.join("src").join("lib.rs").is_file() {
+            "--lib"
+        } else {
+            "--bins"
+        };
+        vec![
+            "check".to_owned(),
+            primary.to_owned(),
+            "--tests".to_owned(),
+            "--offline".to_owned(),
+        ]
+    }
+
     pub(crate) fn is_dotnet_mtp_project(proj_text: &str) -> bool {
         proj_text.contains("<EnableNUnitRunner>true</EnableNUnitRunner>")
             || proj_text.contains(
@@ -6658,6 +6679,11 @@ impl Boundary {
                     }
                 }
                 test_step.push("--offline".to_owned());
+                let has_bench_scope = requirements
+                    .files
+                    .iter()
+                    .chain(self.written.iter())
+                    .any(|f| f.starts_with("benches/") || f.contains("/benches/"));
                 [
                     vec![
                         "metadata".to_owned(),
@@ -6666,11 +6692,7 @@ impl Boundary {
                         "--no-deps".to_owned(),
                         "--offline".to_owned(),
                     ],
-                    vec![
-                        "check".to_owned(),
-                        "--all-targets".to_owned(),
-                        "--offline".to_owned(),
-                    ],
+                    Self::lockfree_cargo_check_args(&self.root, has_bench_scope),
                     test_step,
                 ]
             } else {
@@ -7656,6 +7678,20 @@ mod rca_v7_tests {
             args.iter()
                 .any(|a| a == "-p:ImportDirectoryBuildTargets=false")
         );
+        let _ = fs::remove_dir_all(&base);
+        Ok(())
+    }
+
+    #[test]
+    fn lockfree_cargo_check_skips_benches_unless_in_scope() -> std::io::Result<()> {
+        let base = std::env::temp_dir().join(format!("roster-cargo-chk-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("src"))?;
+        fs::write(base.join("src").join("lib.rs"), "pub fn ok() {}")?;
+        let args = Boundary::lockfree_cargo_check_args(&base, false);
+        assert_eq!(args, vec!["check", "--lib", "--tests", "--offline"]);
+        let bench_args = Boundary::lockfree_cargo_check_args(&base, true);
+        assert_eq!(bench_args, vec!["check", "--all-targets", "--offline"]);
         let _ = fs::remove_dir_all(&base);
         Ok(())
     }
