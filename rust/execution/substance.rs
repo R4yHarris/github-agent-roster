@@ -466,6 +466,58 @@ struct Call {
     close: usize,
 }
 
+fn call_open_paren(source: &str, start: usize) -> Option<usize> {
+    let bytes = source.as_bytes();
+    let mut idx = start;
+    while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+        idx += 1;
+    }
+    if bytes.get(idx) == Some(&b'(') {
+        return Some(idx);
+    }
+    if bytes.get(idx) != Some(&b'<') {
+        return None;
+    }
+    let limit = bytes.len().min(idx + 512);
+    let mut angle = 0_usize;
+    let mut brace = 0_usize;
+    let mut paren = 0_usize;
+    let mut bracket = 0_usize;
+    while idx < limit {
+        let b = bytes[idx];
+        match b {
+            b'<' => angle += 1,
+            b'>' => {
+                if idx > start && bytes[idx - 1] == b'=' {
+                    idx += 1;
+                    continue;
+                }
+                if angle == 0 {
+                    return None;
+                }
+                angle -= 1;
+                if angle == 0 && brace == 0 && paren == 0 && bracket == 0 {
+                    idx += 1;
+                    while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+                        idx += 1;
+                    }
+                    return (bytes.get(idx) == Some(&b'(')).then_some(idx);
+                }
+            }
+            b'{' => brace += 1,
+            b'}' => brace = brace.saturating_sub(1),
+            b'(' => paren += 1,
+            b')' => paren = paren.saturating_sub(1),
+            b'[' => bracket += 1,
+            b']' => bracket = bracket.saturating_sub(1),
+            b';' if brace == 0 && paren == 0 && bracket == 0 => return None,
+            _ => {}
+        }
+        idx += 1;
+    }
+    None
+}
+
 fn calls(
     source: &str,
     names: &BTreeSet<String>,
@@ -475,7 +527,7 @@ fn calls(
         return Ok(Vec::new());
     }
     let pattern = format!(
-        r"(?:new\s+)?({})((?:\s*\.\s*[A-Za-z_$][\w$]*)*)\s*\(",
+        r"(?:new\s+)?({})((?:\s*\.\s*[A-Za-z_$][\w$]*)*)",
         names
             .iter()
             .map(|name| regex_lite::escape(name))
@@ -490,6 +542,9 @@ fn calls(
         if !boundary(source, whole.start(), true) {
             continue;
         }
+        let Some(open) = call_open_paren(source, whole.end()) else {
+            continue;
+        };
         let name = capture.get(1).map_or("", |value| value.as_str());
         let members = capture.get(2).map_or("", |value| value.as_str());
         let member = regex(r"([A-Za-z_$][\w$]*)\s*$")?
@@ -502,7 +557,6 @@ fn calls(
         {
             continue;
         }
-        let open = whole.end().saturating_sub(1);
         result.push(Call {
             open,
             close: close(source, open).unwrap_or(source.len()),
@@ -1068,4 +1122,29 @@ pub fn added_lines(diff: &Text) -> Result<Vec<(String, Text)>, Error> {
             (file, source)
         })
         .collect())
+}
+
+#[cfg(test)]
+mod generic_call_tests {
+    use super::*;
+
+    #[test]
+    fn recognizes_typescript_generic_app_calls_including_object_type_semicolons()
+    -> Result<(), Error> {
+        let source = Text::from(
+            "import { test } from 'node:test'\nimport { equal } from 'node:assert'\nimport { deepMap } from '../index.js'\n\ntest('deep generic call', () => {\n  let $store = deepMap<{ a: number; b: number }>({ a: 1, b: 2 })\n  equal($store.get().a, 1)\n})\n",
+        );
+        let added = Text::from(
+            "test('deep generic call', () => {\n  let $store = deepMap<{ a: number; b: number }>({ a: 1, b: 2 })\n  equal($store.get().a, 1)\n})\n",
+        );
+        let reasons = analyze(&Text::from("deep-map/index.test.ts"), &source, &added)?;
+        assert!(reasons.is_empty(), "unexpected reasons: {reasons:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn recognizes_typescript_generic_arrow_type_arg_and_rejects_comparison() {
+        assert!(call_open_paren("fn<(x: number) => void>(cb)", 2).is_some());
+        assert!(call_open_paren("x < y; other()", 1).is_none());
+    }
 }
