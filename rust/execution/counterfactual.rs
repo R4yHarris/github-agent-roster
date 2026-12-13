@@ -680,6 +680,8 @@ pub async fn run(
                     "error[E0433]",
                     "error[E0369]",
                     "error[E0277]",
+                    "error[E0015]",
+                    "error[E0658]",
                 ]
                 .iter()
                 .any(|code| base_output.contains(code));

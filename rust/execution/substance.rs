@@ -1012,6 +1012,7 @@ pub fn analyze(file: &Text, source: &Text, added: &Text) -> Result<Vec<Text>, Er
                 regex(r"^[A-Z][A-Z0-9_]*$").is_ok_and(|pattern| pattern.is_match(name))
                     && named(body, name)
             });
+            let uses_instance = instances.iter().any(|inst| named(body, inst));
             let reads = regex(r"(?:readFile|readFileSync|readdir|readdirSync)\s*\(")?
                 .find_iter(body)
                 .any(|whole| boundary(body, whole.start(), false));
@@ -1021,7 +1022,11 @@ pub fn analyze(file: &Text, source: &Text, added: &Text) -> Result<Vec<Text>, Er
             let scans = reads
                 && (path.is_match(&raw_body)
                     || path.is_match(&raw_source) && raw_source.contains("import.meta.url"));
-            if calls(body, &app_sinks, &instances)?.is_empty() && !constant && !scans {
+            if calls(body, &app_sinks, &instances)?.is_empty()
+                && !constant
+                && !uses_instance
+                && !scans
+            {
                 let mut reason = Text::from("Test substance: new test \"");
                 reason.0.extend(block.title.0.into_iter().take(80));
                 reason.push_str("\" in ");

@@ -3473,18 +3473,26 @@ impl Boundary {
                 "-p".to_owned(),
                 "no:cacheprovider".to_owned(),
             ];
-            args.extend(test_files.clone());
-            if let Some(f) = filter {
-                args.push("-k".to_owned());
-                args.push(f.to_owned());
+            let path_filter =
+                filter.and_then(|raw| Self::normalize_pytest_path_filter(&self.root, raw));
+            if let Some(target_path) = path_filter {
+                args.push(target_path);
             } else {
-                let has_internal_device_tests = test_files.iter().any(|f| {
-                    f.contains("calibration") || f.contains("execution") || f.contains("contract")
-                });
-                if has_internal_device_tests {
-                    let filter = "not calibration and not parallel and not remote and not adapter and not wide_rows and not strided_destination and not shared_scalar and not device_budget and not discrete and not tuning_races and not integrated_device and not windows_device and not source_mutation and not history_plane and not dense_qwen and not prompt_scoring and not manifest and not verification_keeps and not rectangular_round and not resident and not durations and not protobuf and not vector and not signature_references and not invalid_execution_signature and not export_includes";
+                args.extend(test_files.clone());
+                if let Some(f) = filter {
                     args.push("-k".to_owned());
-                    args.push(filter.to_owned());
+                    args.push(f.to_owned());
+                } else {
+                    let has_internal_device_tests = test_files.iter().any(|f| {
+                        f.contains("calibration")
+                            || f.contains("execution")
+                            || f.contains("contract")
+                    });
+                    if has_internal_device_tests {
+                        let filter = "not calibration and not parallel and not remote and not adapter and not wide_rows and not strided_destination and not shared_scalar and not device_budget and not discrete and not tuning_races and not integrated_device and not windows_device and not source_mutation and not history_plane and not dense_qwen and not prompt_scoring and not manifest and not verification_keeps and not rectangular_round and not resident and not durations and not protobuf and not vector and not signature_references and not invalid_execution_signature and not export_includes";
+                        args.push("-k".to_owned());
+                        args.push(filter.to_owned());
+                    }
                 }
             }
             result
@@ -4381,7 +4389,9 @@ impl Boundary {
                         let path = entry.path();
                         if path.extension().and_then(|e| e.to_str()) == Some("csproj") {
                             found_proj = true;
+                            let candidate_text = fs::read_to_string(&path).unwrap_or_default();
                             if is_test
+                                && Self::is_dotnet_test_project(&candidate_text)
                                 && let Ok(rel) = path.strip_prefix(&self.root)
                                 && let Some(rel_str) = rel.to_str()
                             {
@@ -4398,6 +4408,9 @@ impl Boundary {
                 }
                 dir = parent.to_path_buf();
             }
+        }
+        if test_projects.is_empty() {
+            test_projects.extend(Self::discover_dotnet_test_projects(&self.root));
         }
         let Some(test_proj) = test_projects.first().cloned() else {
             return Err(unsupported(
@@ -5206,6 +5219,89 @@ impl Boundary {
             }
         }
         args
+    }
+
+    pub(crate) fn normalize_pytest_path_filter(root: &Path, raw: &str) -> Option<String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('-') || trimmed.contains("..") {
+            return None;
+        }
+        let (file_part, node_suffix) = match trimmed.split_once("::") {
+            Some((file_part, rest)) => (file_part, Some(rest)),
+            None => (trimmed, None),
+        };
+        if !(file_part.ends_with(".py") || file_part.contains('/')) {
+            return None;
+        }
+        let normalized = file_part.replace('\\', "/");
+        if root.join(&normalized).exists() {
+            return Some(match node_suffix {
+                Some(rest) => format!("{normalized}::{rest}"),
+                None => normalized,
+            });
+        }
+        None
+    }
+
+    pub(crate) fn is_dotnet_test_project(proj_text: &str) -> bool {
+        let lower = proj_text.to_ascii_lowercase();
+        if lower.contains("<istestproject>false</istestproject>") {
+            return false;
+        }
+        let has_adapter = lower.contains("microsoft.net.test.sdk")
+            || lower.contains("\"xunit\"")
+            || lower.contains("\"xunit.v3\"")
+            || lower.contains("\"nunit\"")
+            || lower.contains("\"mstest")
+            || lower.contains("\"tunit")
+            || lower.contains("<enablenunitrunner>true</enablenunitrunner>")
+            || lower.contains(
+                "<usemicrosofttestingplatformrunner>true</usemicrosofttestingplatformrunner>",
+            )
+            || lower.contains("<istestproject>true</istestproject>");
+        if has_adapter {
+            return true;
+        }
+        !lower.contains("<outputtype>exe</outputtype>")
+    }
+
+    pub(crate) fn discover_dotnet_test_projects(root: &Path) -> Vec<String> {
+        let mut found = Vec::new();
+        let mut queue = vec![root.to_path_buf()];
+        while let Some(dir) = queue.pop() {
+            let Ok(rd) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in rd.flatten() {
+                let path = entry.path();
+                let name = entry.file_name().to_string_lossy().to_string();
+                if matches!(
+                    name.as_str(),
+                    ".git" | ".worktrees" | "bin" | "obj" | "node_modules" | "target"
+                ) {
+                    continue;
+                }
+                if path.is_dir() {
+                    if let Ok(rel) = path.strip_prefix(root)
+                        && rel.components().count() <= 3
+                    {
+                        queue.push(path);
+                    }
+                } else if path.extension().and_then(|e| e.to_str()) == Some("csproj") {
+                    let text = fs::read_to_string(&path).unwrap_or_default();
+                    let lower_name = name.to_ascii_lowercase();
+                    if (lower_name.contains("test") || lower_name.contains("spec"))
+                        && Self::is_dotnet_test_project(&text)
+                        && let Ok(rel) = path.strip_prefix(root)
+                        && let Some(rel_str) = rel.to_str()
+                    {
+                        found.push(rel_str.replace('\\', "/"));
+                    }
+                }
+            }
+        }
+        found.sort();
+        found
     }
 
     pub(crate) fn is_dotnet_nunit_project(proj_text: &str) -> bool {
@@ -7814,6 +7910,31 @@ mod rca_v7_tests {
         assert!(Boundary::has_ancestor_global_json(&wt));
         fs::write(wt.join("global.json"), "{}")?;
         assert!(!Boundary::has_ancestor_global_json(&wt));
+        let _ = fs::remove_dir_all(&base);
+        Ok(())
+    }
+
+    #[test]
+    fn dotnet_test_project_filter_skips_aot_exe_and_pytest_path_filter_normalizes()
+    -> std::io::Result<()> {
+        assert!(!Boundary::is_dotnet_test_project(
+            "<Project><PropertyGroup><OutputType>Exe</OutputType></PropertyGroup></Project>"
+        ));
+        assert!(Boundary::is_dotnet_test_project(
+            "<Project><ItemGroup><PackageReference Include=\"Microsoft.NET.Test.Sdk\" /></ItemGroup></Project>"
+        ));
+        let base = std::env::temp_dir().join(format!("roster-pypath-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("tests").join("sub"))?;
+        fs::write(base.join("tests").join("sub").join("test_code.py"), "")?;
+        assert_eq!(
+            Boundary::normalize_pytest_path_filter(&base, "tests/sub/test_code.py::TestA::test_1"),
+            Some("tests/sub/test_code.py::TestA::test_1".to_owned())
+        );
+        assert_eq!(
+            Boundary::normalize_pytest_path_filter(&base, "test_something"),
+            None
+        );
         let _ = fs::remove_dir_all(&base);
         Ok(())
     }

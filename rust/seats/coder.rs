@@ -570,6 +570,30 @@ impl Progress {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct ToolLoopDetector {
+    epoch: u64,
+    counts: BTreeMap<String, usize>,
+}
+
+impl ToolLoopDetector {
+    pub(crate) fn record(&mut self, epoch: u64, tool_name: &str, args_json: &str) -> bool {
+        if self.epoch != epoch {
+            self.epoch = epoch;
+            self.counts.clear();
+        }
+        let mut hasher = sha2::Sha256::new();
+        use sha2::Digest;
+        hasher.update(tool_name.as_bytes());
+        hasher.update(b"\x00");
+        hasher.update(args_json.as_bytes());
+        let digest = format!("{:x}", hasher.finalize());
+        let count = self.counts.entry(digest).or_insert(0);
+        *count += 1;
+        *count == 3
+    }
+}
+
 pub(crate) fn classify_infrastructure_failure(output: &str) -> Option<&'static str> {
     if output.contains("NETSDK1045") || output.contains("sdk-not-found") {
         return Some("dotnet SDK mismatch");
@@ -1584,6 +1608,7 @@ impl<T: Transport, O: Observer> Driver<'_, T, O> {
         let mut hard_wrap_up_sent = false;
         let mut edit_epoch: u64 = 0;
         let mut recent_reads: BTreeMap<String, (u64, usize)> = BTreeMap::new();
+        let mut loop_detector = ToolLoopDetector::default();
         let mut last_failure_sig: Option<(i32, String)> = None;
         let mut repeat_failure_streak: usize = 0;
         let mut repair_requested = false;
@@ -2399,6 +2424,18 @@ impl<T: Transport, O: Observer> Driver<'_, T, O> {
                     }
                     let msg_idx = messages.len();
                     messages.push(tool_result(call, response.clone()));
+                    let args_sig = call.args.json();
+                    if !matches!(call.name.as_str(), "update_checklist")
+                        && loop_detector.record(edit_epoch, &call.name, &args_sig)
+                    {
+                        messages.push(message(
+                            "user",
+                            Text::from(format!(
+                                "[Loop Detected] You invoked `{}` with identical arguments 3 times without modifying code. Change strategy now: apply a surgical edit_file, inspect a different file, or run the unfiltered test suite.",
+                                call.name
+                            ).as_str()),
+                        ));
+                    }
                     if let Some(key) = read_key
                         && !duplicate_unchanged_read
                         && response.get("executed") != Some(&Value::Boolean(false))
