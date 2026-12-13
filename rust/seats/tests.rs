@@ -2178,6 +2178,12 @@ fn infrastructure_failure_classifier_and_diagnostic_extractor_separate_env_error
     );
     assert_eq!(
         coder::classify_infrastructure_failure(
+            "E   ModuleNotFoundError: No module named 'codehilite'\n35 failed in 0.14s"
+        ),
+        None
+    );
+    assert_eq!(
+        coder::classify_infrastructure_failure(
             "ModuleNotFoundError: No module named 'pytest'\n0 passed"
         ),
         Some("missing Python module")

@@ -686,19 +686,25 @@ pub fn errors(
             ));
             continue;
         }
+        let is_test_source = file.starts_with("tests/")
+            || file.contains("/tests/")
+            || file.ends_with("/tests.rs")
+            || file.ends_with("_test.rs");
         for export in members(Some(item), "exports") {
             let name = text(export, "Design export must be text")?;
             let exported = index.exports(&file);
-            if if exported.is_empty()
-                || file.ends_with(".rs")
-                || file.ends_with(".py")
-                || file.ends_with(".cs")
-                || file.ends_with(".java")
+            if !is_test_source
+                && if exported.is_empty()
+                    || file.ends_with(".rs")
+                    || file.ends_with(".py")
+                    || file.ends_with(".cs")
+                    || file.ends_with(".java")
+                {
+                    !index.symbols.contains(&name) && !exported.contains(&name)
+                } else {
+                    !exported.contains(&name)
+                }
             {
-                !index.symbols.contains(&name) && !exported.contains(&name)
-            } else {
-                !exported.contains(&name)
-            } {
                 errors.push(format!(
                     "design.extend cites `{name}`, which `{file}` does not export"
                 ));

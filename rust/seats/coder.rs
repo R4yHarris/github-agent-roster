@@ -605,7 +605,10 @@ pub(crate) fn classify_infrastructure_failure(output: &str) -> Option<&'static s
         return Some("Maven plugin/dependency resolution");
     }
     if output.contains("ModuleNotFoundError: No module named") {
-        let suite_ran = output.contains(" passed") || output.contains("Ran ");
+        let suite_ran = output.contains(" passed")
+            || output.contains(" skipped")
+            || output.contains(" failed in ")
+            || output.contains("Ran ");
         if output.contains("No module named 'pytest'") || !suite_ran {
             return Some("missing Python module");
         }

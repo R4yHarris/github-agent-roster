@@ -1770,7 +1770,7 @@ impl<T: Transport, O: Observer> Driver<'_, T, O> {
         };
         let mut messages = vec![message("system", reviewer_system), message("user", body)];
         let mut reads = 0;
-        let mut corrected = false;
+        let mut corrections = 0_u8;
         loop {
             evidence.check(boundary, coder, &options.projection).await?;
             let completion = match self
@@ -1837,10 +1837,14 @@ impl<T: Transport, O: Observer> Driver<'_, T, O> {
                 options.previous_findings.len(),
             ) {
                 Ok(report) => report,
-                Err(error) if !corrected => {
-                    corrected = true;
+                Err(error) if corrections < 1 => {
+                    corrections += 1;
+                    let required_ids = (1..=checks.len())
+                        .map(|id| id.to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ");
                     messages.push(message("assistant", content));
-                    messages.push(message("user", Text::from(format!("Invalid strict review JSON: {}. Return exactly the original schema with every check and previous finding once, reasons: [] when verdict is \"pass\", and no extra fields, tools or requests.", error.message).as_str())));
+                    messages.push(message("user", Text::from(format!("Invalid strict review JSON: {}. Return exactly the original schema covering every required check ID [{required_ids}] and every previous finding once, reasons: [] when verdict is \"pass\", and no extra fields, tools or requests.", error.message).as_str())));
                     continue;
                 }
                 Err(error) => return Err(error),
