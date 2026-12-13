@@ -491,7 +491,7 @@ pub fn commands() -> &'static [CommandPage] {
         CommandPage {
             name: "queue",
             group: "Ask",
-            usage: "/queue [TEXT|list|drop N|move FROM TO|pause|resume|run|clear]",
+            usage: "/queue [TEXT|list|next N|move FROM TO|drop N|pause|resume|run|clear]",
             description: "Queue up to 16 Asks FIFO (even while a seat is running). Supports reorder (move), pause/resume auto-drain, immediate run, drop N, and clear. /q remains quit.",
             example: "/queue Add a Status section to README.md.",
             flags: &[],
@@ -2517,6 +2517,43 @@ pub fn collect_banner_facts(
     ])
 }
 
+pub fn format_operator_badges(
+    attachments: usize,
+    steering: usize,
+    queued: usize,
+    queue_paused: bool,
+    color: bool,
+) -> Option<String> {
+    let mut parts = Vec::new();
+    if attachments > 0 {
+        parts.push(ansi_paint(
+            &format!("[Attachments: {attachments}]"),
+            "green",
+            color,
+        ));
+    }
+    if steering > 0 {
+        parts.push(ansi_paint(
+            &format!("[Steer: {steering} pending]"),
+            "warn",
+            color,
+        ));
+    }
+    if queued > 0 {
+        let label = if queue_paused {
+            format!("[Queue: {queued} paused]")
+        } else {
+            format!("[Queue: {queued} pending]")
+        };
+        parts.push(ansi_paint(&label, "label", color));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" \u{00b7} "))
+    }
+}
+
 pub fn queue_lines(asks: &[String], width: usize, color: bool) -> Vec<String> {
     if asks.is_empty() {
         return Vec::new();
@@ -4377,6 +4414,21 @@ impl ShellSession {
                         "Starting queued Ask: {next}\n{out}"
                     )));
                 }
+                if let Some(num_str) = raw_args.strip_prefix("next ").map(str::trim) {
+                    if let Ok(idx) = num_str.parse::<usize>()
+                        && idx >= 1
+                        && idx <= self.ask_queue.len()
+                    {
+                        let item = self.ask_queue.remove(idx - 1);
+                        self.ask_queue.insert(0, item.clone());
+                        return Ok(ShellAction::Continue(format!(
+                            "Promoted queued Ask {idx} -> 1: {item}\n"
+                        )));
+                    }
+                    return Err(Error::type_error(
+                        "Use /queue next N with a valid queue position. Use /queue list.",
+                    ));
+                }
                 if let Some(move_args) = raw_args.strip_prefix("move ").map(str::trim) {
                     let parts: Vec<&str> = move_args.split_whitespace().collect();
                     if parts.len() == 2
@@ -5291,6 +5343,26 @@ impl ShellSession {
         let pastes_dir = storage_root.join("pastes");
         let next_id = self.attachments.len() + 1;
         match crate::attachments::capture_clipboard(&att_dir, &pastes_dir, next_id)? {
+            crate::attachments::ClipboardCapture::Files(paths) => {
+                let mut out = String::new();
+                for path in paths {
+                    let id = self.attachments.len() + 1;
+                    let mut att = crate::attachments::build_session_attachment(id, &path)?;
+                    if let Some(ref excerpt) = att.text_excerpt {
+                        if let Ok(redacted) = self.redact_text(excerpt) {
+                            att.text_excerpt = Some(redacted);
+                        }
+                    }
+                    let badge = crate::attachments::format_attachment_badge(&att);
+                    let name = att.name.clone();
+                    let p_str = att.path.display().to_string();
+                    self.attachments.push(att);
+                    out.push_str(&format!(
+                        "{badge}\nAttached #{id} from clipboard: {name} ({p_str}).\n"
+                    ));
+                }
+                Ok(out)
+            }
             crate::attachments::ClipboardCapture::Image(path)
             | crate::attachments::ClipboardCapture::File(path) => {
                 let mut att = crate::attachments::build_session_attachment(next_id, &path)?;
@@ -17037,11 +17109,26 @@ pub async fn start_repl(
                 color,
                 now_ms,
             );
+            let steer_count = match session.steering_inbox.lock() {
+                Ok(guard) => guard.len(),
+                Err(poisoned) => poisoned.into_inner().len(),
+            };
+            let badge_line = format_operator_badges(
+                session.attachments.len(),
+                steer_count,
+                session.ask_queue.len(),
+                session.queue_paused,
+                color,
+            );
             current_prompt = prompt.clone();
-            session.bar_lines = bar_lines;
+            session.bar_lines = bar_lines + usize::from(badge_line.is_some());
             session.tray_visible = true;
+            let prefix = match badge_line {
+                Some(line) => format!("{line}\n{tray_block}{prompt}"),
+                None => format!("{tray_block}{prompt}"),
+            };
             stdout
-                .write_all(format!("{tray_block}{prompt}").as_bytes())
+                .write_all(prefix.as_bytes())
                 .and_then(|()| stdout.flush())
                 .map_err(|e| Error::new("Error", e.to_string()))?;
         }
@@ -18648,6 +18735,17 @@ mod tests {
         let resumed = session.dispatch_line("/queue resume").await?;
         assert!(matches!(resumed, ShellAction::Continue(ref s) if s.contains("Ask queue resumed")));
         assert!(!session.queue_paused);
+        let promoted = session.dispatch_line("/queue next 2").await?;
+        assert!(
+            matches!(promoted, ShellAction::Continue(ref s) if s.contains("Promoted queued Ask 2 -> 1"))
+        );
+        assert_eq!(session.ask_queue[0], "First ask");
+        let badges = format_operator_badges(2, 1, 2, true, false);
+        assert_eq!(
+            badges.as_deref(),
+            Some("[Attachments: 2] \u{00b7} [Steer: 1 pending] \u{00b7} [Queue: 2 paused]")
+        );
+        assert_eq!(format_operator_badges(0, 0, 0, false, false), None);
 
         let pastes_dir = root.join("pastes");
         let mut editor = LineEditor::new(Vec::new(), false)
