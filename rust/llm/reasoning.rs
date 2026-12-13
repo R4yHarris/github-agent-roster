@@ -13,6 +13,18 @@ pub fn docs_completion_cap(llm: &Value) -> u64 {
         .max(DOCS_COMPLETION_FLOOR)
 }
 
+pub fn is_deepseek_model(llm: &Value) -> bool {
+    let Some(model) = llm.get("model").filter(|value| **value != Value::Null) else {
+        return false;
+    };
+    let Ok(model) = domain::string(model) else {
+        return false;
+    };
+    String::from_utf16_lossy(&model.0)
+        .to_ascii_lowercase()
+        .contains("deepseek")
+}
+
 pub fn uses_deepseek_reasoning(llm: &Value) -> Result<bool, Error> {
     let Some(base) = llm.get("base_url").filter(|value| domain::truthy(value)) else {
         return Ok(false);

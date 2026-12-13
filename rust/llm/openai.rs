@@ -727,6 +727,14 @@ impl Chat {
                 fields.retain(|(k, _)| !ascii(&k.0, "reasoning_effort"));
             }
         }
+        if self.endpoint.contains("openrouter.ai") && is_text(body.get("reasoning_effort"), "none")
+        {
+            put(
+                &mut body,
+                "reasoning",
+                Value::object(vec![("enabled", Value::Boolean(false))]),
+            )?;
+        }
         let effective_effort = body
             .get("reasoning_effort")
             .filter(|value| **value != Value::Null)

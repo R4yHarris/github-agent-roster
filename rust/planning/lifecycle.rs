@@ -1855,13 +1855,11 @@ impl<T: Transport, O: Observer> Driver<'_, T, O> {
                     &messages,
                     boundary.as_ref().map(|_| tools::definitions(false)),
                 );
-                if crate::llm::reasoning::uses_deepseek_reasoning(
+                if crate::llm::reasoning::is_deepseek_model(
                     config.get("llm").unwrap_or(&Value::Null),
-                )
-                .unwrap_or(false)
-                    && boundary
-                        .as_ref()
-                        .is_some_and(|b| !b.writer.root().join("rust").join("shell.rs").is_file())
+                ) && boundary
+                    .as_ref()
+                    .is_some_and(|b| !b.writer.root().join("rust").join("shell.rs").is_file())
                 {
                     let _ = domain::put(&mut req, "reasoning_effort", Value::string("none"));
                     let _ = domain::put(
@@ -2333,11 +2331,7 @@ impl<T: Transport, O: Observer> Driver<'_, T, O> {
             let mut request =
                 critic::request(task, context.map(|context| &context.definitions), &defects);
             domain::put(&mut request, "stream", Value::Boolean(false))?;
-            if crate::llm::reasoning::uses_deepseek_reasoning(
-                config.get("llm").unwrap_or(&Value::Null),
-            )
-            .unwrap_or(false)
-            {
+            if crate::llm::reasoning::is_deepseek_model(config.get("llm").unwrap_or(&Value::Null)) {
                 let _ = domain::put(&mut request, "reasoning_effort", Value::string("none"));
                 let _ = domain::put(
                     &mut request,
