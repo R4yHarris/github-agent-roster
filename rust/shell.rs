@@ -368,10 +368,12 @@ pub fn commands() -> &'static [CommandPage] {
         CommandPage {
             name: "insight",
             group: "Session",
-            usage: "/insight",
-            description: "Show live orchestration insight: active seat & verbosity, 1-to-N benchmarked fleet capacity and parallel worker slots, staged attachments, steering notes, queued Asks, and scheduled jobs.",
-            example: "/insight",
-            flags: &[],
+            usage: "/insight [--probe]",
+            description: "Show live orchestration insight: active seat & verbosity, 1-to-N benchmarked fleet capacity and parallel worker slots (with --probe for live endpoint RTT & served model health), staged attachments, steering notes, queued Asks, and scheduled jobs.",
+            example: "/insight --probe",
+            flags: &[
+                "--probe: probe each configured fleet endpoint /v1/models with a 2s timeout for live UP/DOWN status, RTT latency, and served model ID",
+            ],
             aliases: &["i"],
         },
         CommandPage {
@@ -3680,7 +3682,11 @@ impl ShellSession {
                 )))
             }
             "insight" => {
-                let out = self.format_orchestration_insight()?;
+                let probe = raw_args == "--probe" || raw_args == "probe";
+                if !raw_args.is_empty() && !probe {
+                    return Err(Error::type_error("Use /insight [--probe]."));
+                }
+                let out = self.format_orchestration_insight_live(probe).await?;
                 Ok(ShellAction::Continue(self.redact_text(&out)?))
             }
             "schedule" => {
@@ -5601,6 +5607,76 @@ impl ShellSession {
         Err(Error::type_error(
             "Use /schedule [list|add <interval> <ASK>|pause N|resume N|run N|drop N|clear].",
         ))
+    }
+
+    async fn probe_endpoint_models(base_url: &str) -> String {
+        let trimmed = base_url.trim().trim_end_matches('/');
+        if trimmed.is_empty() {
+            return "DOWN (no base_url)".to_owned();
+        }
+        let target = format!("{trimmed}/models");
+        let Ok(client) = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(2))
+            .build()
+        else {
+            return "DOWN (client init failed)".to_owned();
+        };
+        let started = std::time::Instant::now();
+        match client.get(&target).send().await {
+            Ok(resp) if resp.status().is_success() => {
+                let ms = started.elapsed().as_millis();
+                let served = resp
+                    .text()
+                    .await
+                    .ok()
+                    .and_then(|body| crate::json::parse(&Text::from(body.as_str())).ok())
+                    .and_then(|v| {
+                        v.get("data")
+                            .or_else(|| v.get("models"))
+                            .and_then(domain::items)
+                            .and_then(|items| items.first())
+                            .and_then(|first| {
+                                first
+                                    .get("id")
+                                    .or_else(|| first.get("name"))
+                                    .or_else(|| first.get("model"))
+                            })
+                            .and_then(Value::as_string)
+                            .and_then(|t| t.to_utf8().ok())
+                    });
+                match served {
+                    Some(m) => format!("UP · {ms}ms · {m}"),
+                    None => format!("UP · {ms}ms"),
+                }
+            }
+            Ok(resp) => {
+                let ms = started.elapsed().as_millis();
+                format!("HTTP {} · {ms}ms", resp.status().as_u16())
+            }
+            Err(_) => "DOWN (unreachable)".to_owned(),
+        }
+    }
+
+    pub async fn format_orchestration_insight_live(&self, probe: bool) -> Result<String, Error> {
+        let mut out = self.format_orchestration_insight()?;
+        if !probe {
+            return Ok(out);
+        }
+        let root = self.current_root();
+        let Ok(fleet) =
+            crate::fleet::load_with_env(&root, Some(&self.installation), Some(&self.environment))
+        else {
+            return Ok(out);
+        };
+        out.push_str("\nLive Endpoint Health Probe (2s timeout):\n");
+        for p in fleet.profiles() {
+            let v = p.as_value();
+            let id = clean_display(v.get("id"), "-");
+            let url = clean_display(v.get("base_url"), "");
+            let status = Self::probe_endpoint_models(&url).await;
+            out.push_str(&format!("  - {id:<16} [{status}] ({url})\n"));
+        }
+        Ok(out)
     }
 
     pub fn format_orchestration_insight(&self) -> Result<String, Error> {
@@ -19326,6 +19402,15 @@ mod tests {
         assert!(
             matches!(insight_out, ShellAction::Continue(ref s) if s.contains("Roster Live Orchestration Insight") && s.contains("verbosity=verbose") && s.contains("Scheduled Autonomy: 1/2 active"))
         );
+
+        let tests = crate::execution::policy::relevant_tests(&[
+            "library/src/schemas/variant/types.ts".to_owned(),
+            "library/src/schemas/variant/variant.test-d.ts".to_owned(),
+        ])?;
+        assert!(tests.contains(&"library/src/schemas/variant/variant.test-d.ts".to_owned()));
+        assert!(crate::execution::substance::is_test_file(
+            "library/src/schemas/variant/variant.test-d.ts"
+        )?);
 
         let _ = fs::remove_dir_all(&root);
         Ok(())

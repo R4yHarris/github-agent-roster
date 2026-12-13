@@ -599,6 +599,13 @@ pub async fn run(
     let mut targets = Vec::new();
     let mut reasons = Vec::new();
     for file in files {
+        if file.ends_with(".test-d.ts")
+            || file.ends_with(".spec-d.ts")
+            || file.ends_with(".test-d.mts")
+            || file.ends_with(".spec-d.mts")
+        {
+            continue;
+        }
         if !(substance::is_test_file(file)? || file.ends_with(".rs"))
             || crate::planning::forbidden_read(file)
             || (file.ends_with(".rs")

@@ -6164,6 +6164,45 @@ impl Boundary {
             args.push("--import".to_owned());
             args.push(hook_spec.clone());
         }
+        if !tests.is_empty()
+            && tests.iter().all(|f| {
+                f.ends_with(".test-d.ts")
+                    || f.ends_with(".spec-d.ts")
+                    || f.ends_with(".test-d.mts")
+                    || f.ends_with(".spec-d.mts")
+            })
+            && let Some(vitest) = self.find_local_vitest()
+        {
+            let mut vargs = vec![
+                vitest.display().to_string(),
+                "typecheck".to_owned(),
+                "--run".to_owned(),
+                "--no-file-parallelism".to_owned(),
+            ];
+            if let Some(f) = filter {
+                vargs.push("-t".to_owned());
+                vargs.push(f.to_owned());
+            }
+            vargs.extend(tests.iter().cloned());
+            let mut venv = environment.clone();
+            if let Some(nm_dir) = vitest.parent().and_then(Path::parent) {
+                venv.insert("NODE_PATH".to_owned(), nm_dir.display().to_string());
+            }
+            result.full_equivalent = filter.is_none();
+            result
+                .commands
+                .push(format!("vitest typecheck --run {}", tests.join(" ")));
+            result.output = self
+                .process(
+                    &run_node,
+                    &vargs,
+                    &venv,
+                    policy::FULL_TEST_TIMEOUT_MS,
+                    4 * 1024 * 1024,
+                )
+                .await?;
+            return Ok(result);
+        }
         args.extend([
             "--test".to_owned(),
             "--test-concurrency".to_owned(),

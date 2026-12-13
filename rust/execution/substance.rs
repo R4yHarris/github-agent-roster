@@ -195,7 +195,7 @@ fn code_slice(source: &str, start: usize, end: usize) -> &str {
 pub fn is_test_file(file: &str) -> Result<bool, Error> {
     let normalized = file.replace('\\', "/");
     Ok(regex(
-        r"\.(test|spec)\.[cm]?[jt]s$|(^|/)(tests?|__tests__)/.+\.[cm]?[jt]s$|(^|/)tests/.+\.rs$|(_test|_tests|tests)\.rs$",
+        r"\.(test|spec)(?:-d)?\.[cm]?[jt]s$|(^|/)(tests?|__tests__)/.+\.[cm]?[jt]s$|(^|/)tests/.+\.rs$|(_test|_tests|tests)\.rs$",
     )?
     .is_match(&normalized))
 }
