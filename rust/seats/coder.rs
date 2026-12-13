@@ -545,7 +545,10 @@ pub(crate) fn classify_infrastructure_failure(output: &str) -> Option<&'static s
         return Some("Maven plugin/dependency resolution");
     }
     if output.contains("ModuleNotFoundError: No module named") {
-        return Some("missing Python module");
+        let suite_ran = output.contains(" passed") || output.contains("Ran ");
+        if output.contains("No module named 'pytest'") || !suite_ran {
+            return Some("missing Python module");
+        }
     }
     if output.contains("ERR_MODULE_NOT_FOUND") && output.contains("Cannot find package") {
         return Some("missing Node package");
@@ -1554,6 +1557,8 @@ impl<T: Transport, O: Observer> Driver<'_, T, O> {
         progress.stages.push("tool_loop".to_owned());
         let mut wrote_in_this_attempt = false;
         let mut force_checklist_tool = false;
+        let mut length_turn_recoveries = 0_u32;
+        let mut suppress_thinking_next = false;
         for _ in 0..turns {
             self.check(boundary)?;
             pack.require_current(boundary)?;
@@ -2065,7 +2070,18 @@ impl<T: Transport, O: Observer> Driver<'_, T, O> {
                         || (effective_names.len() == 1 && effective_names[0] == "update_checklist");
                     force_checklist_tool = false;
                     apply_checklist_tool_choice(&mut req, &effective_names, enforce_checklist);
-                    if crate::llm::reasoning::is_deepseek_model(
+                    if suppress_thinking_next {
+                        suppress_thinking_next = false;
+                        let _ = domain::put(&mut req, "reasoning_effort", Value::string("none"));
+                        let _ = domain::put(
+                            &mut req,
+                            "chat_template_kwargs",
+                            Value::object(vec![
+                                ("thinking", Value::Boolean(false)),
+                                ("enable_thinking", Value::Boolean(false)),
+                            ]),
+                        );
+                    } else if crate::llm::reasoning::is_deepseek_model(
                         config.as_value().get("llm").unwrap_or(&Value::Null),
                     ) && !boundary.root().join("rust").join("shell.rs").is_file()
                     {
@@ -2081,6 +2097,22 @@ impl<T: Transport, O: Observer> Driver<'_, T, O> {
                         .await
                     {
                         Ok(completion) => completion,
+                        Err(error)
+                            if error.code == Some("ROSTER_LLM_FINISH_REASON")
+                                && error.message.contains("finish reason: length")
+                                && length_turn_recoveries < 2 =>
+                        {
+                            length_turn_recoveries += 1;
+                            suppress_thinking_next = true;
+                            compact_superseded_outputs_if_needed(&mut messages, 16_000);
+                            messages.push(message(
+                                "user",
+                                Text::from(
+                                    "Your previous response hit the output token cap (finish_reason: length) and was truncated. Keep reasoning minimal (1-2 sentences) and emit ONE small surgical edit_file or run_test call instead of a large rewrite.",
+                                ),
+                            ));
+                            continue;
+                        }
                         Err(error) => {
                             attempt.failed_response(chat.last_response(), chat.last_usage())?;
                             return Err(error);

@@ -384,6 +384,7 @@ pub(crate) async fn run_one(
             .to_string_lossy()
             .into_owned(),
     );
+    let cargo_timeout_ms = approval.timeout_ms.unwrap_or(90_000);
     let stem = target
         .file
         .strip_prefix("tests/")
@@ -410,7 +411,7 @@ pub(crate) async fn run_one(
             &cargo.executable,
             &args,
             &env,
-            approval.timeout(),
+            cargo_timeout_ms,
             evidence::MAX_DIFF_BYTES,
         )
         .await;
@@ -435,7 +436,7 @@ pub(crate) async fn run_one(
                 &cargo.executable,
                 &fallback_args,
                 &env,
-                approval.timeout(),
+                cargo_timeout_ms,
                 evidence::MAX_DIFF_BYTES,
             )
             .await;

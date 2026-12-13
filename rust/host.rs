@@ -260,6 +260,33 @@ pub fn invocation_host(
             }
         }
     }
+    if !cargo_environment.contains_key("CARGO_HOME")
+        || !cargo_environment.contains_key("RUSTUP_HOME")
+    {
+        if let Some(home_dir) = config::environment_value(environment, "HOME")?
+            .or(config::environment_value(environment, "USERPROFILE")?)
+            .map(crate::text::Text::to_utf8)
+            .transpose()?
+        {
+            let home_path = Path::new(&home_dir);
+            if !cargo_environment.contains_key("CARGO_HOME") {
+                let default_cargo = home_path.join(".cargo");
+                if default_cargo.is_dir() {
+                    cargo_environment
+                        .insert("CARGO_HOME".to_owned(), default_cargo.display().to_string());
+                }
+            }
+            if !cargo_environment.contains_key("RUSTUP_HOME") {
+                let default_rustup = home_path.join(".rustup");
+                if default_rustup.is_dir() {
+                    cargo_environment.insert(
+                        "RUSTUP_HOME".to_owned(),
+                        default_rustup.display().to_string(),
+                    );
+                }
+            }
+        }
+    }
     let host = tools::Host {
         git: git.path().to_path_buf(),
         node20: node.as_ref().map(|image| image.path().to_path_buf()),
