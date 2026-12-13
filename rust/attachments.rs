@@ -271,6 +271,7 @@ pub fn resolve_attachment_candidate(raw: &str, cwd: &Path, env: &Value) -> Optio
 
 fn starts_like_file_drop(input: &str) -> bool {
     let trimmed = input.trim();
+    let trimmed = trimmed.strip_prefix("& ").map_or(trimmed, str::trim_start);
     if trimmed.is_empty() {
         return false;
     }
@@ -308,7 +309,10 @@ fn starts_like_file_drop(input: &str) -> bool {
 }
 
 pub fn detect_file_drop(user_input: &str, cwd: &Path, env: &Value) -> Option<FileDropMatch> {
-    let stripped = user_input.trim();
+    let raw_trimmed = user_input.trim();
+    let stripped = raw_trimmed
+        .strip_prefix("& ")
+        .map_or(raw_trimmed, str::trim_start);
     if !starts_like_file_drop(stripped) {
         return None;
     }
@@ -364,6 +368,19 @@ pub fn detect_file_drop(user_input: &str, cwd: &Path, env: &Value) -> Option<Fil
         }
     }
     None
+}
+
+pub fn detect_file_drops(user_input: &str, cwd: &Path, env: &Value) -> Vec<FileDropMatch> {
+    let mut matches = Vec::new();
+    let mut remaining = user_input.trim().to_owned();
+    while matches.len() < 16 && !remaining.is_empty() {
+        let Some(hit) = detect_file_drop(&remaining, cwd, env) else {
+            break;
+        };
+        remaining = hit.remainder.clone();
+        matches.push(hit);
+    }
+    matches
 }
 
 pub fn build_session_attachment(id: usize, path: &Path) -> Result<SessionAttachment, Error> {

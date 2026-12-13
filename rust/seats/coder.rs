@@ -6,6 +6,41 @@ use crate::execution::{backend, context, continuity, finalization, self_review};
 use crate::llm::builtin::Options as ChatOptions;
 use crate::planning::estimate;
 
+pub type SteeringInbox = std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<String>>>;
+
+pub fn new_steering_inbox() -> SteeringInbox {
+    std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()))
+}
+
+pub(crate) fn drain_steering_notes(
+    inbox: &Option<SteeringInbox>,
+    redaction: &crate::state::redaction::Config,
+) -> Vec<Text> {
+    let Some(inbox) = inbox else {
+        return Vec::new();
+    };
+    let raw_notes = match inbox.lock() {
+        Ok(mut guard) => guard.drain(..).collect::<Vec<_>>(),
+        Err(poisoned) => poisoned.into_inner().drain(..).collect::<Vec<_>>(),
+    };
+    raw_notes
+        .into_iter()
+        .filter_map(|raw| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let capped: String = trimmed.chars().take(2048).collect();
+            let redacted = crate::planning::memory::redact(&Text::from(capped.as_str()), redaction);
+            let safe = redacted.to_utf8().ok()?;
+            let note = format!(
+                "[Human Steering Note — guidance only; Allowed Files and TASK.md remain unchanged]: {safe}"
+            );
+            Some(Text::from(note.as_str()))
+        })
+        .collect()
+}
+
 #[derive(Default)]
 pub struct Options<'a> {
     pub approval: Option<backend::Approval>,
@@ -18,6 +53,7 @@ pub struct Options<'a> {
     pub continuation: Option<&'a Text>,
     pub recording: Recording<'a>,
     pub elapsed_ms: u64,
+    pub steering_inbox: Option<SteeringInbox>,
 }
 
 pub struct CoderResult {
@@ -1567,6 +1603,9 @@ impl<T: Transport, O: Observer> Driver<'_, T, O> {
                 .as_ref()
                 .ok_or_else(|| execution::denied("Current coder context artifact is missing"))?
                 .require_current(boundary, false)?;
+            for steer_note in drain_steering_notes(&options.steering_inbox, boundary.redaction()) {
+                messages.push(message("user", steer_note));
+            }
             compact_superseded_outputs_if_needed(&mut messages, 48_000);
             compact_transcript(&mut messages, context_budget);
             let elapsed_total_ms =

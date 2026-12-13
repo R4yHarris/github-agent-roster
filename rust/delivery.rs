@@ -940,12 +940,23 @@ impl<T: Transport, O: Observer> Driver<'_, T, O> {
         token: CancellationToken,
         ownership: &'a mut Ownership,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Outcome, Error>> + 'a>> {
-        Box::pin(self.run_local_inner(options, token, ownership))
+        Box::pin(self.run_local_inner(options, None, token, ownership))
+    }
+
+    pub fn run_local_with_steering<'a>(
+        &'a mut self,
+        options: Options<'a>,
+        steering_inbox: Option<crate::seats::coder::SteeringInbox>,
+        token: CancellationToken,
+        ownership: &'a mut Ownership,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Outcome, Error>> + 'a>> {
+        Box::pin(self.run_local_inner(options, steering_inbox, token, ownership))
     }
 
     async fn run_local_inner(
         &mut self,
         options: Options<'_>,
+        steering_inbox: Option<crate::seats::coder::SteeringInbox>,
         token: CancellationToken,
         ownership: &mut Ownership,
     ) -> Result<Outcome, Error> {
@@ -967,7 +978,9 @@ impl<T: Transport, O: Observer> Driver<'_, T, O> {
             credentials: self.credentials,
             admission: self.admission,
         };
-        let result = Box::pin(driver.run_local_owned(options, token, ownership, &budget)).await;
+        let result =
+            Box::pin(driver.run_local_owned(options, steering_inbox, token, ownership, &budget))
+                .await;
         let root = ownership.root().map(Path::to_path_buf);
         locks::finish(result, ownership.close().await).map_err(|error| {
             if let Some(root) = root {
@@ -983,6 +996,7 @@ impl<T: Transport, O: Observer> Driver<'_, T, O> {
     async fn run_local_owned(
         &mut self,
         mut options: Options<'_>,
+        steering_inbox: Option<crate::seats::coder::SteeringInbox>,
         token: CancellationToken,
         ownership: &mut Ownership,
         budget: &continuation::Budget,
@@ -1212,6 +1226,7 @@ impl<T: Transport, O: Observer> Driver<'_, T, O> {
         preparation_scope.finish(None);
         let mut result = Box::pin(self.run_prepared(
             &options,
+            steering_inbox,
             git,
             ownership.preparation.lease_slot()?,
             &mut ownership.boundary,
@@ -1251,6 +1266,7 @@ impl<T: Transport, O: Observer> Driver<'_, T, O> {
     fn run_prepared<'a>(
         &'a mut self,
         options: &'a Options<'_>,
+        steering_inbox: Option<crate::seats::coder::SteeringInbox>,
         git: &'a start::Git,
         lease: &'a mut Option<backend::RootLease>,
         boundary_slot: &'a mut Option<tools::Boundary>,
@@ -1266,6 +1282,7 @@ impl<T: Transport, O: Observer> Driver<'_, T, O> {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Outcome, Error>> + 'a>> {
         Box::pin(self.run_prepared_inner(
             options,
+            steering_inbox,
             git,
             lease,
             boundary_slot,
@@ -1285,6 +1302,7 @@ impl<T: Transport, O: Observer> Driver<'_, T, O> {
     async fn run_prepared_inner(
         &mut self,
         options: &Options<'_>,
+        steering_inbox: Option<crate::seats::coder::SteeringInbox>,
         git: &start::Git,
         lease: &mut Option<backend::RootLease>,
         boundary_slot: &mut Option<tools::Boundary>,
@@ -1628,6 +1646,7 @@ impl<T: Transport, O: Observer> Driver<'_, T, O> {
                         capsule: capsule.as_ref(),
                         continuation: guidance.as_ref(),
                         elapsed_ms: u64::from(budget.elapsed_ms().unwrap_or(0)),
+                        steering_inbox: steering_inbox.clone(),
                         ..coder::Options::default()
                     },
                 )).await;
