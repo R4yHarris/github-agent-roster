@@ -2195,6 +2195,12 @@ fn infrastructure_failure_classifier_and_diagnostic_extractor_separate_env_error
     let excerpt = coder::extract_diagnostic_excerpt(&noisy);
     assert!(excerpt.contains("error[E0308]: mismatched types"));
     assert!(excerpt.contains("test result: FAILED"));
+
+    let mut detector = coder::ToolLoopDetector::default();
+    assert!(!detector.record(0, "search_text", r#"{"query":"foo"}"#));
+    assert!(!detector.record(0, "search_text", r#"{"query":"foo"}"#));
+    assert!(detector.record(0, "search_text", r#"{"query":"foo"}"#));
+    assert!(!detector.record(1, "search_text", r#"{"query":"foo"}"#));
 }
 
 #[test]
