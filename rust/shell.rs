@@ -368,13 +368,23 @@ pub fn commands() -> &'static [CommandPage] {
         CommandPage {
             name: "insight",
             group: "Session",
-            usage: "/insight [--probe]",
-            description: "Show live orchestration insight: active seat & verbosity, 1-to-N benchmarked fleet capacity and parallel worker slots (with --probe for live endpoint RTT & served model health), staged attachments, steering notes, queued Asks, and scheduled jobs.",
+            usage: "/insight [--probe|--route DIFF FILES]",
+            description: "Show live orchestration insight: active seat & verbosity, 1-to-N benchmarked fleet capacity and context-aware routing matrix (with --probe for live endpoint RTT & served model health, or --route DIFF FILES to query recommended hardware), staged attachments, steering notes, queued Asks, and scheduled jobs.",
             example: "/insight --probe",
             flags: &[
                 "--probe: probe each configured fleet endpoint /v1/models with a 2s timeout for live UP/DOWN status, RTT latency, and served model ID",
+                "--route DIFF FILES: recommend the optimal 1-to-N fleet endpoint for difficulty 1-5 and target file count (local hardware first)",
             ],
             aliases: &["i"],
+        },
+        CommandPage {
+            name: "autonomy",
+            group: "Ask",
+            usage: "/autonomy [on|off|status|tick]",
+            description: "Control deterministic continuous autonomy for scheduled jobs in .roster/schedules.json. on polls due jobs between idle prompts, tick enqueues any due jobs immediately without double-firing, off pauses polling.",
+            example: "/autonomy tick",
+            flags: &[],
+            aliases: &["auto"],
         },
         CommandPage {
             name: "schedule",
@@ -2827,6 +2837,78 @@ pub struct ScheduledJob {
     pub interval: String,
     pub ask: String,
     pub enabled: bool,
+    pub last_run_epoch: Option<u64>,
+}
+
+pub fn schedule_interval_seconds(interval: &str) -> u64 {
+    match interval.trim().to_ascii_lowercase().as_str() {
+        "hourly" => 3600,
+        "daily" | "weekdays" => 86_400,
+        "weekly" => 604_800,
+        _ => 3600,
+    }
+}
+
+pub fn recommend_fleet_profile_for_scope(
+    fleet: &crate::fleet::Fleet,
+    difficulty: u8,
+    file_count: usize,
+) -> Option<(String, String, u64, String)> {
+    let needs_large_context = difficulty >= 4 || file_count >= 5;
+    let min_ctx = if needs_large_context {
+        200_000_u64
+    } else {
+        32_768_u64
+    };
+    let mut ranked = Vec::new();
+    for p in fleet.profiles() {
+        let v = p.as_value();
+        let id = clean_display(v.get("id"), "-");
+        let model = clean_display(v.get("model"), "-");
+        let url = clean_display(v.get("base_url"), "");
+        let ctx = domain::safe_integer(v.get("context_max")).unwrap_or(0);
+        let is_local = url.contains("127.0.0.1") || url.contains("localhost");
+        let is_lan = url.contains("192.168.") || url.contains("10.");
+        let meets_ctx = ctx >= min_ctx;
+        let tier_rank: u8 = if needs_large_context {
+            if meets_ctx && is_lan {
+                0
+            } else if meets_ctx && is_local {
+                1
+            } else if meets_ctx {
+                2
+            } else if is_lan {
+                3
+            } else {
+                4
+            }
+        } else if meets_ctx && is_local {
+            0
+        } else if meets_ctx && is_lan {
+            1
+        } else if meets_ctx {
+            2
+        } else {
+            3
+        };
+        let reason = if needs_large_context {
+            format!(
+                "high-context route for difficulty {difficulty}, {file_count} file(s) (min {min_ctx} ctx)"
+            )
+        } else if is_local {
+            format!("local-first $0 route for difficulty {difficulty}, {file_count} file(s)")
+        } else if is_lan {
+            format!("LAN cluster $0 route for difficulty {difficulty}, {file_count} file(s)")
+        } else {
+            format!("routed endpoint for difficulty {difficulty}, {file_count} file(s)")
+        };
+        ranked.push((tier_rank, std::cmp::Reverse(ctx), id, model, ctx, reason));
+    }
+    ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    ranked
+        .into_iter()
+        .next()
+        .map(|(_, _, id, model, ctx, reason)| (id, model, ctx, reason))
 }
 
 pub fn validate_schedule_interval(raw: &str) -> Option<String> {
@@ -2898,6 +2980,7 @@ pub struct ShellSession {
     pub queue_paused: bool,
     pub verbosity: Verbosity,
     pub schedules: Vec<ScheduledJob>,
+    pub autonomy_enabled: bool,
 }
 
 impl ShellSession {
@@ -3025,6 +3108,7 @@ impl ShellSession {
                 Verbosity::Normal
             },
             schedules: Self::load_schedules_from_root(&history_root),
+            autonomy_enabled: false,
         })
     }
 
@@ -3682,11 +3766,43 @@ impl ShellSession {
                 )))
             }
             "insight" => {
+                if let Some(route_rest) = raw_args.strip_prefix("--route").map(str::trim) {
+                    let parts: Vec<&str> = route_rest.split_whitespace().collect();
+                    let (diff, files) = if parts.len() == 2
+                        && let (Ok(d), Ok(f)) = (parts[0].parse::<u8>(), parts[1].parse::<usize>())
+                        && (1..=5).contains(&d)
+                    {
+                        (d, f.max(1))
+                    } else {
+                        return Err(Error::type_error(
+                            "Use /insight --route <1-5> <FILE_COUNT>.",
+                        ));
+                    };
+                    let root = self.current_root();
+                    let fleet = crate::fleet::load_with_env(
+                        &root,
+                        Some(&self.installation),
+                        Some(&self.environment),
+                    )?;
+                    let out = match recommend_fleet_profile_for_scope(&fleet, diff, files) {
+                        Some((id, model, ctx, reason)) => format!(
+                            "Recommended 1-to-N Route: {id} (model={model}, ctx={ctx}) — {reason}\n"
+                        ),
+                        None => "No fleet profiles configured.\n".to_owned(),
+                    };
+                    return Ok(ShellAction::Continue(self.redact_text(&out)?));
+                }
                 let probe = raw_args == "--probe" || raw_args == "probe";
                 if !raw_args.is_empty() && !probe {
-                    return Err(Error::type_error("Use /insight [--probe]."));
+                    return Err(Error::type_error(
+                        "Use /insight [--probe|--route DIFF FILES].",
+                    ));
                 }
                 let out = self.format_orchestration_insight_live(probe).await?;
+                Ok(ShellAction::Continue(self.redact_text(&out)?))
+            }
+            "autonomy" => {
+                let out = self.handle_autonomy_command(raw_args)?;
                 Ok(ShellAction::Continue(self.redact_text(&out)?))
             }
             "schedule" => {
@@ -5439,12 +5555,14 @@ impl ShellSession {
                 .and_then(|t| t.to_utf8().ok())
                 .unwrap_or_default();
             let enabled = item.get("enabled").is_none_or(domain::truthy);
+            let last_run_epoch = domain::safe_integer(item.get("last_run_epoch"));
             if !interval.is_empty() && !ask.is_empty() {
                 jobs.push(ScheduledJob {
                     id: idx + 1,
                     interval,
                     ask,
                     enabled,
+                    last_run_epoch,
                 });
             }
         }
@@ -5465,6 +5583,11 @@ impl ShellSession {
                         ("interval", Value::string(&job.interval)),
                         ("ask", Value::string(&job.ask)),
                         ("enabled", Value::Boolean(job.enabled)),
+                        (
+                            "last_run_epoch",
+                            job.last_run_epoch
+                                .map_or(Value::Null, |ts| Value::Number(ts as f64)),
+                        ),
                     ])
                 })
                 .collect(),
@@ -5472,6 +5595,69 @@ impl ShellSession {
         let _ =
             files::atomic_write_file(&path, &Text::from(format!("{}\n", arr.pretty()).as_str()))?;
         Ok(())
+    }
+
+    pub fn enqueue_due_scheduled_jobs(&mut self, now_epoch: u64) -> Vec<String> {
+        let mut enqueued = Vec::new();
+        for job in &mut self.schedules {
+            if !job.enabled || self.ask_queue.len() >= 16 {
+                continue;
+            }
+            let due = match job.last_run_epoch {
+                None => true,
+                Some(last) => {
+                    now_epoch.saturating_sub(last) >= schedule_interval_seconds(&job.interval)
+                }
+            };
+            if due {
+                job.last_run_epoch = Some(now_epoch);
+                self.ask_queue.push(job.ask.clone());
+                enqueued.push(format!("#{} ({}): {}", job.id, job.interval, job.ask));
+            }
+        }
+        if !enqueued.is_empty() {
+            let _ = self.save_schedules();
+        }
+        enqueued
+    }
+
+    pub fn handle_autonomy_command(&mut self, raw_args: &str) -> Result<String, Error> {
+        let arg = raw_args.trim().to_ascii_lowercase();
+        match arg.as_str() {
+            "" | "status" => {
+                let active = self.schedules.iter().filter(|j| j.enabled).count();
+                let mode = if self.autonomy_enabled { "on" } else { "off" };
+                Ok(format!(
+                    "Continuous autonomy: {mode} | Active schedules: {active}/{} | Queued Asks: {}\nUse /autonomy on|off|tick.\n",
+                    self.schedules.len(),
+                    self.ask_queue.len()
+                ))
+            }
+            "on" => {
+                self.autonomy_enabled = true;
+                Ok("Continuous autonomy enabled (due scheduled jobs enqueue automatically between idle turns).\n".to_owned())
+            }
+            "off" => {
+                self.autonomy_enabled = false;
+                Ok("Continuous autonomy paused.\n".to_owned())
+            }
+            "tick" => {
+                let now_epoch = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs());
+                let fired = self.enqueue_due_scheduled_jobs(now_epoch);
+                if fired.is_empty() {
+                    Ok("Autonomy tick: no scheduled jobs due.\n".to_owned())
+                } else {
+                    Ok(format!(
+                        "Autonomy tick enqueued {} due job(s) into Ask queue:\n  - {}\n",
+                        fired.len(),
+                        fired.join("\n  - ")
+                    ))
+                }
+            }
+            _ => Err(Error::type_error("Use /autonomy [on|off|status|tick].")),
+        }
     }
 
     pub fn handle_schedule_command(&mut self, raw_args: &str) -> Result<String, Error> {
@@ -5540,6 +5726,7 @@ impl ShellSession {
                 interval: interval.clone(),
                 ask: ask.clone(),
                 enabled: true,
+                last_run_epoch: None,
             });
             let _ = self.save_schedules();
             return Ok(format!(
@@ -5727,6 +5914,16 @@ impl ShellSession {
                 };
                 out.push_str(&format!(
                     "  - {id:<16} model={pm:<26} hw={hw:<15} ctx={ctx:<8} slots={conc} ({route_hint})\n"
+                ));
+            }
+            if let Some((id, m, ctx, r)) = recommend_fleet_profile_for_scope(fleet, 2, 2) {
+                out.push_str(&format!(
+                    "  Auto-route (Diff 1-3, 1-4 files):  {id} ({m}, ctx={ctx}) — {r}\n"
+                ));
+            }
+            if let Some((id, m, ctx, r)) = recommend_fleet_profile_for_scope(fleet, 4, 8) {
+                out.push_str(&format!(
+                    "  Auto-route (Diff 4-5, 5+ files):   {id} ({m}, ctx={ctx}) — {r}\n"
                 ));
             }
         } else {
@@ -17664,6 +17861,23 @@ pub async fn start_repl(
 
     let mut current_prompt = String::from("roster> ");
     loop {
+        if session.autonomy_enabled {
+            let now_epoch = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            let fired = session.enqueue_due_scheduled_jobs(now_epoch);
+            if !fired.is_empty() {
+                let notice = format!(
+                    "[autonomy] Enqueued {} due scheduled job(s): {}\n",
+                    fired.len(),
+                    fired.join("; ")
+                );
+                let _ = stdout
+                    .write_all(notice.as_bytes())
+                    .and_then(|()| stdout.flush());
+                session.tray_visible = false;
+            }
+        }
         let cols = terminal_columns();
         if !session.tray_visible {
             let now_ms = std::time::SystemTime::now()
@@ -19411,6 +19625,54 @@ mod tests {
         assert!(crate::execution::substance::is_test_file(
             "library/src/schemas/variant/variant.test-d.ts"
         )?);
+
+        assert_eq!(canonical_command("auto"), "autonomy");
+        let auto_on = session.dispatch_line("/autonomy on").await?;
+        assert!(
+            matches!(auto_on, ShellAction::Continue(ref s) if s.contains("Continuous autonomy enabled"))
+        );
+        let tick1 = session.dispatch_line("/autonomy tick").await?;
+        assert!(
+            matches!(tick1, ShellAction::Continue(ref s) if s.contains("Autonomy tick enqueued 1 due job"))
+        );
+        let tick2 = session.dispatch_line("/autonomy tick").await?;
+        assert!(
+            matches!(tick2, ShellAction::Continue(ref s) if s.contains("no scheduled jobs due"))
+        );
+
+        let sample_fleet = crate::fleet::validate(&Value::object(vec![(
+            "profiles",
+            Value::Array(vec![
+                Value::object(vec![
+                    ("id", Value::string("rtx-3090-qwen4")),
+                    ("base_url", Value::string("http://127.0.0.1:8080/v1")),
+                    ("model", Value::string("qwen4-35b-a3b")),
+                    ("provider", Value::string("vllm")),
+                    ("context_max", Value::Number(65536.0)),
+                    ("concurrency", Value::Number(1.0)),
+                    ("hardware", Value::string("rtx-3090-24gb")),
+                    ("notes", Value::string("local rtx")),
+                ]),
+                Value::object(vec![
+                    ("id", Value::string("spark-dsv41")),
+                    ("base_url", Value::string("http://192.168.1.48:8000/v1")),
+                    ("model", Value::string("deepseek-v4.1-flash")),
+                    ("provider", Value::string("vllm")),
+                    ("context_max", Value::Number(1048576.0)),
+                    ("concurrency", Value::Number(1.0)),
+                    ("hardware", Value::string("dgx-spark-4n")),
+                    ("notes", Value::string("lan spark")),
+                ]),
+            ]),
+        )]))?;
+        assert_eq!(
+            recommend_fleet_profile_for_scope(&sample_fleet, 2, 2).map(|r| r.0),
+            Some("rtx-3090-qwen4".to_owned())
+        );
+        assert_eq!(
+            recommend_fleet_profile_for_scope(&sample_fleet, 4, 8).map(|r| r.0),
+            Some("spark-dsv41".to_owned())
+        );
 
         let _ = fs::remove_dir_all(&root);
         Ok(())
