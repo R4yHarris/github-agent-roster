@@ -404,7 +404,7 @@ pub(crate) async fn run_one(
         args.push(name.to_utf8()?);
     }
     args.push("--format=pretty".to_owned());
-    let run = owner
+    let mut run = owner
         .run(
             directory,
             &cargo.executable,
@@ -414,6 +414,32 @@ pub(crate) async fn run_one(
             evidence::MAX_DIFF_BYTES,
         )
         .await;
+    if let Ok(ref out) = run
+        && !out.success()
+        && String::from_utf8_lossy(&out.stderr).contains("no test target named")
+    {
+        let mut fallback_args = vec!["test".to_owned()];
+        if had_lock {
+            fallback_args.push("--locked".to_owned());
+        }
+        fallback_args.push("--offline".to_owned());
+        fallback_args.push("--tests".to_owned());
+        fallback_args.push("--".to_owned());
+        for name in &target.names {
+            fallback_args.push(name.to_utf8()?);
+        }
+        fallback_args.push("--format=pretty".to_owned());
+        run = owner
+            .run(
+                directory,
+                &cargo.executable,
+                &fallback_args,
+                &env,
+                approval.timeout(),
+                evidence::MAX_DIFF_BYTES,
+            )
+            .await;
+    }
     if !had_lock {
         let _ = fs::remove_file(directory.join("Cargo.lock"));
     }

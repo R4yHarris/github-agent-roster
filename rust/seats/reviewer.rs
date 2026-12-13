@@ -1597,10 +1597,9 @@ impl<T: Transport, O: Observer> Driver<'_, T, O> {
             ),
             message("user", audit_body),
         ];
-        let is_deepseek = crate::llm::reasoning::uses_deepseek_reasoning(
+        let is_deepseek = crate::llm::reasoning::is_deepseek_model(
             config.as_value().get("llm").unwrap_or(&Value::Null),
-        )
-        .unwrap_or(false);
+        );
         let apply_reviewer_json_guard = |mut req: Value| -> Value {
             if is_deepseek {
                 let _ = domain::put(&mut req, "reasoning_effort", Value::string("none"));

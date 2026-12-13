@@ -2065,11 +2065,9 @@ impl<T: Transport, O: Observer> Driver<'_, T, O> {
                         || (effective_names.len() == 1 && effective_names[0] == "update_checklist");
                     force_checklist_tool = false;
                     apply_checklist_tool_choice(&mut req, &effective_names, enforce_checklist);
-                    if crate::llm::reasoning::uses_deepseek_reasoning(
+                    if crate::llm::reasoning::is_deepseek_model(
                         config.as_value().get("llm").unwrap_or(&Value::Null),
-                    )
-                    .unwrap_or(false)
-                        && !boundary.root().join("rust").join("shell.rs").is_file()
+                    ) && !boundary.root().join("rust").join("shell.rs").is_file()
                     {
                         let _ = domain::put(&mut req, "reasoning_effort", Value::string("none"));
                         let _ = domain::put(
@@ -2569,11 +2567,9 @@ impl<T: Transport, O: Observer> Driver<'_, T, O> {
                     Handoff::Unavailable.error("Required self-review has no configured endpoint")
                 })?;
                 let mut sr_req = prepared.request();
-                if crate::llm::reasoning::uses_deepseek_reasoning(
+                if crate::llm::reasoning::is_deepseek_model(
                     config.as_value().get("llm").unwrap_or(&Value::Null),
-                )
-                .unwrap_or(false)
-                {
+                ) {
                     let _ = domain::put(&mut sr_req, "reasoning_effort", Value::string("none"));
                     let _ = domain::put(
                         &mut sr_req,
