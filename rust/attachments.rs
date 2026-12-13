@@ -62,6 +62,7 @@ pub struct FileDropMatch {
 pub enum ClipboardCapture {
     Image(PathBuf),
     File(PathBuf),
+    Files(Vec<PathBuf>),
     Text {
         path: PathBuf,
         content: String,
@@ -763,7 +764,9 @@ if ([System.Windows.Forms.Clipboard]::ContainsImage()) {
 if ([System.Windows.Forms.Clipboard]::ContainsFileDropList()) {
     $files = [System.Windows.Forms.Clipboard]::GetFileDropList()
     if ($files.Count -gt 0) {
-        Write-Output ("FILE_DROP:" + $files[0])
+        $joined = ($files | ForEach-Object { $_.ToString() }) -join "`n"
+        $bytes = [System.Text.Encoding]::UTF8.GetBytes($joined)
+        Write-Output ("FILE_DROPS_B64:" + [System.Convert]::ToBase64String($bytes))
         exit 0
     }
 }
@@ -787,6 +790,33 @@ Write-Output "EMPTY"
                     if let Ok(bytes) = BASE64_STANDARD.decode(b64.trim()) {
                         if !bytes.is_empty() && fs::write(&img_dest, &bytes).is_ok() {
                             return Ok(ClipboardCapture::Image(img_dest));
+                        }
+                    }
+                } else if let Some(b64) = line.strip_prefix("FILE_DROPS_B64:") {
+                    if let Ok(bytes) = BASE64_STANDARD.decode(b64.trim()) {
+                        if let Ok(joined) = String::from_utf8(bytes) {
+                            let paths: Vec<PathBuf> = joined
+                                .lines()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(|s| {
+                                    translate_cross_os_path(s)
+                                        .map(PathBuf::from)
+                                        .filter(|p| p.exists())
+                                        .unwrap_or_else(|| PathBuf::from(s))
+                                })
+                                .filter(|p| p.is_file() || p.is_dir())
+                                .collect();
+                            if paths.len() == 1 {
+                                let p = paths.into_iter().next().unwrap_or_default();
+                                if is_image_path(&p) {
+                                    return Ok(ClipboardCapture::Image(p));
+                                }
+                                return Ok(ClipboardCapture::File(p));
+                            }
+                            if paths.len() > 1 {
+                                return Ok(ClipboardCapture::Files(paths));
+                            }
                         }
                     }
                 } else if let Some(fpath) = line.strip_prefix("FILE_DROP:") {
