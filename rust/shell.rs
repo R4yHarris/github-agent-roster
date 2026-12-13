@@ -359,11 +359,11 @@ pub fn commands() -> &'static [CommandPage] {
         CommandPage {
             name: "paste",
             group: "Session",
-            usage: "/paste [list|clear|drop N|PATH]",
-            description: "Attach a clipboard image/text or local file path to the session, or list/clear active attachments.",
-            example: "/paste",
+            usage: "/paste [list|clear|drop N|PATH ...]",
+            description: "Attach a clipboard image/text or one or more local file paths (or drag-and-drop directly into the prompt), or list/clear active attachments.",
+            example: "/attach src/lib.rs tests/api.rs",
             flags: &[],
-            aliases: &[],
+            aliases: &["attach"],
         },
         CommandPage {
             name: "copy",
@@ -482,8 +482,8 @@ pub fn commands() -> &'static [CommandPage] {
         CommandPage {
             name: "steer",
             group: "Ask",
-            usage: "/steer TEXT",
-            description: "Interrupt the drafting coder model call and send queued text plus this instruction next. It cannot widen Allowed Files or edit TASK.md; Ctrl+C cancels without steering. A bare line during a drafting coder seat is the same action.",
+            usage: "/steer [TEXT|list|clear]",
+            description: "Add a live steering note for the active or next coder turn without widening Allowed Files or editing TASK.md. Type /steer TEXT or a bare line while running; Ctrl+C cancels without steering.",
             example: "/steer Keep the public API unchanged.",
             flags: &[],
             aliases: &[],
@@ -491,8 +491,8 @@ pub fn commands() -> &'static [CommandPage] {
         CommandPage {
             name: "queue",
             group: "Ask",
-            usage: "/queue [TEXT|list|drop N|clear]",
-            description: "Queue an Ask while a seat is running. list shows the queue, drop N removes one, clear removes all. A bare line while a seat is running queues an Ask unless the coder is waiting for steering. /q remains quit.",
+            usage: "/queue [TEXT|list|drop N|move FROM TO|pause|resume|run|clear]",
+            description: "Queue up to 16 Asks FIFO (even while a seat is running). Supports reorder (move), pause/resume auto-drain, immediate run, drop N, and clear. /q remains quit.",
             example: "/queue Add a Status section to README.md.",
             flags: &[],
             aliases: &["qs"],
@@ -2769,6 +2769,8 @@ pub struct ShellSession {
     pub last_route_summary: Option<String>,
     pub attachments: Vec<crate::attachments::SessionAttachment>,
     pub paste_counter: usize,
+    pub steering_inbox: crate::seats::coder::SteeringInbox,
+    pub queue_paused: bool,
 }
 
 impl ShellSession {
@@ -2888,6 +2890,8 @@ impl ShellSession {
             last_route_summary: None,
             attachments: Vec::new(),
             paste_counter: 0,
+            steering_inbox: crate::seats::coder::new_steering_inbox(),
+            queue_paused: false,
         })
     }
 
@@ -3395,37 +3399,54 @@ impl ShellSession {
             let out = self.execute_bang_shell_command(effective_cmd)?;
             return Ok(ShellAction::Continue(out));
         }
-        if let Some(drop_match) =
-            crate::attachments::detect_file_drop(text, &self.cwd, &self.environment)
-        {
-            let next_id = self.attachments.len() + 1;
-            let mut att = crate::attachments::build_session_attachment(next_id, &drop_match.path)?;
-            if let Some(ref excerpt) = att.text_excerpt {
-                if let Ok(redacted) = self.redact_text(excerpt) {
-                    att.text_excerpt = Some(redacted);
+        let dropped = crate::attachments::detect_file_drops(text, &self.cwd, &self.environment);
+        if !dropped.is_empty() {
+            let mut badges = Vec::new();
+            let mut summary_lines = Vec::new();
+            let trailing_prompt = dropped
+                .last()
+                .map(|m| m.remainder.clone())
+                .unwrap_or_default();
+            for drop_match in dropped {
+                let next_id = self.attachments.len() + 1;
+                let mut att =
+                    crate::attachments::build_session_attachment(next_id, &drop_match.path)?;
+                if let Some(ref excerpt) = att.text_excerpt {
+                    if let Ok(redacted) = self.redact_text(excerpt) {
+                        att.text_excerpt = Some(redacted);
+                    }
                 }
+                let badge = crate::attachments::format_attachment_badge(&att);
+                let name = att.name.clone();
+                let path_str = att.path.display().to_string();
+                self.attachments.push(att);
+                if self.live_output && !trailing_prompt.is_empty() {
+                    use std::io::Write;
+                    let _ = writeln!(std::io::stdout(), "{badge}");
+                    let _ = std::io::stdout().flush();
+                }
+                badges.push(badge);
+                summary_lines.push(format!(
+                    "Attached #{next_id}: {name} ({path_str}). Reference it as #{next_id} or by filename in any subsequent prompt."
+                ));
             }
-            let badge = crate::attachments::format_attachment_badge(&att);
-            let name = att.name.clone();
-            let path_str = att.path.display().to_string();
-            self.attachments.push(att);
-            if drop_match.remainder.is_empty() {
-                return Ok(ShellAction::Continue(format!(
-                    "{badge}\nAttached #{next_id}: {name} ({path_str}). Reference it as #{next_id} or by filename in any subsequent prompt.\n"
-                )));
+            if trailing_prompt.is_empty() {
+                let mut out = badges.join("\n");
+                out.push('\n');
+                out.push_str(&summary_lines.join("\n"));
+                out.push('\n');
+                return Ok(ShellAction::Continue(out));
             }
-            if self.live_output {
-                use std::io::Write;
-                let _ = writeln!(std::io::stdout(), "{badge}");
-                let _ = std::io::stdout().flush();
-            }
-            let follow = Box::pin(self.dispatch_line(&drop_match.remainder)).await?;
+            let follow = Box::pin(self.dispatch_line(&trailing_prompt)).await?;
             return match follow {
                 ShellAction::Continue(out) => {
                     if self.live_output {
                         Ok(ShellAction::Continue(out))
                     } else {
-                        Ok(ShellAction::Continue(format!("{badge}\n{out}")))
+                        Ok(ShellAction::Continue(format!(
+                            "{}\n{out}",
+                            badges.join("\n")
+                        )))
                     }
                 }
                 other => Ok(other),
@@ -4318,7 +4339,11 @@ impl ShellSession {
                     if self.ask_queue.is_empty() {
                         return Ok(ShellAction::Continue("No Asks queued.\n".to_owned()));
                     }
-                    let mut out = String::new();
+                    let mut out = if self.queue_paused {
+                        String::from("[Queue paused — use /queue resume or /queue run]\n")
+                    } else {
+                        String::new()
+                    };
                     for (idx, ask) in self.ask_queue.iter().enumerate() {
                         out.push_str(&format!("{}. {ask}\n", idx + 1));
                     }
@@ -4328,9 +4353,53 @@ impl ShellSession {
                     self.ask_queue.clear();
                     return Ok(ShellAction::Continue("Ask queue cleared.\n".to_owned()));
                 }
+                if raw_args == "pause" {
+                    self.queue_paused = true;
+                    return Ok(ShellAction::Continue(format!(
+                        "Ask queue paused ({} pending). Use /queue resume or /queue run.\n",
+                        self.ask_queue.len()
+                    )));
+                }
+                if raw_args == "resume" {
+                    self.queue_paused = false;
+                    return Ok(ShellAction::Continue(format!(
+                        "Ask queue resumed ({} pending).\n",
+                        self.ask_queue.len()
+                    )));
+                }
+                if raw_args == "run" {
+                    if self.ask_queue.is_empty() {
+                        return Ok(ShellAction::Continue("No Asks queued.\n".to_owned()));
+                    }
+                    let next = self.ask_queue.remove(0);
+                    let out = self.run_ask_text(&next).await?;
+                    return Ok(ShellAction::Continue(format!(
+                        "Starting queued Ask: {next}\n{out}"
+                    )));
+                }
+                if let Some(move_args) = raw_args.strip_prefix("move ").map(str::trim) {
+                    let parts: Vec<&str> = move_args.split_whitespace().collect();
+                    if parts.len() == 2
+                        && let (Ok(from), Ok(to)) =
+                            (parts[0].parse::<usize>(), parts[1].parse::<usize>())
+                        && from >= 1
+                        && to >= 1
+                        && from <= self.ask_queue.len()
+                        && to <= self.ask_queue.len()
+                    {
+                        let item = self.ask_queue.remove(from - 1);
+                        self.ask_queue.insert(to - 1, item.clone());
+                        return Ok(ShellAction::Continue(format!(
+                            "Moved queued Ask {from} -> {to}: {item}\n"
+                        )));
+                    }
+                    return Err(Error::type_error(
+                        "Use /queue move FROM TO with valid queue positions. Use /queue list.",
+                    ));
+                }
                 if let Some(num_str) = raw_args.strip_prefix("drop ").map(str::trim) {
                     if let Ok(idx) = num_str.parse::<usize>() {
-                        if (1..=8).contains(&idx) {
+                        if (1..=16).contains(&idx) {
                             if idx > self.ask_queue.len() {
                                 return Err(Error::type_error(
                                     "No queued Ask at that number. Use /queue list.",
@@ -4348,9 +4417,9 @@ impl ShellSession {
                         "Queued Ask is empty, longer than 4096 characters, or contains secret material.",
                     ));
                 }
-                if self.ask_queue.len() >= 8 {
+                if self.ask_queue.len() >= 16 {
                     return Err(Error::type_error(
-                        "Ask queue is full (8). Use /queue drop N or /queue clear.",
+                        "Ask queue is full (16). Use /queue drop N or /queue clear.",
                     ));
                 }
                 self.ask_queue.push(raw_args.to_owned());
@@ -4771,13 +4840,66 @@ impl ShellSession {
                 "One seat at a time. Worktrees are isolated.",
             )),
             "steer" => {
-                if raw_args.is_empty() {
-                    return Err(Error::type_error("Use /steer TEXT."));
+                let arg = raw_args.trim();
+                if arg.is_empty() {
+                    return Err(Error::type_error(
+                        "Use /steer TEXT, /steer list, or /steer clear.",
+                    ));
                 }
-                Err(Error::new(
-                    "Error",
-                    "Steering requires a drafting coder model call; it cannot change planner or reviewer scope.",
-                ))
+                if arg == "list" {
+                    let notes = match self.steering_inbox.lock() {
+                        Ok(guard) => guard.iter().cloned().collect::<Vec<_>>(),
+                        Err(poisoned) => poisoned.into_inner().iter().cloned().collect::<Vec<_>>(),
+                    };
+                    if notes.is_empty() {
+                        return Ok(ShellAction::Continue(
+                            "No pending steering notes.\n".to_owned(),
+                        ));
+                    }
+                    let mut out = String::new();
+                    for (idx, note) in notes.iter().enumerate() {
+                        out.push_str(&format!("{}. {note}\n", idx + 1));
+                    }
+                    return Ok(ShellAction::Continue(out));
+                }
+                if arg == "clear" {
+                    let cleared = match self.steering_inbox.lock() {
+                        Ok(mut guard) => {
+                            let n = guard.len();
+                            guard.clear();
+                            n
+                        }
+                        Err(poisoned) => {
+                            let mut guard = poisoned.into_inner();
+                            let n = guard.len();
+                            guard.clear();
+                            n
+                        }
+                    };
+                    return Ok(ShellAction::Continue(format!(
+                        "Cleared {cleared} pending steering note(s).\n"
+                    )));
+                }
+                if arg.len() > 2048 || self.redact_text(arg)? != arg {
+                    return Err(Error::type_error(
+                        "Steering note is longer than 2048 characters or contains secret material.",
+                    ));
+                }
+                let count = match self.steering_inbox.lock() {
+                    Ok(mut guard) => {
+                        guard.push_back(arg.to_owned());
+                        guard.len()
+                    }
+                    Err(poisoned) => {
+                        let mut guard = poisoned.into_inner();
+                        guard.push_back(arg.to_owned());
+                        guard.len()
+                    }
+                };
+                let preview: String = arg.chars().take(120).collect();
+                Ok(ShellAction::Continue(format!(
+                    "Queued steering note #{count} (applies on next coder turn; Allowed Files and TASK.md remain unchanged): {preview}\n"
+                )))
             }
             "checkpoints" | "rewind" => {
                 let Some(wt) = &self.last_worktree else {
@@ -5121,6 +5243,28 @@ impl ShellSession {
             return Ok(format!("Dropped attachment #{idx}.\n"));
         }
         if !trimmed.is_empty() {
+            let multi =
+                crate::attachments::detect_file_drops(trimmed, &self.cwd, &self.environment);
+            if multi.len() > 1 || (multi.len() == 1 && multi[0].remainder.is_empty()) {
+                let mut out = String::new();
+                for hit in multi {
+                    let next_id = self.attachments.len() + 1;
+                    let mut att = crate::attachments::build_session_attachment(next_id, &hit.path)?;
+                    if let Some(ref excerpt) = att.text_excerpt {
+                        if let Ok(redacted) = self.redact_text(excerpt) {
+                            att.text_excerpt = Some(redacted);
+                        }
+                    }
+                    let badge = crate::attachments::format_attachment_badge(&att);
+                    let name = att.name.clone();
+                    let p_str = att.path.display().to_string();
+                    self.attachments.push(att);
+                    out.push_str(&format!(
+                        "{badge}\nAttached #{next_id}: {name} ({p_str}). Reference it as #{next_id} or by filename in any subsequent prompt.\n"
+                    ));
+                }
+                return Ok(out);
+            }
             let resolved = crate::attachments::resolve_attachment_candidate(
                 trimmed,
                 &self.cwd,
@@ -10060,7 +10204,7 @@ impl ShellSession {
         let source = crate::cancel::CancellationSource::default();
         let token = source.token();
         let result = driver
-            .run_local(
+            .run_local_with_steering(
                 crate::delivery::Options {
                     cwd: root,
                     installation: &self.installation,
@@ -10072,6 +10216,7 @@ impl ShellSession {
                     fetch: crate::start::FetchPolicy::Deny,
                     skip_review: false,
                 },
+                Some(std::sync::Arc::clone(&self.steering_inbox)),
                 token,
                 &mut ownership,
             )
@@ -15762,6 +15907,9 @@ pub struct LineEditor {
     saved_draft: String,
     secret_mode: bool,
     in_bracketed_paste: bool,
+    paste_buffer: String,
+    pastes_dir: Option<PathBuf>,
+    paste_counter: usize,
     kill_buffer: String,
     cwd: PathBuf,
 }
@@ -15776,6 +15924,9 @@ impl LineEditor {
             saved_draft: String::new(),
             secret_mode,
             in_bracketed_paste: false,
+            paste_buffer: String::new(),
+            pastes_dir: None,
+            paste_counter: 0,
             kill_buffer: String::new(),
             cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
         }
@@ -15784,6 +15935,77 @@ impl LineEditor {
     pub fn with_cwd(mut self, cwd: &Path) -> Self {
         self.cwd = cwd.to_path_buf();
         self
+    }
+
+    pub fn with_pastes_dir(mut self, dir: &Path) -> Self {
+        self.pastes_dir = Some(dir.to_path_buf());
+        self
+    }
+
+    fn flush_bracketed_paste(&mut self) -> bool {
+        let pasted = std::mem::take(&mut self.paste_buffer);
+        if pasted.is_empty() {
+            return false;
+        }
+        let normalized = pasted.replace("\r\n", "\n").replace('\r', "\n");
+        let to_insert = if !self.secret_mode
+            && let Some(ref dir) = self.pastes_dir
+            && let Some((token, _)) =
+                crate::attachments::collapse_large_paste(&normalized, self.paste_counter + 1, dir)
+        {
+            self.paste_counter += 1;
+            token
+        } else {
+            normalized
+        };
+        let mut changed = false;
+        for ch in to_insert.chars() {
+            changed |= self.insert_char(ch);
+        }
+        changed
+    }
+
+    pub fn tab_candidates(&self) -> Vec<String> {
+        if self.secret_mode {
+            return Vec::new();
+        }
+        let current = self.text();
+        if current.starts_with('/') && !current.contains(' ') {
+            let (matches, _) = complete_command(&current);
+            return if matches.len() > 1 {
+                matches
+            } else {
+                Vec::new()
+            };
+        }
+        if let Some(at_pos) = current.rfind('@') {
+            if at_pos == 0
+                || current
+                    .as_bytes()
+                    .get(at_pos - 1)
+                    .is_some_and(u8::is_ascii_whitespace)
+            {
+                let partial = &current[at_pos + 1..];
+                if !partial.contains(char::is_whitespace) {
+                    let matches = crate::attachments::complete_workspace_path(partial, &self.cwd);
+                    if matches.len() > 1 {
+                        return matches.into_iter().take(12).collect();
+                    }
+                }
+            }
+        }
+        if let Some(rest) = current
+            .strip_prefix("/paste ")
+            .or_else(|| current.strip_prefix("/attach "))
+        {
+            if !rest.contains(char::is_whitespace) {
+                let matches = crate::attachments::complete_workspace_path(rest, &self.cwd);
+                if matches.len() > 1 {
+                    return matches.into_iter().take(12).collect();
+                }
+            }
+        }
+        Vec::new()
     }
 
     pub fn text(&self) -> String {
@@ -16030,12 +16252,16 @@ impl LineEditor {
                 }
             }
         }
-        if let Some(rest) = current.strip_prefix("/paste ") {
+        if let Some((prefix, rest)) = current
+            .strip_prefix("/paste ")
+            .map(|r| ("/paste ", r))
+            .or_else(|| current.strip_prefix("/attach ").map(|r| ("/attach ", r)))
+        {
             if !rest.contains(char::is_whitespace) {
                 let matches = crate::attachments::complete_workspace_path(rest, &self.cwd);
                 if let [only] = matches.as_slice() {
                     let suffix = if only.ends_with('/') { "" } else { " " };
-                    let next_text = format!("/paste {only}{suffix}");
+                    let next_text = format!("{prefix}{only}{suffix}");
                     self.chars = next_text.chars().collect();
                     self.cursor = self.chars.len();
                     return true;
@@ -16057,7 +16283,11 @@ impl LineEditor {
                     } else {
                         pending.drain(0..1);
                     }
-                    if self.in_bracketed_paste || !pending.is_empty() {
+                    if self.in_bracketed_paste {
+                        self.paste_buffer.push('\n');
+                        continue;
+                    }
+                    if !pending.is_empty() {
                         if !pending.starts_with(b"\x1b[201~") {
                             changed |= self.insert_char('\n');
                         }
@@ -16161,9 +16391,11 @@ impl LineEditor {
                         match seq.as_slice() {
                             b"200~" => {
                                 self.in_bracketed_paste = true;
+                                self.paste_buffer.clear();
                             }
                             b"201~" => {
                                 self.in_bracketed_paste = false;
+                                changed |= self.flush_bracketed_paste();
                             }
                             b"13;2u" | b"13;3u" | b"13;5u" | b"27;2;13~" | b"27;3;13~"
                             | b"27;5;13~" => {
@@ -16228,7 +16460,11 @@ impl LineEditor {
                     }
                     if let Ok(s) = std::str::from_utf8(&pending[..char_len]) {
                         if let Some(ch) = s.chars().next() {
-                            changed |= self.insert_char(ch);
+                            if self.in_bracketed_paste {
+                                self.paste_buffer.push(ch);
+                            } else {
+                                changed |= self.insert_char(ch);
+                            }
                         }
                     }
                     pending.drain(0..char_len);
@@ -16271,6 +16507,9 @@ impl RawTerminalGuard {
                 );
                 Some((h, orig_out))
             });
+        let _ = std::io::stdout()
+            .write_all(b"\x1b[?2004h")
+            .and_then(|()| std::io::stdout().flush());
         Some(Self {
             in_handle,
             orig_in_mode,
@@ -16297,6 +16536,9 @@ impl RawTerminalGuard {
 impl Drop for RawTerminalGuard {
     fn drop(&mut self) {
         use winsafe::prelude::*;
+        let _ = std::io::stdout()
+            .write_all(b"\x1b[?2004l")
+            .and_then(|()| std::io::stdout().flush());
         let _ = self.in_handle.SetConsoleMode(self.orig_in_mode);
         if let Some((ref out_h, orig_out)) = self.out_handle {
             let _ = out_h.SetConsoleMode(orig_out);
@@ -16337,6 +16579,9 @@ impl RawTerminalGuard {
         if !status.success() {
             return None;
         }
+        let _ = std::io::stdout()
+            .write_all(b"\x1b[?2004h")
+            .and_then(|()| std::io::stdout().flush());
         Some(Self { saved_stty })
     }
 
@@ -16353,6 +16598,9 @@ impl RawTerminalGuard {
 impl Drop for RawTerminalGuard {
     fn drop(&mut self) {
         use std::process::Stdio;
+        let _ = std::io::stdout()
+            .write_all(b"\x1b[?2004l")
+            .and_then(|()| std::io::stdout().flush());
         let _ = StdCommand::new("stty")
             .arg(&self.saved_stty)
             .stdin(Stdio::inherit())
@@ -16360,14 +16608,100 @@ impl Drop for RawTerminalGuard {
     }
 }
 
-#[cfg(unix)]
-struct ExecutionTerminalGuard {
-    saved_stty: String,
+pub fn route_live_run_line(
+    raw_line: &str,
+    steering_inbox: &crate::seats::coder::SteeringInbox,
+    live_queue: &std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+) -> Option<String> {
+    let clean = crate::attachments::strip_leaked_terminal_sequences(raw_line);
+    let trimmed = clean.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(note) = trimmed.strip_prefix("/steer").map(str::trim) {
+        if note.is_empty() || note.len() > 2048 {
+            return Some("Use /steer TEXT (max 2048 chars).\n".to_owned());
+        }
+        let n = match steering_inbox.lock() {
+            Ok(mut guard) => {
+                guard.push_back(note.to_owned());
+                guard.len()
+            }
+            Err(poisoned) => {
+                let mut guard = poisoned.into_inner();
+                guard.push_back(note.to_owned());
+                guard.len()
+            }
+        };
+        let preview: String = note.chars().take(100).collect();
+        return Some(format!(
+            "[Steer #{n} queued -> next coder turn; Allowed Files & TASK.md unchanged]: {preview}\n"
+        ));
+    }
+    if let Some(ask) = trimmed
+        .strip_prefix("/queue ")
+        .or_else(|| trimmed.strip_prefix("/qs "))
+        .or_else(|| trimmed.strip_prefix("q:"))
+        .map(str::trim)
+    {
+        if ask.is_empty() || ask.len() > 4096 {
+            return None;
+        }
+        let n = match live_queue.lock() {
+            Ok(mut guard) => {
+                if guard.len() >= 16 {
+                    return Some(
+                        "[Queue full (16); use /queue drop N after current run]\n".to_owned(),
+                    );
+                }
+                guard.push(ask.to_owned());
+                guard.len()
+            }
+            Err(poisoned) => {
+                let mut guard = poisoned.into_inner();
+                guard.push(ask.to_owned());
+                guard.len()
+            }
+        };
+        let preview: String = ask.chars().take(100).collect();
+        return Some(format!("[Queued Ask #{n} (runs next)]: {preview}\n"));
+    }
+    if trimmed.starts_with('/') {
+        return Some(
+            "[Busy] Active run in progress. Use /steer TEXT, /queue TEXT, or Ctrl+C to cancel.\n"
+                .to_owned(),
+        );
+    }
+    let n = match steering_inbox.lock() {
+        Ok(mut guard) => {
+            guard.push_back(trimmed.to_owned());
+            guard.len()
+        }
+        Err(poisoned) => {
+            let mut guard = poisoned.into_inner();
+            guard.push_back(trimmed.to_owned());
+            guard.len()
+        }
+    };
+    let preview: String = trimmed.chars().take(100).collect();
+    Some(format!(
+        "[Steer #{n} queued -> next coder turn (use /queue TEXT to queue next Ask)]: {preview}\n"
+    ))
 }
 
 #[cfg(unix)]
-impl ExecutionTerminalGuard {
-    fn enter() -> Option<Self> {
+struct LiveRunInputGuard {
+    saved_stty: String,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(unix)]
+impl LiveRunInputGuard {
+    fn enter(
+        steering_inbox: crate::seats::coder::SteeringInbox,
+        live_queue: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    ) -> Option<Self> {
         use std::io::IsTerminal;
         use std::process::Stdio;
         if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
@@ -16386,26 +16720,63 @@ impl ExecutionTerminalGuard {
             return None;
         }
         let _ = StdCommand::new("stty")
-            .args(["-icanon", "-echo", "isig"])
+            .args(["-icanon", "-echo", "isig", "min", "0", "time", "1"])
             .stdin(Stdio::inherit())
             .status();
-        Some(Self { saved_stty })
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_flag = std::sync::Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            let mut buf = [0_u8; 64];
+            let mut line_buf = String::new();
+            while !stop_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                match std::io::stdin().read(&mut buf) {
+                    Ok(0) => continue,
+                    Ok(n) => {
+                        let text = String::from_utf8_lossy(&buf[..n]);
+                        for ch in text.chars() {
+                            match ch {
+                                '\r' | '\n' => {
+                                    let submitted = std::mem::take(&mut line_buf);
+                                    if let Some(msg) = route_live_run_line(
+                                        &submitted,
+                                        &steering_inbox,
+                                        &live_queue,
+                                    ) {
+                                        let mut out = std::io::stdout();
+                                        let _ = out.write_all(b"\r\n");
+                                        let _ = out.write_all(msg.as_bytes());
+                                        let _ = out.flush();
+                                    }
+                                }
+                                '\x7f' | '\x08' => {
+                                    line_buf.pop();
+                                }
+                                c if !c.is_control() && line_buf.len() < 4096 => {
+                                    line_buf.push(c);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Some(Self {
+            saved_stty,
+            stop,
+            handle: Some(handle),
+        })
     }
 }
 
 #[cfg(unix)]
-impl Drop for ExecutionTerminalGuard {
+impl Drop for LiveRunInputGuard {
     fn drop(&mut self) {
         use std::process::Stdio;
-        let _ = StdCommand::new("stty")
-            .args(["-icanon", "-echo", "min", "0", "time", "0"])
-            .stdin(Stdio::inherit())
-            .status();
-        let mut drain_buf = [0_u8; 256];
-        while let Ok(n) = std::io::stdin().read(&mut drain_buf) {
-            if n == 0 {
-                break;
-            }
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
         }
         let _ = StdCommand::new("stty")
             .arg(&self.saved_stty)
@@ -16415,17 +16786,20 @@ impl Drop for ExecutionTerminalGuard {
 }
 
 #[cfg(not(unix))]
-struct ExecutionTerminalGuard;
+struct LiveRunInputGuard;
 
 #[cfg(not(unix))]
-impl ExecutionTerminalGuard {
-    fn enter() -> Option<Self> {
+impl LiveRunInputGuard {
+    fn enter(
+        _steering_inbox: crate::seats::coder::SteeringInbox,
+        _live_queue: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    ) -> Option<Self> {
         None
     }
 }
 
 #[cfg(not(unix))]
-impl Drop for ExecutionTerminalGuard {
+impl Drop for LiveRunInputGuard {
     fn drop(&mut self) {}
 }
 
@@ -16443,25 +16817,41 @@ fn format_multiline_editor_repaint(
     }
     seq.push_str("\r\x1b[J");
     seq.push_str(prompt_str);
-    let mut pos = prompt_len;
-    for &ch in &editor.chars {
-        let row_idx = pos / wrap_width;
-        let col_idx = pos - (row_idx * wrap_width);
-        if pos > 0 && col_idx == 0 {
+    let mut row = prompt_len / wrap_width;
+    let mut col = prompt_len % wrap_width;
+    let mut target_row = row;
+    let mut target_col = col;
+    for (idx, &ch) in editor.chars.iter().enumerate() {
+        if idx == editor.cursor() {
+            target_row = row;
+            target_col = col;
+        }
+        if ch == '\n' {
+            seq.push_str("\r\n");
+            row += 1;
+            col = 0;
+            continue;
+        }
+        if col == 0
+            && (row > 0 || prompt_len > 0)
+            && (idx > 0 || prompt_len >= wrap_width)
+            && !seq.ends_with("\r\n")
+        {
             seq.push_str("\r\n");
         }
         seq.push(ch);
-        pos += 1;
+        col += 1;
+        if col >= wrap_width {
+            seq.push_str("\r\n");
+            row += 1;
+            col = 0;
+        }
     }
-    let final_row_idx = pos / wrap_width;
-    let final_col_idx = pos - (final_row_idx * wrap_width);
-    if pos > 0 && final_col_idx == 0 {
-        seq.push_str("\r\n");
+    if editor.cursor() >= editor.chars.len() {
+        target_row = row;
+        target_col = col;
     }
-    let end_row = pos / wrap_width;
-    let target_pos = prompt_len + editor.cursor();
-    let target_row = target_pos / wrap_width;
-    let target_col = target_pos - (target_row * wrap_width);
+    let end_row = row;
     if end_row > target_row {
         seq.push_str(&format!("\x1b[{}A", end_row - target_row));
     }
@@ -16497,11 +16887,16 @@ fn read_interactive_line(
     history_lines: &[String],
     secret_mode: bool,
     cols: usize,
+    cwd: &Path,
+    pastes_dir: Option<&Path>,
 ) -> Result<Option<String>, Error> {
     use std::io::{BufRead, IsTerminal};
     if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
         if let Some(guard) = RawTerminalGuard::enter() {
-            let mut editor = LineEditor::new(history_lines.to_vec(), secret_mode);
+            let mut editor = LineEditor::new(history_lines.to_vec(), secret_mode).with_cwd(cwd);
+            if let Some(dir) = pastes_dir {
+                editor = editor.with_pastes_dir(dir);
+            }
             let mut prev_cursor_row = 0_usize;
             let mut pending = Vec::new();
             loop {
@@ -16511,6 +16906,7 @@ fn read_interactive_line(
                     let _ = stdout.flush();
                     return Ok(None);
                 }
+                let pressed_tab = chunk == b"\t";
                 match editor.feed_bytes(&mut pending, &chunk) {
                     EditorStep::Continue { changed } => {
                         if changed {
@@ -16521,6 +16917,23 @@ fn read_interactive_line(
                                 &mut prev_cursor_row,
                                 cols,
                             )?;
+                        } else if pressed_tab {
+                            let candidates = editor.tab_candidates();
+                            if !candidates.is_empty() {
+                                let hint = format!("\r\n  {}\r\n", candidates.join("  "));
+                                stdout
+                                    .write_all(hint.as_bytes())
+                                    .and_then(|()| stdout.flush())
+                                    .map_err(|e| Error::new("Error", e.to_string()))?;
+                                prev_cursor_row = 0;
+                                repaint_editor_line(
+                                    stdout,
+                                    prompt_str,
+                                    &editor,
+                                    &mut prev_cursor_row,
+                                    cols,
+                                )?;
+                            }
                         }
                     }
                     EditorStep::CancelLine => {
@@ -16633,12 +17046,15 @@ pub async fn start_repl(
                 .map_err(|e| Error::new("Error", e.to_string()))?;
         }
 
+        let pastes_dir = session.session_storage_root().join("pastes");
         let Some(trimmed_line) = read_interactive_line(
             &mut stdout,
             &current_prompt,
             session.history.lines(),
             session.pending_secret.is_some(),
             cols,
+            &session.cwd,
+            Some(&pastes_dir),
         )?
         else {
             break;
@@ -16648,11 +17064,31 @@ pub async fn start_repl(
             let _ = stdout.write_all(b"\x1b[1A\r\x1b[2KSecret (input hidden): ********\n");
             let _ = stdout.flush();
         }
-        let _exec_guard = ExecutionTerminalGuard::enter();
+        let live_queue = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let _exec_guard = LiveRunInputGuard::enter(
+            std::sync::Arc::clone(&session.steering_inbox),
+            std::sync::Arc::clone(&live_queue),
+        );
         let dispatch_result = session.dispatch_line(&trimmed_line).await;
         drop(_exec_guard);
+        let live_added = match live_queue.lock() {
+            Ok(mut guard) => guard.drain(..).collect::<Vec<_>>(),
+            Err(poisoned) => poisoned.into_inner().drain(..).collect::<Vec<_>>(),
+        };
+        for queued_ask in live_added {
+            if session.ask_queue.len() < 16 {
+                session.ask_queue.push(queued_ask);
+            }
+        }
+        let mut exited = false;
+        let was_queue_mgmt = {
+            let t = trimmed_line.trim();
+            t.starts_with("/queue") || t.starts_with("/qs") || t.starts_with("/steer")
+        };
+        let mut run_succeeded = false;
         match dispatch_result {
             Ok(ShellAction::Continue(out)) => {
+                run_succeeded = true;
                 if !out.is_empty() {
                     if session.tray_visible {
                         let _ = stdout.write_all(b"\r\x1b[2K");
@@ -16692,8 +17128,15 @@ pub async fn start_repl(
                     .write_all(prompt_str.as_bytes())
                     .and_then(|()| stdout.flush())
                     .map_err(|e| Error::new("Error", e.to_string()))?;
-                let Some(sec_trimmed) =
-                    read_interactive_line(&mut stdout, &prompt_str, &[], true, cols)?
+                let Some(sec_trimmed) = read_interactive_line(
+                    &mut stdout,
+                    &prompt_str,
+                    &[],
+                    true,
+                    cols,
+                    &session.cwd,
+                    None,
+                )?
                 else {
                     break;
                 };
@@ -16702,7 +17145,9 @@ pub async fn start_repl(
                     let _ = stdout.flush();
                 }
             }
-            Ok(ShellAction::Exit) => break,
+            Ok(ShellAction::Exit) => {
+                exited = true;
+            }
             Err(err) => {
                 if session.tray_visible {
                     let _ = stdout.write_all(b"\r\x1b[2K");
@@ -16715,6 +17160,56 @@ pub async fn start_repl(
                 let mut stderr = std::io::stderr();
                 let _ = stderr.write_all(format!("{}\n", err.message).as_bytes());
                 let _ = stderr.flush();
+            }
+        }
+        if exited {
+            break;
+        }
+        while run_succeeded
+            && !was_queue_mgmt
+            && !session.queue_paused
+            && !session.pending_confirm
+            && !session.ask_queue.is_empty()
+        {
+            let next_ask = session.ask_queue.remove(0);
+            let remaining = session.ask_queue.len();
+            let banner =
+                format!("\n[Queue] Running next queued Ask ({remaining} remaining): {next_ask}\n");
+            let _ = stdout.write_all(banner.as_bytes());
+            let _ = stdout.flush();
+            let next_live_q = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let _q_guard = LiveRunInputGuard::enter(
+                std::sync::Arc::clone(&session.steering_inbox),
+                std::sync::Arc::clone(&next_live_q),
+            );
+            let q_res = session.dispatch_line(&next_ask).await;
+            drop(_q_guard);
+            let extra = match next_live_q.lock() {
+                Ok(mut guard) => guard.drain(..).collect::<Vec<_>>(),
+                Err(poisoned) => poisoned.into_inner().drain(..).collect::<Vec<_>>(),
+            };
+            for queued_ask in extra {
+                if session.ask_queue.len() < 16 {
+                    session.ask_queue.push(queued_ask);
+                }
+            }
+            match q_res {
+                Ok(ShellAction::Continue(out)) => {
+                    if !out.is_empty() {
+                        let _ = stdout.write_all(out.as_bytes());
+                        let _ = stdout.flush();
+                    }
+                }
+                Ok(ShellAction::Exit) => {
+                    return Ok(0);
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    let mut stderr = std::io::stderr();
+                    let _ = stderr.write_all(format!("{}\n", err.message).as_bytes());
+                    let _ = stderr.flush();
+                    break;
+                }
             }
         }
     }
@@ -18065,6 +18560,122 @@ mod tests {
             rev_out.contains("Human-in-the-loop required; autonomous upstream PRs are prohibited")
         );
         let _ = fs::remove_dir_all(&perm_dir);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn cli_ux_multi_file_drop_bracketed_paste_live_steering_and_queue_work_end_to_end()
+    -> Result<(), Error> {
+        let install = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let root = std::env::temp_dir().join(format!(
+            "roster-cli-ux-test-{}-{}",
+            std::process::id(),
+            files::nonce()?
+        ));
+        files::create_private_directories(&root)?;
+        let f1 = root.join("alpha file.txt");
+        let f2 = root.join("beta.rs");
+        fs::write(&f1, "alpha body\n").map_err(|e| Error::new("TestError", e.to_string()))?;
+        fs::write(&f2, "pub fn beta() -> u32 { 42 }\n")
+            .map_err(|e| Error::new("TestError", e.to_string()))?;
+
+        let env = Value::object(vec![
+            ("HOME", Value::string(&root.display().to_string())),
+            ("USERPROFILE", Value::string(&root.display().to_string())),
+        ]);
+        let mut session = ShellSession::new(&root, install, &env, false)?;
+        session.config = config::defaults()?.as_value().clone();
+
+        let ps_drop = format!("& '{}' '{}'", f1.display(), f2.display());
+        let drop_act = session.dispatch_line(&ps_drop).await?;
+        assert!(
+            matches!(drop_act, ShellAction::Continue(ref s) if s.contains("Attached #1:") && s.contains("Attached #2:")),
+            "expected multi-file PowerShell drop to attach both files: {drop_act:?}"
+        );
+        assert_eq!(session.attachments.len(), 2);
+
+        assert_eq!(canonical_command("attach"), "paste");
+        let attach_list = session.dispatch_line("/attach list").await?;
+        assert!(
+            matches!(attach_list, ShellAction::Continue(ref s) if s.contains("alpha file.txt") && s.contains("beta.rs"))
+        );
+
+        let steer_act = session
+            .dispatch_line("/steer Keep the public API unchanged.")
+            .await?;
+        assert!(
+            matches!(steer_act, ShellAction::Continue(ref s) if s.contains("Queued steering note #1"))
+        );
+        let steer_list = session.dispatch_line("/steer list").await?;
+        assert!(
+            matches!(steer_list, ShellAction::Continue(ref s) if s.contains("1. Keep the public API unchanged."))
+        );
+        let drained = crate::seats::coder::drain_steering_notes(
+            &Some(std::sync::Arc::clone(&session.steering_inbox)),
+            &redaction::Config::default(),
+        );
+        assert_eq!(drained.len(), 1);
+        assert!(
+            drained[0]
+                .to_utf8()?
+                .contains("Allowed Files and TASK.md remain unchanged")
+        );
+
+        let live_q = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let live_steer = route_live_run_line(
+            "/steer Focus on edge cases",
+            &session.steering_inbox,
+            &live_q,
+        );
+        assert!(live_steer.is_some_and(|s| s.contains("[Steer #1 queued")));
+        let live_queued = route_live_run_line(
+            "/queue Add unit tests for parser",
+            &session.steering_inbox,
+            &live_q,
+        );
+        assert!(live_queued.is_some_and(|s| s.contains("[Queued Ask #1")));
+
+        let _ = session.dispatch_line("/queue First ask").await?;
+        let _ = session.dispatch_line("/queue Second ask").await?;
+        let mv = session.dispatch_line("/queue move 2 1").await?;
+        assert!(
+            matches!(mv, ShellAction::Continue(ref s) if s.contains("Moved queued Ask 2 -> 1"))
+        );
+        assert_eq!(session.ask_queue[0], "Second ask");
+        let paused = session.dispatch_line("/queue pause").await?;
+        assert!(matches!(paused, ShellAction::Continue(ref s) if s.contains("Ask queue paused")));
+        assert!(session.queue_paused);
+        let resumed = session.dispatch_line("/queue resume").await?;
+        assert!(matches!(resumed, ShellAction::Continue(ref s) if s.contains("Ask queue resumed")));
+        assert!(!session.queue_paused);
+
+        let pastes_dir = root.join("pastes");
+        let mut editor = LineEditor::new(Vec::new(), false)
+            .with_cwd(&root)
+            .with_pastes_dir(&pastes_dir);
+        let mut pending = Vec::new();
+        let big_paste = b"\x1b[200~line1\nline2\nline3\nline4\nline5\nline6\x1b[201~";
+        let _ = editor.feed_bytes(&mut pending, big_paste);
+        assert!(editor.text().starts_with("[Pasted text #1: 6 lines ->"));
+        let expanded = crate::attachments::expand_paste_references(&editor.text());
+        assert!(expanded.contains("line1\nline2\nline3\nline4\nline5\nline6"));
+
+        let mut ml = LineEditor::new(Vec::new(), false);
+        let mut p2 = Vec::new();
+        let _ = ml.feed_bytes(&mut p2, b"row1\x1b\rrow2");
+        let mut prev_r = 0_usize;
+        let painted = format_multiline_editor_repaint("roster> ", &ml, &mut prev_r, 80);
+        assert!(painted.contains("row1\r\nrow2"));
+        assert_eq!(prev_r, 1);
+
+        let mut tab_ed = LineEditor::new(Vec::new(), false);
+        let mut p3 = Vec::new();
+        let _ = tab_ed.feed_bytes(&mut p3, b"/q");
+        let cands = tab_ed.tab_candidates();
+        assert!(cands.contains(&"/queue".to_owned()));
+        assert!(cands.contains(&"/quit".to_owned()));
+
+        let _ = fs::remove_dir_all(&root);
         Ok(())
     }
 }
