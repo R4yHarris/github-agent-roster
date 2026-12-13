@@ -100,10 +100,12 @@ pub fn is_code_slice(files: &[String]) -> Result<bool, Error> {
 }
 
 fn exported_names(source: &str) -> Result<Vec<String>, Error> {
-    let mut items: Vec<String> = regex(r"(?m)^export\s+(?:default\s+)?(?:async\s+)?(?:function\*?|const|let|class)\s+([A-Za-z_$][\w$]*)")?
-        .captures_iter(source)
-        .filter_map(|captures| captures.get(1).map(|entry| entry.as_str().to_owned()))
-        .collect();
+    let mut items: Vec<String> = regex(
+        r"(?m)^export\s+(?:default\s+)?(?:declare\s+)?(?:async\s+)?(?:function\*?|const|let|class|interface|type|enum)\s+([A-Za-z_$][\w$]*)",
+    )?
+    .captures_iter(source)
+    .filter_map(|captures| captures.get(1).map(|entry| entry.as_str().to_owned()))
+    .collect();
     items.extend(
         regex(r"(?m)^\s*pub(?:\([^)]*\))?\s+(?:async\s+)?(?:fn|struct|enum|trait|type|const|static|mod)\s+([A-Za-z_][A-Za-z0-9_]*)")?
             .captures_iter(source)
@@ -689,7 +691,12 @@ pub fn errors(
         let is_test_source = file.starts_with("tests/")
             || file.contains("/tests/")
             || file.ends_with("/tests.rs")
-            || file.ends_with("_test.rs");
+            || file.ends_with("_test.rs")
+            || file.ends_with(".test.ts")
+            || file.ends_with(".test-d.ts")
+            || file.ends_with(".spec.ts")
+            || file.ends_with(".test.js")
+            || file.ends_with(".spec.js");
         for export in members(Some(item), "exports") {
             let name = text(export, "Design export must be text")?;
             let exported = index.exports(&file);
@@ -705,8 +712,19 @@ pub fn errors(
                     !exported.contains(&name)
                 }
             {
+                let available = if exported.is_empty() {
+                    String::new()
+                } else {
+                    let sample = exported
+                        .iter()
+                        .take(12)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!(" (actual exports: {sample})")
+                };
                 errors.push(format!(
-                    "design.extend cites `{name}`, which `{file}` does not export"
+                    "design.extend cites `{name}`, which `{file}` does not export{available}"
                 ));
             }
         }

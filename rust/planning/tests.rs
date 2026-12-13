@@ -1191,3 +1191,40 @@ fn polyglot_grounding_indexes_python_and_rust_definitions_when_no_js_src_exists(
     assert_eq!(related.len(), 2);
     Ok(())
 }
+
+#[test]
+fn typescript_grounding_indexes_exported_interfaces_and_types_with_actionable_feedback()
+-> Result<(), Error> {
+    let files = vec![
+        "library/src/types/config.ts".to_owned(),
+        "library/src/schemas/object/object.test-d.ts".to_owned(),
+    ];
+    let sources = vec![
+        (
+            "library/src/types/config.ts".to_owned(),
+            Text::from(
+                "export interface Config<T> { lang?: T }\nexport type ConfigMode = 'strict';\n",
+            ),
+        ),
+        (
+            "library/src/schemas/object/object.test-d.ts".to_owned(),
+            Text::from("describe('object', () => {});\n"),
+        ),
+    ];
+    let index = grounding::index_sources(&files, &sources)?;
+    assert!(index.symbols.contains(&"Config".to_owned()));
+    assert!(index.symbols.contains(&"ConfigMode".to_owned()));
+    let design = Value::object(vec![(
+        "extend",
+        Value::Array(vec![Value::object(vec![
+            ("file", Value::string("library/src/types/config.ts")),
+            ("exports", Value::Array(vec![Value::string("MissingType")])),
+        ])]),
+    )]);
+    let errs = grounding::errors(&[], Some(&design), &files, "Update Config", Some(&index))?;
+    assert!(
+        errs.iter()
+            .any(|e| e.contains("actual exports: Config, ConfigMode"))
+    );
+    Ok(())
+}
