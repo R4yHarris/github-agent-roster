@@ -4302,7 +4302,11 @@ impl Boundary {
                 environment.insert(var.to_owned(), val);
             }
         }
-        let mut dotnet_cwd = self.root.clone();
+        let mut dotnet_cwd = if Self::has_ancestor_global_json(&self.root) {
+            std::env::temp_dir()
+        } else {
+            self.root.clone()
+        };
         let mut version = self
             .process_in_dir(
                 &dotnet_cwd,
@@ -5151,6 +5155,20 @@ impl Boundary {
             })
             .collect();
         changed.then_some(rewritten)
+    }
+
+    pub(crate) fn has_ancestor_global_json(root: &Path) -> bool {
+        if root.join("global.json").is_file() {
+            return false;
+        }
+        let mut scan = root.parent();
+        while let Some(dir) = scan {
+            if dir.join("global.json").is_file() {
+                return true;
+            }
+            scan = dir.parent();
+        }
+        false
     }
 
     pub(crate) fn msbuild_worktree_isolation_args(root: &Path, proj_path: &Path) -> Vec<String> {
@@ -7781,6 +7799,21 @@ mod rca_v7_tests {
             args.iter()
                 .any(|a| a == "-p:ImportDirectoryBuildTargets=false")
         );
+        let _ = fs::remove_dir_all(&base);
+        Ok(())
+    }
+
+    #[test]
+    fn ancestor_global_json_detection_isolates_nested_worktrees() -> std::io::Result<()> {
+        let base = std::env::temp_dir().join(format!("roster-global-json-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let wt = base.join(".worktrees").join("local-1");
+        fs::create_dir_all(&wt)?;
+        assert!(!Boundary::has_ancestor_global_json(&wt));
+        fs::write(base.join("global.json"), "{}")?;
+        assert!(Boundary::has_ancestor_global_json(&wt));
+        fs::write(wt.join("global.json"), "{}")?;
+        assert!(!Boundary::has_ancestor_global_json(&wt));
         let _ = fs::remove_dir_all(&base);
         Ok(())
     }

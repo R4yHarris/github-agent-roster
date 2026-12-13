@@ -2172,6 +2172,18 @@ fn infrastructure_failure_classifier_and_diagnostic_extractor_separate_env_error
     );
     assert_eq!(
         coder::classify_infrastructure_failure(
+            "E   ModuleNotFoundError: No module named 'meta'\n14 failed, 7 passed in 0.22s"
+        ),
+        None
+    );
+    assert_eq!(
+        coder::classify_infrastructure_failure(
+            "ModuleNotFoundError: No module named 'pytest'\n0 passed"
+        ),
+        Some("missing Python module")
+    );
+    assert_eq!(
+        coder::classify_infrastructure_failure(
             "AssertionError: expected 1 to equal 2\nTests run: 5, Failures: 1"
         ),
         None
