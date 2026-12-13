@@ -357,6 +357,33 @@ pub fn commands() -> &'static [CommandPage] {
             aliases: &[],
         },
         CommandPage {
+            name: "verbosity",
+            group: "Session",
+            usage: "/verbosity [quiet|normal|verbose|trace]",
+            description: "Set CLI insight verbosity: quiet (alerts & verdicts only), normal (status rail + phases), verbose (tool calls, turns, tokens, finish reasons), or trace (full event stream).",
+            example: "/verbosity verbose",
+            flags: &[],
+            aliases: &["v", "loglevel"],
+        },
+        CommandPage {
+            name: "insight",
+            group: "Session",
+            usage: "/insight",
+            description: "Show live orchestration insight: active seat & verbosity, 1-to-N benchmarked fleet capacity and parallel worker slots, staged attachments, steering notes, queued Asks, and scheduled jobs.",
+            example: "/insight",
+            flags: &[],
+            aliases: &["i"],
+        },
+        CommandPage {
+            name: "schedule",
+            group: "Ask",
+            usage: "/schedule [list|add <hourly|daily|weekdays|weekly|cron> <ASK>|pause N|resume N|run N|drop N|clear]",
+            description: "Manage private local continuous-autonomy recurring Asks (.roster/schedules.json) without a Kanban DB. Supports named intervals or 5-field cron.",
+            example: "/schedule add daily Run regression checks and summarize open issues.",
+            flags: &[],
+            aliases: &["cron"],
+        },
+        CommandPage {
             name: "paste",
             group: "Session",
             usage: "/paste [list|clear|drop N|PATH ...]",
@@ -2763,6 +2790,65 @@ pub struct ConversationTurn {
     pub target_repo: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verbosity {
+    Quiet,
+    Normal,
+    Verbose,
+    Trace,
+}
+
+impl Verbosity {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "quiet" | "q" | "0" => Some(Self::Quiet),
+            "normal" | "n" | "1" => Some(Self::Normal),
+            "verbose" | "v" | "2" => Some(Self::Verbose),
+            "trace" | "t" | "debug" | "3" => Some(Self::Trace),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Quiet => "quiet",
+            Self::Normal => "normal",
+            Self::Verbose => "verbose",
+            Self::Trace => "trace",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScheduledJob {
+    pub id: usize,
+    pub interval: String,
+    pub ask: String,
+    pub enabled: bool,
+}
+
+pub fn validate_schedule_interval(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "hourly" | "daily" | "weekdays" | "weekly"
+    ) {
+        return Some(trimmed.to_ascii_lowercase());
+    }
+    let parts: Vec<&str> = trimmed.split_whitespace().collect();
+    if parts.len() == 5
+        && parts.iter().all(|field| {
+            !field.is_empty()
+                && field
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'*' | b',' | b'-' | b'/'))
+        })
+    {
+        return Some(parts.join(" "));
+    }
+    None
+}
+
 #[derive(Debug, Clone)]
 pub struct PendingPermission {
     pub description: String,
@@ -2808,6 +2894,8 @@ pub struct ShellSession {
     pub paste_counter: usize,
     pub steering_inbox: crate::seats::coder::SteeringInbox,
     pub queue_paused: bool,
+    pub verbosity: Verbosity,
+    pub schedules: Vec<ScheduledJob>,
 }
 
 impl ShellSession {
@@ -2929,6 +3017,12 @@ impl ShellSession {
             paste_counter: 0,
             steering_inbox: crate::seats::coder::new_steering_inbox(),
             queue_paused: false,
+            verbosity: if debug_enabled {
+                Verbosity::Trace
+            } else {
+                Verbosity::Normal
+            },
+            schedules: Self::load_schedules_from_root(&history_root),
         })
     }
 
@@ -3567,6 +3661,32 @@ impl ShellSession {
                     None => Err(Error::new("Error", unknown.trim())),
                 }
             }
+            "verbosity" => {
+                if raw_args.is_empty() {
+                    return Ok(ShellAction::Continue(format!(
+                        "Verbosity: {} (levels: quiet, normal, verbose, trace)\n",
+                        self.verbosity.as_str()
+                    )));
+                }
+                let Some(level) = Verbosity::parse(raw_args) else {
+                    return Err(Error::type_error(
+                        "Use /verbosity [quiet|normal|verbose|trace].",
+                    ));
+                };
+                self.verbosity = level;
+                Ok(ShellAction::Continue(format!(
+                    "Verbosity set to {}.\n",
+                    level.as_str()
+                )))
+            }
+            "insight" => {
+                let out = self.format_orchestration_insight()?;
+                Ok(ShellAction::Continue(self.redact_text(&out)?))
+            }
+            "schedule" => {
+                let out = self.handle_schedule_command(raw_args)?;
+                Ok(ShellAction::Continue(self.redact_text(&out)?))
+            }
             "clear" => {
                 if !raw_args.is_empty() {
                     return Err(Error::type_error("Use /clear."));
@@ -3791,11 +3911,16 @@ impl ShellSession {
                         ),
                     ]);
                     let mut out = format_session_status(&state_val, Some(&self.environment))?;
+                    out.push_str(&format!("Verbosity: {}\n", self.verbosity.as_str()));
                     let steer_count = match self.steering_inbox.lock() {
                         Ok(guard) => guard.len(),
                         Err(poisoned) => poisoned.into_inner().len(),
                     };
-                    if !self.attachments.is_empty() || steer_count > 0 || !self.ask_queue.is_empty()
+                    let active_schedules = self.schedules.iter().filter(|j| j.enabled).count();
+                    if !self.attachments.is_empty()
+                        || steer_count > 0
+                        || !self.ask_queue.is_empty()
+                        || !self.schedules.is_empty()
                     {
                         let q_state = if self.queue_paused {
                             "paused"
@@ -3803,10 +3928,11 @@ impl ShellSession {
                             "active"
                         };
                         out.push_str(&format!(
-                            "Attachments: {} | Pending steer: {} | Queued Asks: {} ({q_state})\n",
+                            "Attachments: {} | Pending steer: {} | Queued Asks: {} ({q_state}) | Schedules: {active_schedules}/{} active\n",
                             self.attachments.len(),
                             steer_count,
-                            self.ask_queue.len()
+                            self.ask_queue.len(),
+                            self.schedules.len()
                         ));
                     }
                     return Ok(ShellAction::Continue(out));
@@ -5281,6 +5407,287 @@ impl ShellSession {
             .flatten()
             .unwrap_or_else(|| self.current_root())
             .join(".roster")
+    }
+
+    fn load_schedules_from_root(root: &Path) -> Vec<ScheduledJob> {
+        let path = root.join(".roster").join("schedules.json");
+        let Ok(raw) = fs::read_to_string(&path) else {
+            return Vec::new();
+        };
+        let Ok(parsed) = crate::json::parse(&Text::from(raw.as_str())) else {
+            return Vec::new();
+        };
+        let Some(items) = domain::items(&parsed) else {
+            return Vec::new();
+        };
+        let mut jobs = Vec::new();
+        for (idx, item) in items.iter().take(16).enumerate() {
+            let interval = item
+                .get("interval")
+                .and_then(Value::as_string)
+                .and_then(|t| t.to_utf8().ok())
+                .unwrap_or_default();
+            let ask = item
+                .get("ask")
+                .and_then(Value::as_string)
+                .and_then(|t| t.to_utf8().ok())
+                .unwrap_or_default();
+            let enabled = item.get("enabled").is_none_or(domain::truthy);
+            if !interval.is_empty() && !ask.is_empty() {
+                jobs.push(ScheduledJob {
+                    id: idx + 1,
+                    interval,
+                    ask,
+                    enabled,
+                });
+            }
+        }
+        jobs
+    }
+
+    fn save_schedules(&self) -> Result<(), Error> {
+        let dir = self.session_storage_root();
+        let _ = files::create_private_directories(&dir);
+        let path = dir.join("schedules.json");
+        let arr = Value::Array(
+            self.schedules
+                .iter()
+                .enumerate()
+                .map(|(idx, job)| {
+                    Value::object(vec![
+                        ("id", Value::Number((idx + 1) as f64)),
+                        ("interval", Value::string(&job.interval)),
+                        ("ask", Value::string(&job.ask)),
+                        ("enabled", Value::Boolean(job.enabled)),
+                    ])
+                })
+                .collect(),
+        );
+        let _ =
+            files::atomic_write_file(&path, &Text::from(format!("{}\n", arr.pretty()).as_str()))?;
+        Ok(())
+    }
+
+    pub fn handle_schedule_command(&mut self, raw_args: &str) -> Result<String, Error> {
+        let trimmed = raw_args.trim();
+        if trimmed.is_empty() || trimmed == "list" {
+            if self.schedules.is_empty() {
+                return Ok(
+                    "No scheduled autonomy jobs. Use /schedule add <hourly|daily|weekdays|weekly|cron> <ASK>.\n"
+                        .to_owned(),
+                );
+            }
+            let mut out = String::from("Scheduled Autonomy Jobs (.roster/schedules.json):\n");
+            for (idx, job) in self.schedules.iter().enumerate() {
+                let state = if job.enabled { "active" } else { "paused" };
+                out.push_str(&format!(
+                    "{}. [{}] ({}) {}\n",
+                    idx + 1,
+                    state,
+                    job.interval,
+                    job.ask
+                ));
+            }
+            return Ok(out);
+        }
+        if trimmed == "clear" {
+            let n = self.schedules.len();
+            self.schedules.clear();
+            let _ = self.save_schedules();
+            return Ok(format!("Cleared {n} scheduled job(s).\n"));
+        }
+        if let Some(rest) = trimmed.strip_prefix("add ").map(str::trim) {
+            if self.schedules.len() >= 16 {
+                return Err(Error::type_error(
+                    "Schedule limit reached (16). Use /schedule drop N or /schedule clear.",
+                ));
+            }
+            let (interval, ask) = if let Some((first, tail)) = rest.split_once(char::is_whitespace)
+                && let Some(valid) = validate_schedule_interval(first)
+            {
+                (valid, tail.trim().to_owned())
+            } else {
+                let tokens: Vec<&str> = rest.split_whitespace().collect();
+                if tokens.len() >= 6 {
+                    let cron_cand = tokens[..5].join(" ");
+                    if let Some(valid) = validate_schedule_interval(&cron_cand) {
+                        (valid, tokens[5..].join(" "))
+                    } else {
+                        return Err(Error::type_error(
+                            "Use /schedule add <hourly|daily|weekdays|weekly|5-field-cron> <ASK>.",
+                        ));
+                    }
+                } else {
+                    return Err(Error::type_error(
+                        "Use /schedule add <hourly|daily|weekdays|weekly|5-field-cron> <ASK>.",
+                    ));
+                }
+            };
+            if ask.is_empty() || ask.len() > 2048 || self.redact_text(&ask)? != ask {
+                return Err(Error::type_error(
+                    "Scheduled Ask must be nonempty, <=2048 chars, and contain no secrets.",
+                ));
+            }
+            let id = self.schedules.len() + 1;
+            self.schedules.push(ScheduledJob {
+                id,
+                interval: interval.clone(),
+                ask: ask.clone(),
+                enabled: true,
+            });
+            let _ = self.save_schedules();
+            return Ok(format!(
+                "Scheduled job #{id} [active] ({interval}): {ask}\n"
+            ));
+        }
+        if let Some(num_str) = trimmed.strip_prefix("pause ").map(str::trim) {
+            if let Ok(idx) = num_str.parse::<usize>()
+                && idx >= 1
+                && idx <= self.schedules.len()
+            {
+                self.schedules[idx - 1].enabled = false;
+                let _ = self.save_schedules();
+                return Ok(format!("Paused scheduled job #{idx}.\n"));
+            }
+            return Err(Error::type_error(
+                "Use /schedule pause N with a valid job number.",
+            ));
+        }
+        if let Some(num_str) = trimmed.strip_prefix("resume ").map(str::trim) {
+            if let Ok(idx) = num_str.parse::<usize>()
+                && idx >= 1
+                && idx <= self.schedules.len()
+            {
+                self.schedules[idx - 1].enabled = true;
+                let _ = self.save_schedules();
+                return Ok(format!("Resumed scheduled job #{idx}.\n"));
+            }
+            return Err(Error::type_error(
+                "Use /schedule resume N with a valid job number.",
+            ));
+        }
+        if let Some(num_str) = trimmed.strip_prefix("drop ").map(str::trim) {
+            if let Ok(idx) = num_str.parse::<usize>()
+                && idx >= 1
+                && idx <= self.schedules.len()
+            {
+                let removed = self.schedules.remove(idx - 1);
+                let _ = self.save_schedules();
+                return Ok(format!("Dropped scheduled job #{idx}: {}\n", removed.ask));
+            }
+            return Err(Error::type_error(
+                "Use /schedule drop N with a valid job number.",
+            ));
+        }
+        if let Some(num_str) = trimmed.strip_prefix("run ").map(str::trim) {
+            if let Ok(idx) = num_str.parse::<usize>()
+                && idx >= 1
+                && idx <= self.schedules.len()
+            {
+                if self.ask_queue.len() >= 16 {
+                    return Err(Error::type_error("Ask queue is full (16)."));
+                }
+                let ask = self.schedules[idx - 1].ask.clone();
+                self.ask_queue.push(ask.clone());
+                return Ok(format!(
+                    "Enqueued scheduled job #{idx} into Ask queue (#{}): {ask}\n",
+                    self.ask_queue.len()
+                ));
+            }
+            return Err(Error::type_error(
+                "Use /schedule run N with a valid job number.",
+            ));
+        }
+        Err(Error::type_error(
+            "Use /schedule [list|add <interval> <ASK>|pause N|resume N|run N|drop N|clear].",
+        ))
+    }
+
+    pub fn format_orchestration_insight(&self) -> Result<String, Error> {
+        let mut out = String::from("=== Roster Live Orchestration Insight ===\n");
+        let state = clean_display(self.display.get("state"), "idle");
+        let seat = clean_display(self.display.get("seat"), "coder");
+        let model = clean_display(self.display.get("model"), "-");
+        let host = clean_display(self.display.get("host"), "-");
+        let effort = clean_display(self.display.get("effort"), "-");
+        out.push_str(&format!(
+            "Session: state={state} | seat={seat} | model={model} @ {host} | effort={effort} | verbosity={}\n",
+            self.verbosity.as_str()
+        ));
+
+        let root = self.current_root();
+        let fleet_cat =
+            crate::fleet::load_with_env(&root, Some(&self.installation), Some(&self.environment))
+                .ok();
+        if let Some(ref fleet) = fleet_cat {
+            let profiles = fleet.profiles();
+            let total_slots: u64 = profiles
+                .iter()
+                .map(|p| {
+                    domain::safe_integer(p.as_value().get("concurrency"))
+                        .unwrap_or(1)
+                        .max(1)
+                })
+                .sum();
+            out.push_str(&format!(
+                "\n1-to-N Fleet Capacity ({} profile(s), {} total parallel worker slot(s)):\n",
+                profiles.len(),
+                total_slots
+            ));
+            for p in profiles {
+                let v = p.as_value();
+                let id = clean_display(v.get("id"), "-");
+                let pm = clean_display(v.get("model"), "-");
+                let hw = clean_display(v.get("hardware"), "unspecified");
+                let ctx = domain::safe_integer(v.get("context_max")).unwrap_or(0);
+                let conc = domain::safe_integer(v.get("concurrency")).unwrap_or(1);
+                let url = clean_display(v.get("base_url"), "-");
+                let route_hint = if url.contains("127.0.0.1") || url.contains("localhost") {
+                    "local $0"
+                } else if url.contains("192.168.") || url.contains("10.") {
+                    "LAN cluster $0"
+                } else {
+                    "cloud routed"
+                };
+                out.push_str(&format!(
+                    "  - {id:<16} model={pm:<26} hw={hw:<15} ctx={ctx:<8} slots={conc} ({route_hint})\n"
+                ));
+            }
+        } else {
+            out.push_str("\n1-to-N Fleet Capacity: no private fleet.yml loaded (use /fleet or roster onboard).\n");
+        }
+
+        let steer_notes = match self.steering_inbox.lock() {
+            Ok(guard) => guard.iter().cloned().collect::<Vec<_>>(),
+            Err(poisoned) => poisoned.into_inner().iter().cloned().collect::<Vec<_>>(),
+        };
+        let active_sched = self.schedules.iter().filter(|j| j.enabled).count();
+        let q_state = if self.queue_paused {
+            "paused"
+        } else {
+            "active"
+        };
+        out.push_str(&format!(
+            "\nOperator Pipeline:\n  - Attachments: {} active\n  - Steering Inbox: {} pending\n  - Ask Queue: {} queued ({q_state})\n  - Scheduled Autonomy: {active_sched}/{} active\n",
+            self.attachments.len(),
+            steer_notes.len(),
+            self.ask_queue.len(),
+            self.schedules.len()
+        ));
+        if !steer_notes.is_empty() {
+            for (i, n) in steer_notes.iter().enumerate() {
+                out.push_str(&format!("    steer #{}: {n}\n", i + 1));
+            }
+        }
+        if !self.ask_queue.is_empty() {
+            for (i, q) in self.ask_queue.iter().enumerate() {
+                out.push_str(&format!("    queue #{}: {q}\n", i + 1));
+            }
+        }
+        out.push_str(
+            "\nActions: /verbosity <quiet|normal|verbose|trace> · /steer <TEXT> · /queue <TEXT> · /schedule add <interval> <ASK> · /attach <PATH> · Ctrl+V\n",
+        );
+        Ok(out)
     }
 
     pub fn handle_paste_command(&mut self, raw_args: &str) -> Result<String, Error> {
@@ -10282,7 +10689,8 @@ impl ShellSession {
             &mut self.tray_visible,
             &mut self.bar_lines,
             self.last_issue,
-        );
+        )
+        .with_verbosity(self.verbosity);
         let admission = crate::llm::admission::Admission::default();
         let mut driver = crate::delivery::Driver {
             transport: &mut transport,
@@ -12076,6 +12484,7 @@ struct ShellLiveObserver<'a> {
     ask_queue: &'a [String],
     statusbar: bool,
     debug: bool,
+    verbosity: Verbosity,
     color: bool,
     live_output: bool,
     tray_visible: &'a mut bool,
@@ -12109,6 +12518,11 @@ impl<'a> ShellLiveObserver<'a> {
             ask_queue,
             statusbar,
             debug,
+            verbosity: if debug {
+                Verbosity::Trace
+            } else {
+                Verbosity::Normal
+            },
             color,
             live_output,
             tray_visible,
@@ -12119,6 +12533,11 @@ impl<'a> ShellLiveObserver<'a> {
             last_rows: 0,
             stream_acc: String::new(),
         }
+    }
+
+    fn with_verbosity(mut self, verbosity: Verbosity) -> Self {
+        self.verbosity = verbosity;
+        self
     }
 
     fn write_live(&mut self, text: &str, replace: bool, key: Option<&str>) {
@@ -12317,9 +12736,51 @@ impl crate::llm::control::Observer for ShellLiveObserver<'_> {
             _ => {}
         }
 
+        if self.verbosity == Verbosity::Trace {
+            let preview: String = event.json().chars().take(180).collect();
+            let painted = ansi_paint(&format!("[trace] {kind}: {preview}"), "dim", self.color);
+            self.write_live(&format!("{painted}\n"), false, None);
+        } else if self.verbosity == Verbosity::Verbose {
+            match kind.as_str() {
+                "http" if clean_display(event.get("phase"), "") == "start" => {
+                    let mt = domain::safe_integer(event.get("maxTokens")).unwrap_or(0);
+                    let th = event.get("thinking").is_some_and(domain::truthy);
+                    let painted = ansi_paint(
+                        &format!("[verbose] turn start: max_tokens={mt} thinking={th}"),
+                        "label",
+                        self.color,
+                    );
+                    self.write_live(&format!("{painted}\n"), false, None);
+                }
+                "usage" | "seat-measurement" => {
+                    let inp = domain::safe_integer(event.get("input")).unwrap_or(0);
+                    let out_t = domain::safe_integer(event.get("output")).unwrap_or(0);
+                    let painted = ansi_paint(
+                        &format!("[verbose] tokens: in={inp} out={out_t}"),
+                        "label",
+                        self.color,
+                    );
+                    self.write_live(&format!("{painted}\n"), false, None);
+                }
+                "finish-reason" => {
+                    let reason = clean_display(event.get("reason"), "-");
+                    let painted = ansi_paint(
+                        &format!("[verbose] finish_reason={reason}"),
+                        "warn",
+                        self.color,
+                    );
+                    self.write_live(&format!("{painted}\n"), false, None);
+                }
+                _ => {}
+            }
+        }
+
         self.sink.receive(&event, self.issue, now_ms);
         for step in self.sink.take_emitted() {
             let skind = clean_display(step.get("kind"), "");
+            if self.verbosity == Verbosity::Quiet && skind != "verdict" {
+                continue;
+            }
             match skind.as_str() {
                 "phase" => {
                     self.stream_acc.clear();
@@ -17202,7 +17663,10 @@ pub async fn start_repl(
         let mut exited = false;
         let was_queue_mgmt = {
             let t = trimmed_line.trim();
-            t.starts_with("/queue") || t.starts_with("/qs") || t.starts_with("/steer")
+            t.starts_with('/')
+                && !t.starts_with("/ask")
+                && !t.starts_with("/run")
+                && !t.starts_with("/retry")
         };
         let mut run_succeeded = false;
         match dispatch_result {
@@ -18825,6 +19289,42 @@ mod tests {
         let status_out = session.dispatch_line("/status").await?;
         assert!(
             matches!(status_out, ShellAction::Continue(ref s) if s.contains("Attachments: 2") && s.contains("Queued Asks: 2"))
+        );
+
+        let v_set = session.dispatch_line("/verbosity verbose").await?;
+        assert_eq!(
+            v_set,
+            ShellAction::Continue("Verbosity set to verbose.\n".to_owned())
+        );
+        assert_eq!(session.verbosity, Verbosity::Verbose);
+        assert_eq!(canonical_command("v"), "verbosity");
+        assert_eq!(canonical_command("i"), "insight");
+        assert_eq!(canonical_command("cron"), "schedule");
+
+        let sched_add = session
+            .dispatch_line("/schedule add daily Check open issues and run regression tests.")
+            .await?;
+        assert!(
+            matches!(sched_add, ShellAction::Continue(ref s) if s.contains("Scheduled job #1 [active] (daily)"))
+        );
+        let sched_cron = session
+            .dispatch_line("/schedule add 0 9 * * 1-5 Triage morning PRs.")
+            .await?;
+        assert!(
+            matches!(sched_cron, ShellAction::Continue(ref s) if s.contains("Scheduled job #2 [active] (0 9 * * 1-5)"))
+        );
+        let sched_pause = session.dispatch_line("/schedule pause 2").await?;
+        assert!(
+            matches!(sched_pause, ShellAction::Continue(ref s) if s.contains("Paused scheduled job #2"))
+        );
+        let sched_run = session.dispatch_line("/schedule run 1").await?;
+        assert!(
+            matches!(sched_run, ShellAction::Continue(ref s) if s.contains("Enqueued scheduled job #1"))
+        );
+
+        let insight_out = session.dispatch_line("/insight").await?;
+        assert!(
+            matches!(insight_out, ShellAction::Continue(ref s) if s.contains("Roster Live Orchestration Insight") && s.contains("verbosity=verbose") && s.contains("Scheduled Autonomy: 1/2 active"))
         );
 
         let _ = fs::remove_dir_all(&root);
