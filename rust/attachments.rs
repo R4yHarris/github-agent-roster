@@ -183,6 +183,28 @@ pub fn resolve_case_insensitive_path(cand: &Path) -> Option<PathBuf> {
     acc.exists().then_some(acc)
 }
 
+pub fn percent_decode_uri_path(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            )
+        {
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| raw.to_owned())
+}
+
 pub fn resolve_attachment_candidate(raw: &str, cwd: &Path, env: &Value) -> Option<PathBuf> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > 2048 {
@@ -196,13 +218,14 @@ pub fn resolve_attachment_candidate(raw: &str, cwd: &Path, env: &Value) -> Optio
         trimmed
     };
     let without_scheme = if let Some(rest) = unquoted.strip_prefix("file:///") {
-        if cfg!(windows) && rest.as_bytes().get(1) == Some(&b':') {
-            rest.to_owned()
+        let decoded = percent_decode_uri_path(rest);
+        if cfg!(windows) && decoded.as_bytes().get(1) == Some(&b':') {
+            decoded
         } else {
-            format!("/{rest}")
+            format!("/{decoded}")
         }
     } else if let Some(rest) = unquoted.strip_prefix("file://") {
-        rest.to_owned()
+        percent_decode_uri_path(rest)
     } else {
         unquoted.to_owned()
     };

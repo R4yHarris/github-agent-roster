@@ -3790,7 +3790,25 @@ impl ShellSession {
                             },
                         ),
                     ]);
-                    let out = format_session_status(&state_val, Some(&self.environment))?;
+                    let mut out = format_session_status(&state_val, Some(&self.environment))?;
+                    let steer_count = match self.steering_inbox.lock() {
+                        Ok(guard) => guard.len(),
+                        Err(poisoned) => poisoned.into_inner().len(),
+                    };
+                    if !self.attachments.is_empty() || steer_count > 0 || !self.ask_queue.is_empty()
+                    {
+                        let q_state = if self.queue_paused {
+                            "paused"
+                        } else {
+                            "active"
+                        };
+                        out.push_str(&format!(
+                            "Attachments: {} | Pending steer: {} | Queued Asks: {} ({q_state})\n",
+                            self.attachments.len(),
+                            steer_count,
+                            self.ask_queue.len()
+                        ));
+                    }
                     return Ok(ShellAction::Continue(out));
                 }
                 let number = crate::start::parse_issue_number(numbers[0])?;
@@ -15966,6 +15984,7 @@ fn terminal_columns() -> usize {
 pub enum EditorStep {
     Continue { changed: bool },
     Submit(String),
+    PasteClipboard,
     ClearScreen,
     CancelLine,
     Eof,
@@ -16425,6 +16444,12 @@ impl LineEditor {
                 0x15 => {
                     pending.drain(0..1);
                     changed |= self.kill_to_start();
+                }
+                0x16 => {
+                    pending.drain(0..1);
+                    if !self.secret_mode {
+                        return EditorStep::PasteClipboard;
+                    }
                 }
                 0x17 => {
                     pending.drain(0..1);
@@ -17016,6 +17041,13 @@ fn read_interactive_line(
                             &mut prev_cursor_row,
                             cols,
                         )?;
+                    }
+                    EditorStep::PasteClipboard => {
+                        stdout
+                            .write_all(b"\r\n")
+                            .and_then(|()| stdout.flush())
+                            .map_err(|e| Error::new("Error", e.to_string()))?;
+                        return Ok(Some("/paste".to_owned()));
                     }
                     EditorStep::ClearScreen => {
                         stdout
@@ -18772,6 +18804,28 @@ mod tests {
         let cands = tab_ed.tab_candidates();
         assert!(cands.contains(&"/queue".to_owned()));
         assert!(cands.contains(&"/quit".to_owned()));
+
+        let mut cv_ed = LineEditor::new(Vec::new(), false);
+        let mut p4 = Vec::new();
+        assert_eq!(
+            cv_ed.feed_bytes(&mut p4, b"\x16"),
+            EditorStep::PasteClipboard
+        );
+
+        let uri_drop = format!(
+            "file://{}",
+            f1.display()
+                .to_string()
+                .replace('\\', "/")
+                .replace(' ', "%20")
+        );
+        let uri_hit = crate::attachments::detect_file_drop(&uri_drop, &root, &env);
+        assert!(uri_hit.is_some());
+
+        let status_out = session.dispatch_line("/status").await?;
+        assert!(
+            matches!(status_out, ShellAction::Continue(ref s) if s.contains("Attachments: 2") && s.contains("Queued Asks: 2"))
+        );
 
         let _ = fs::remove_dir_all(&root);
         Ok(())
