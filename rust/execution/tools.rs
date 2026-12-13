@@ -5249,9 +5249,12 @@ impl Boundary {
             return false;
         }
         let has_adapter = lower.contains("microsoft.net.test.sdk")
-            || lower.contains("\"xunit\"")
-            || lower.contains("\"xunit.v3\"")
-            || lower.contains("\"nunit\"")
+            || lower.contains("microsoft.testing.platform")
+            || lower.contains(
+                "<testingplatformdotnettestsupport>true</testingplatformdotnettestsupport>",
+            )
+            || lower.contains("\"xunit")
+            || lower.contains("\"nunit")
             || lower.contains("\"mstest")
             || lower.contains("\"tunit")
             || lower.contains("<enablenunitrunner>true</enablenunitrunner>")
@@ -7922,6 +7925,9 @@ mod rca_v7_tests {
         ));
         assert!(Boundary::is_dotnet_test_project(
             "<Project><ItemGroup><PackageReference Include=\"Microsoft.NET.Test.Sdk\" /></ItemGroup></Project>"
+        ));
+        assert!(Boundary::is_dotnet_test_project(
+            "<Project><PropertyGroup><OutputType>Exe</OutputType><TestingPlatformDotnetTestSupport>true</TestingPlatformDotnetTestSupport></PropertyGroup><ItemGroup><PackageReference Include=\"xunit.v3.mtp-v2\" Version=\"3.2.0\" /></ItemGroup></Project>"
         ));
         let base = std::env::temp_dir().join(format!("roster-pypath-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
