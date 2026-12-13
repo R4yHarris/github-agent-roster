@@ -499,6 +499,7 @@ pub struct Chat {
     request_count: Cell<u64>,
     last_response: RefCell<Option<LastResponse>>,
     mismatch_reported: Cell<bool>,
+    effort_fallback: RefCell<Option<(String, Option<String>)>>,
 }
 
 fn timeout_value(llm: &Value, field: &str) -> Option<f64> {
@@ -581,6 +582,7 @@ impl Chat {
             request_count: Cell::new(0),
             last_response: RefCell::new(None),
             mismatch_reported: Cell::new(false),
+            effort_fallback: RefCell::new(None),
         }))
     }
 
@@ -713,6 +715,22 @@ impl Chat {
                 Value::object(vec![("include_usage", Value::Boolean(true))]),
             )?;
         }
+        if let Ok(fb) = self.effort_fallback.try_borrow()
+            && let Some((rejected, replacement)) = fb.as_ref()
+            && body
+                .get("reasoning_effort")
+                .is_some_and(|v| is_text(Some(v), rejected))
+        {
+            if let Some(rep) = replacement {
+                put(&mut body, "reasoning_effort", Value::string(rep))?;
+            } else if let Value::Object(fields) = &mut body {
+                fields.retain(|(k, _)| !ascii(&k.0, "reasoning_effort"));
+            }
+        }
+        let effective_effort = body
+            .get("reasoning_effort")
+            .filter(|value| **value != Value::Null)
+            .cloned();
         let body = body.json().into_bytes();
         if body.len() > MAX_RESPONSE_BYTES {
             return Err(Error::type_error(
@@ -723,11 +741,7 @@ impl Chat {
             body,
             model: model.clone(),
             streaming,
-            effort: request
-                .get("reasoning_effort")
-                .filter(|value| **value != Value::Null)
-                .or_else(|| self.llm.get("reasoning_effort"))
-                .cloned(),
+            effort: effective_effort,
         })
     }
 
@@ -909,6 +923,12 @@ impl Chat {
         outgoing: &http::Request,
         context: &mut Attempt<'_, '_, impl Observer>,
     ) -> Result<Completion, Failure> {
+        let mut current_outgoing = http::Request {
+            url: outgoing.url.clone(),
+            method: outgoing.method.clone(),
+            headers: outgoing.headers.clone(),
+            body: outgoing.body.clone(),
+        };
         for attempt in 0..2 {
             context.control.check()?;
             self.check_limit()?;
@@ -949,7 +969,7 @@ impl Chat {
             );
             let response = context
                 .control
-                .wait(transport.send(outgoing), context.observer, None)
+                .wait(transport.send(&current_outgoing), context.observer, None)
                 .await??;
             if !(100..=599).contains(&response.status) {
                 return Err(Failure::chat(
@@ -960,33 +980,68 @@ impl Chat {
             context.status = Some(response.status);
             if !(200..=299).contains(&response.status) {
                 let status = response.status;
-                let transient = matches!(status, 502..=504);
-                let retry = attempt == 0 && (status == 429 || transient);
-                let delay = retry_delay(
-                    response.header("retry-after"),
-                    self.timeout_ms,
-                    clock::now_milliseconds()?,
-                );
-                drop(response);
-                if retry {
-                    context.http_error(Category::Http, false).await?;
-                    context
-                        .control
-                        .wait(
-                            tokio::time::sleep(
-                                Duration::from_millis(delay.trunc().max(1.0) as u64),
-                            ),
-                            context.observer,
-                            None,
-                        )
-                        .await?;
-                    continue;
+                if status == 400
+                    && attempt == 0
+                    && let Some(mut body) = response.body
+                {
+                    let mut err_bytes = Vec::new();
+                    while err_bytes.len() < 4096 {
+                        match context
+                            .control
+                            .wait(body.read(), context.observer, None)
+                            .await
+                        {
+                            Ok(Ok(Some(chunk))) => {
+                                let take = 4096 - err_bytes.len();
+                                err_bytes.extend_from_slice(&chunk[..chunk.len().min(take)]);
+                            }
+                            _ => break,
+                        }
+                    }
+                    let err_text = String::from_utf8_lossy(&err_bytes);
+                    if let Some((new_body, rejected, replacement)) =
+                        fallback_reasoning_effort_body(&current_outgoing.body, &err_text)
+                    {
+                        if let Ok(mut fb) = self.effort_fallback.try_borrow_mut() {
+                            *fb = Some((rejected, replacement));
+                        }
+                        current_outgoing.body = new_body;
+                        continue;
+                    }
+                } else {
+                    let transient = matches!(status, 502..=504);
+                    let retry = attempt == 0 && (status == 429 || transient);
+                    let delay = retry_delay(
+                        response.header("retry-after"),
+                        self.timeout_ms,
+                        clock::now_milliseconds()?,
+                    );
+                    drop(response);
+                    if retry {
+                        context.http_error(Category::Http, false).await?;
+                        context
+                            .control
+                            .wait(
+                                tokio::time::sleep(Duration::from_millis(
+                                    delay.trunc().max(1.0) as u64
+                                )),
+                                context.observer,
+                                None,
+                            )
+                            .await?;
+                        continue;
+                    }
+                    let mut error = Failure::chat(
+                        format!("The LLM request failed (HTTP {status})."),
+                        Category::Http,
+                    );
+                    error.transient = transient;
+                    return Err(error);
                 }
-                let mut error = Failure::chat(
+                let error = Failure::chat(
                     format!("The LLM request failed (HTTP {status})."),
                     Category::Http,
                 );
-                error.transient = transient;
                 return Err(error);
             }
             let payload = match self.read_payload(response, context).await {
@@ -1369,9 +1424,61 @@ impl<O: Observer> Attempt<'_, '_, O> {
     }
 }
 
+fn fallback_reasoning_effort_body(
+    body: &[u8],
+    error_text: &str,
+) -> Option<(Vec<u8>, String, Option<String>)> {
+    let lower = error_text.to_ascii_lowercase();
+    if !lower.contains("reasoning_effort")
+        || !(lower.contains("not supported")
+            || lower.contains("unsupported")
+            || lower.contains("invalid")
+            || lower.contains("unknown"))
+    {
+        return None;
+    }
+    let text = std::str::from_utf8(body).ok()?;
+    let mut parsed = json::parse(&Text::from(text)).ok()?;
+    let rejected = parsed
+        .get("reasoning_effort")
+        .and_then(Value::as_string)
+        .and_then(|s| s.to_utf8().ok())?;
+    let replacement = if rejected == "medium" && lower.contains("low") {
+        Some("low".to_owned())
+    } else if rejected != "none" && lower.contains("none") {
+        Some("none".to_owned())
+    } else {
+        None
+    };
+    if let Some(ref rep) = replacement {
+        put(&mut parsed, "reasoning_effort", Value::string(rep)).ok()?;
+    } else if let Value::Object(fields) = &mut parsed {
+        fields.retain(|(k, _)| !ascii(&k.0, "reasoning_effort"));
+    }
+    Some((parsed.json().into_bytes(), rejected, replacement))
+}
+
 #[cfg(test)]
 mod dsml_tests {
     use super::*;
+
+    #[test]
+    fn fallback_reasoning_effort_maps_unsupported_medium_to_low_or_omits() {
+        let req = br#"{"model":"qwen4-35b-a3b","reasoning_effort":"medium","messages":[]}"#;
+        let err = r#"{"error":{"code":400,"message":"reasoning_effort \"medium\" is not supported by the chat template, supported levels: low, high, xhigh"}}"#;
+        let (body, rejected, rep) = fallback_reasoning_effort_body(req, err).unwrap_or_default();
+        assert_eq!(rejected, "medium");
+        assert_eq!(rep.as_deref(), Some("low"));
+        let out = String::from_utf8_lossy(&body);
+        assert!(out.contains("\"reasoning_effort\":\"low\""));
+
+        let err2 = r#"{"error":{"message":"Unknown parameter: reasoning_effort"}}"#;
+        let (body2, rejected2, rep2) =
+            fallback_reasoning_effort_body(req, err2).unwrap_or_default();
+        assert_eq!(rejected2, "medium");
+        assert_eq!(rep2, None);
+        assert!(!String::from_utf8_lossy(&body2).contains("reasoning_effort"));
+    }
 
     #[test]
     fn parse_completion_recovers_leaked_dsml_tool_calls() -> Result<(), Failure> {
