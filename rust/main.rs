@@ -556,6 +556,37 @@ fn run(args: &[String]) -> Result<Output, Error> {
                 .map_err(|_| Error::new("Error", "Cannot resolve the invocation directory"))?;
             return local_cli::list_fleet(&cwd, &environment()?).map(Output::success);
         }
+        local_cli::Command::Insight(flags) => {
+            let cwd = env::current_dir()
+                .map_err(|_| Error::new("Error", "Cannot resolve the invocation directory"))?;
+            let environment = environment()?;
+            let installation = config::default_installation_root(&environment)?;
+            let mut session = github_agent_roster::shell::ShellSession::new(
+                &cwd,
+                &installation,
+                &environment,
+                debug_flag,
+            )?;
+            let cmd = if flags.is_empty() {
+                "/insight".to_owned()
+            } else {
+                format!("/insight {}", flags.join(" "))
+            };
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|_| {
+                    Error::new(
+                        "RuntimeUnavailable",
+                        "Cannot initialize the native invocation runtime",
+                    )
+                })?;
+            let out = match runtime.block_on(session.dispatch_line(&cmd))? {
+                github_agent_roster::shell::ShellAction::Continue(text) => text,
+                _ => String::new(),
+            };
+            return Ok(Output::success(out));
+        }
         local_cli::Command::CopilotDoctor(options) => {
             let report = github_agent_roster::capabilities::check_copilot_doctor(&options)?;
             let stdout = github_agent_roster::capabilities::format_copilot_doctor(&report)?;

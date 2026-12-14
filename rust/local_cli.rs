@@ -122,6 +122,7 @@ pub enum Command {
     CopilotDoctor(crate::capabilities::CopilotDoctorOptions),
     OpenShellDoctor(crate::openshell::OpenShellDoctorOptions),
     FleetList,
+    Insight(Vec<String>),
     History(history::Request),
     Clean(crate::state::clean::CliOptions),
     Bench,
@@ -343,6 +344,9 @@ pub fn subcommand_help(name: &str) -> Option<&'static str> {
         "fleet" => Some(
             "Usage:\n  roster fleet list\n\nLists checked canonical fleet profiles without probing endpoints.\n",
         ),
+        "insight" => Some(
+            "Usage:\n  roster insight [--probe|--bench|--plan|--json|--route DIFF FILES]\n\nShows live 1-to-N fleet capacity, endpoint health, hardware tok/s benchmarks, parallel dispatch plans, or JSON telemetry.\n",
+        ),
         "clean" => Some(
             "Usage:\n  roster clean [--target issue|repo|machine-history|curated-memory] [--issue N] [--store DIR] [--scope SCOPE] [--state-root PATH] [--exclude NAME]... [--execute --yes]\n\nDry-runs cleanup by default; pass --execute --yes to delete selected state.\n",
         ),
@@ -450,6 +454,7 @@ pub fn parse(args: &[String]) -> Result<Command, Error> {
             Command::OpenShellDoctor(crate::openshell::parse_openshell_doctor_args(rest)?),
         ),
         [command, operation] if command == "fleet" && operation == "list" => Ok(Command::FleetList),
+        [command, flags @ ..] if command == "insight" => Ok(Command::Insight(flags.to_vec())),
         [command, flags @ ..] if command == "history" => {
             Ok(Command::History(history::Request::parse(flags)?))
         }

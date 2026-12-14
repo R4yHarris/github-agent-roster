@@ -3969,6 +3969,10 @@ impl ShellSession {
                 )))
             }
             "insight" => {
+                if raw_args == "--json" || raw_args == "json" {
+                    let out = self.format_orchestration_insight_json()?;
+                    return Ok(ShellAction::Continue(self.redact_text(&out)?));
+                }
                 if let Some(ev_rest) = raw_args.strip_prefix("--events").map(str::trim) {
                     let count = if ev_rest.is_empty() {
                         20_usize
@@ -6301,6 +6305,91 @@ impl ShellSession {
         self.record_event(format!("insight --bench ({} profile(s))", results.len()));
         out.push_str("Saved benchmark telemetry to .roster/fleet-benchmarks.json (0600).\n");
         Ok(out)
+    }
+
+    pub fn format_orchestration_insight_json(&self) -> Result<String, Error> {
+        let root = self.current_root();
+        let fleet_cat =
+            crate::fleet::load_with_env(&root, Some(&self.installation), Some(&self.environment))
+                .ok();
+        let benchmarks = self.load_fleet_benchmarks();
+        let mut profiles_json = Vec::new();
+        let mut total_slots = 0_u64;
+        if let Some(ref fleet) = fleet_cat {
+            for p in fleet.profiles() {
+                let v = p.as_value();
+                let id = clean_display(v.get("id"), "-");
+                let pm = clean_display(v.get("model"), "-");
+                let hw = clean_display(v.get("hardware"), "unspecified");
+                let ctx = domain::safe_integer(v.get("context_max")).unwrap_or(0);
+                let conc = domain::safe_integer(v.get("concurrency"))
+                    .unwrap_or(1)
+                    .max(1);
+                total_slots = total_slots.saturating_add(conc);
+                let bench = benchmarks.get(&id);
+                profiles_json.push(Value::object(vec![
+                    ("id", Value::string(&id)),
+                    ("model", Value::string(&pm)),
+                    ("hardware", Value::string(&hw)),
+                    ("context_max", Value::Number(ctx as f64)),
+                    ("concurrency", Value::Number(conc as f64)),
+                    (
+                        "tok_per_sec",
+                        bench.map_or(Value::Null, |b| Value::Number(b.tok_per_sec)),
+                    ),
+                    (
+                        "latency_ms",
+                        bench.map_or(Value::Null, |b| Value::Number(b.latency_ms as f64)),
+                    ),
+                    (
+                        "status",
+                        bench.map_or_else(
+                            || Value::string("unprobed"),
+                            |b| Value::string(&b.status),
+                        ),
+                    ),
+                ]));
+            }
+        }
+        let steer_count = match self.steering_inbox.lock() {
+            Ok(g) => g.len(),
+            Err(p) => p.into_inner().len(),
+        };
+        let now_epoch = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let sched_json = self
+            .schedules
+            .iter()
+            .map(|j| {
+                Value::object(vec![
+                    ("id", Value::Number(j.id as f64)),
+                    ("interval", Value::string(&j.interval)),
+                    ("enabled", Value::Boolean(j.enabled)),
+                    (
+                        "next_due",
+                        Value::string(&format_schedule_eta(j, now_epoch)),
+                    ),
+                    ("ask", Value::string(&j.ask)),
+                ])
+            })
+            .collect();
+        let payload = Value::object(vec![
+            ("verbosity", Value::string(self.verbosity.as_str())),
+            ("total_worker_slots", Value::Number(total_slots as f64)),
+            ("fleet_profiles", Value::Array(profiles_json)),
+            ("attachments", Value::Number(self.attachments.len() as f64)),
+            ("steering_pending", Value::Number(steer_count as f64)),
+            ("ask_queue_len", Value::Number(self.ask_queue.len() as f64)),
+            ("queue_paused", Value::Boolean(self.queue_paused)),
+            ("autonomy_enabled", Value::Boolean(self.autonomy_enabled)),
+            ("schedules", Value::Array(sched_json)),
+            (
+                "events_recorded",
+                Value::Number(self.event_log.len() as f64),
+            ),
+        ]);
+        Ok(format!("{}\n", payload.pretty()))
     }
 
     pub fn format_fleet_velocity_plan(&mut self) -> Result<String, Error> {
@@ -17246,7 +17335,9 @@ fn slash_subcommand_candidates(cmd: &str) -> &'static [&'static str] {
         ],
         "/steer" => &["list", "clear"],
         "/verbosity" | "/v" | "/loglevel" => &["quiet", "normal", "verbose", "trace"],
-        "/insight" | "/i" => &["--probe", "--bench", "--plan", "--route", "--events"],
+        "/insight" | "/i" => &[
+            "--probe", "--bench", "--plan", "--route", "--events", "--json",
+        ],
         "/schedule" | "/cron" => &["list", "add", "pause", "resume", "run", "drop", "clear"],
         "/autonomy" | "/auto" => &["status", "on", "off", "tick"],
         "/attach" | "/paste" => &["list", "clear", "drop"],
@@ -18083,6 +18174,24 @@ pub fn route_live_run_line(
     let trimmed = clean.trim();
     if trimmed.is_empty() {
         return None;
+    }
+    if trimmed == "/steer clear" {
+        let cleared = match steering_inbox.lock() {
+            Ok(mut guard) => {
+                let n = guard.len();
+                guard.clear();
+                n
+            }
+            Err(poisoned) => {
+                let mut guard = poisoned.into_inner();
+                let n = guard.len();
+                guard.clear();
+                n
+            }
+        };
+        return Some(format!(
+            "[Steer] Cleared {cleared} pending steering note(s).\n"
+        ));
     }
     if trimmed == "/steer" || trimmed == "/steer list" {
         let notes = match steering_inbox.lock() {
@@ -20524,6 +20633,14 @@ mod tests {
             ),
         )?;
         assert_eq!(rs_tests, vec![Text::from("active_case")]);
+
+        let json_ins = session.dispatch_line("/insight --json").await?;
+        assert!(
+            matches!(json_ins, ShellAction::Continue(ref s) if s.contains("\"total_worker_slots\"") && s.contains("\"verbosity\""))
+        );
+        let cleared_live =
+            route_live_run_line("/steer clear", &live_steer, &live_q).unwrap_or_default();
+        assert!(cleared_live.contains("Cleared 1 pending steering note"));
 
         let _ = fs::remove_dir_all(&root);
         Ok(())
