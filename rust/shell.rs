@@ -4901,6 +4901,23 @@ impl ShellSession {
                         "Starting queued Ask: {next}\n{out}"
                     )));
                 }
+                if let Some(edit_args) = raw_args.strip_prefix("edit ").map(str::trim) {
+                    if let Some((num_str, replacement)) = edit_args.split_once(char::is_whitespace)
+                        && let Ok(idx) = num_str.trim().parse::<usize>()
+                        && idx >= 1
+                        && idx <= self.ask_queue.len()
+                        && !replacement.trim().is_empty()
+                    {
+                        let updated = replacement.trim().to_owned();
+                        self.ask_queue[idx - 1] = updated.clone();
+                        return Ok(ShellAction::Continue(format!(
+                            "Updated queued Ask #{idx}: {updated}\n"
+                        )));
+                    }
+                    return Err(Error::type_error(
+                        "Use /queue edit N <NEW_ASK> with a valid queue position. Use /queue list.",
+                    ));
+                }
                 if let Some(num_str) = raw_args.strip_prefix("next ").map(str::trim) {
                     if let Ok(idx) = num_str.parse::<usize>()
                         && idx >= 1
@@ -17199,6 +17216,7 @@ pub struct LineEditor {
     pastes_dir: Option<PathBuf>,
     paste_counter: usize,
     kill_buffer: String,
+    undo_stack: Vec<(Vec<char>, usize)>,
     cwd: PathBuf,
 }
 
@@ -17224,7 +17242,7 @@ fn common_prefix(matches: &[String]) -> String {
 fn slash_subcommand_candidates(cmd: &str) -> &'static [&'static str] {
     match cmd {
         "/queue" | "/q" => &[
-            "list", "add", "next", "move", "pause", "resume", "run", "drop", "clear",
+            "list", "add", "edit", "next", "move", "pause", "resume", "run", "drop", "clear",
         ],
         "/steer" => &["list", "clear"],
         "/verbosity" | "/v" | "/loglevel" => &["quiet", "normal", "verbose", "trace"],
@@ -17252,8 +17270,26 @@ impl LineEditor {
             pastes_dir: None,
             paste_counter: 0,
             kill_buffer: String::new(),
+            undo_stack: Vec::new(),
             cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
         }
+    }
+
+    fn push_undo(&mut self) {
+        if self.undo_stack.len() >= 32 {
+            self.undo_stack.remove(0);
+        }
+        self.undo_stack.push((self.chars.clone(), self.cursor));
+    }
+
+    pub fn undo(&mut self) -> bool {
+        let Some((prev_chars, prev_cursor)) = self.undo_stack.pop() else {
+            return false;
+        };
+        self.chars = prev_chars;
+        self.cursor = prev_cursor.min(self.chars.len());
+        self.history_index = None;
+        true
     }
 
     pub fn with_cwd(mut self, cwd: &Path) -> Self {
@@ -17481,6 +17517,7 @@ impl LineEditor {
         if self.cursor == 0 {
             return false;
         }
+        self.push_undo();
         let end = self.cursor;
         self.move_word_left();
         let start = self.cursor;
@@ -17492,6 +17529,7 @@ impl LineEditor {
 
     pub fn kill_to_end(&mut self) -> bool {
         if self.cursor < self.chars.len() {
+            self.push_undo();
             self.kill_buffer = self.chars[self.cursor..].iter().collect();
             self.chars.truncate(self.cursor);
             self.history_index = None;
@@ -17503,6 +17541,7 @@ impl LineEditor {
 
     pub fn kill_to_start(&mut self) -> bool {
         if self.cursor > 0 {
+            self.push_undo();
             self.kill_buffer = self.chars[0..self.cursor].iter().collect();
             self.chars.drain(0..self.cursor);
             self.cursor = 0;
@@ -17784,6 +17823,10 @@ impl LineEditor {
                 0x19 => {
                     pending.drain(0..1);
                     changed |= self.yank();
+                }
+                0x1a => {
+                    pending.drain(0..1);
+                    changed |= self.undo();
                 }
                 0x0c => {
                     pending.drain(0..1);
@@ -20453,6 +20496,34 @@ mod tests {
         session.record_event("test-event".to_owned());
         let ev_out = session.dispatch_line("/insight --events 5").await?;
         assert!(matches!(ev_out, ShellAction::Continue(ref s) if s.contains("test-event")));
+
+        let mut undo_ed = LineEditor::new(vec![], false).with_cwd(&root);
+        let mut ubuf = Vec::new();
+        let _ = undo_ed.feed_bytes(&mut ubuf, b"refactor parser engine\x15");
+        assert_eq!(undo_ed.text(), "");
+        let _ = undo_ed.feed_bytes(&mut ubuf, b"\x1a");
+        assert_eq!(undo_ed.text(), "refactor parser engine");
+
+        let _ = session.dispatch_line("/queue clear").await?;
+        let _ = session.dispatch_line("/queue add original ask").await?;
+        let ed_q = session
+            .dispatch_line("/queue edit 1 updated focused ask")
+            .await?;
+        assert!(
+            matches!(ed_q, ShellAction::Continue(ref s) if s.contains("Updated queued Ask #1"))
+        );
+        assert_eq!(
+            session.ask_queue.first().map(String::as_str),
+            Some("updated focused ask")
+        );
+
+        let rs_tests = crate::execution::substance::counterfactual_names(
+            "tests/test_bytes.rs",
+            &Text::from(
+                "#[test]\nfn active_case() {}\n\n#[test]\n#[ignore]\nfn skipped_case() {}\n\n#[cfg(target_arch = \"wasm32\")]\n#[test]\nfn wasm_only() {}\n",
+            ),
+        )?;
+        assert_eq!(rs_tests, vec![Text::from("active_case")]);
 
         let _ = fs::remove_dir_all(&root);
         Ok(())

@@ -6176,7 +6176,14 @@ impl Boundary {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(secure::io_error("Read tests directory", &tests_root, error)),
         }
-        let tests = policy::expand_shards(&relevant, &available, &effective_scope)?;
+        let mut tests = policy::expand_shards(&relevant, &available, &effective_scope)?;
+        tests.retain(|file| {
+            let is_bench = file.starts_with("benchmarks/")
+                || file.starts_with("benches/")
+                || file.contains("/benchmarks/")
+                || file.contains("/benches/");
+            !is_bench || effective_scope.iter().any(|s| s == file)
+        });
         for file in &tests {
             regular(&self.root, file, MAX_FILE_BYTES)?
                 .ok_or_else(|| denied("Selected test file disappeared"))?;
@@ -6581,6 +6588,18 @@ impl Boundary {
             let cand = base.join("node_modules").join("vitest").join("vitest.mjs");
             if cand.is_file() {
                 return Some(cand);
+            }
+        }
+        if let Some(node_path) = std::env::var_os("NODE_PATH") {
+            for dir in std::env::split_paths(&node_path) {
+                let direct = dir.join("vitest").join("vitest.mjs");
+                if direct.is_file() {
+                    return Some(direct);
+                }
+                let nested = dir.join("node_modules").join("vitest").join("vitest.mjs");
+                if nested.is_file() {
+                    return Some(nested);
+                }
             }
         }
         None

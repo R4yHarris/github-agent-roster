@@ -609,7 +609,10 @@ pub async fn run(
         if !(substance::is_test_file(file)? || file.ends_with(".rs"))
             || crate::planning::forbidden_read(file)
             || (file.ends_with(".rs")
-                && (!owner.root().join("Cargo.toml").is_file()
+                && (file.starts_with("shared/")
+                    || file.contains("/shared/")
+                    || file.starts_with("tests/common/")
+                    || !owner.root().join("Cargo.toml").is_file()
                     || file.starts_with("src/")
                     || file
                         .split_once("/src/")
