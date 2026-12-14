@@ -1226,5 +1226,33 @@ fn typescript_grounding_indexes_exported_interfaces_and_types_with_actionable_fe
         errs.iter()
             .any(|e| e.contains("actual exports: Config, ConfigMode"))
     );
+
+    let mono_files = vec![
+        "library/src/actions/brand/brand.ts".to_owned(),
+        "codemod/zod-to-valibot/src/transform/validators/brand.ts".to_owned(),
+    ];
+    let mono_sources = vec![(
+        "library/src/actions/brand/brand.ts".to_owned(),
+        Text::from("export function brand() { return 1; }\n"),
+    )];
+    let mono_index = grounding::index_sources(&mono_files, &mono_sources)?;
+    let mono_design = Value::object(vec![(
+        "new_exports",
+        Value::Array(vec![Value::object(vec![
+            (
+                "file",
+                Value::string("codemod/zod-to-valibot/src/transform/validators/brand.ts"),
+            ),
+            ("name", Value::string("brand")),
+        ])]),
+    )]);
+    let mono_errs = grounding::errors(
+        &[],
+        Some(&mono_design),
+        &mono_files,
+        "Add brand transform in codemod",
+        Some(&mono_index),
+    )?;
+    assert!(mono_errs.is_empty(), "{mono_errs:?}");
     Ok(())
 }

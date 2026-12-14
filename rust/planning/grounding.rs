@@ -608,6 +608,33 @@ fn name_field(input: &Value, name: &str) -> Result<String, Error> {
     text(required(input, name)?, "Design fields must be text")
 }
 
+fn workspace_package_key(path: &str) -> &str {
+    let mut parts = path.split('/');
+    let first = parts.next().unwrap_or("");
+    if matches!(
+        first,
+        "packages" | "apps" | "codemod" | "codemods" | "crates"
+    ) {
+        if let Some(second) = parts.next() {
+            let end = first.len() + 1 + second.len();
+            if end <= path.len() {
+                return &path[..end];
+            }
+        }
+    }
+    first
+}
+
+fn same_workspace_package(left: &str, right: &str) -> bool {
+    let lp = workspace_package_key(left);
+    let rp = workspace_package_key(right);
+    if lp == rp {
+        return true;
+    }
+    let is_single_pkg_dir = |k: &str| matches!(k, "src" | "lib" | "tests" | "test");
+    is_single_pkg_dir(lp) && is_single_pkg_dir(rp)
+}
+
 fn runtime_global(name: &str) -> bool {
     const GLOBALS: &str = "AbortController AbortSignal AggregateError Array ArrayBuffer BTreeMap BTreeSet BigInt BigInt64Array BigUint64Array Boolean Box BroadcastChannel Buffer ByteLengthQueuingStrategy CompressionStream CountQueuingStrategy CryptoKey CustomEvent DataView Date DecompressionStream Error EvalError Event EventTarget FinalizationRegistry Float32Array Float64Array FormData Future HashMap HashSet Headers HTMLElement Int16Array Int32Array Int8Array JSON KeyboardEvent Map Math MessageChannel MessageEvent MessagePort MouseEvent Mutex NaN Number Object Option Path PathBuf PerformanceEntry PerformanceMark PerformanceMeasure PerformanceObserver PerformanceObserverEntryList PerformanceResourceTiming Pin Promise Proxy RangeError ReadableByteStreamController ReadableStream ReadableStreamBYOBReader ReadableStreamBYOBRequest ReadableStreamDefaultController ReadableStreamDefaultReader ReferenceError Reflect RegExp Request Response Result RwLock Set SharedArrayBuffer String SubtleCrypto Symbol SyntaxError TextDecoder TextDecoderStream TextEncoder TextEncoderStream TransformStream TransformStreamDefaultController TypeError URL URLSearchParams Uint16Array Uint32Array Uint8Array Uint8ClampedArray Vec WeakMap WeakRef WeakSet WebAssembly WritableStream WritableStreamDefaultController WritableStreamDefaultWriter __defineGetter__ __defineSetter__ __lookupGetter__ __lookupSetter__ after afterEach assert before beforeEach clearImmediate clearInterval clearTimeout console decodeURI decodeURIComponent describe document encodeURI encodeURIComponent fetch globalThis hasOwnProperty isFinite isNaN isPrototypeOf it localStorage navigator parseFloat parseInt process propertyIsEnumerable queueMicrotask sessionStorage setImmediate setInterval setTimeout structuredClone test toLocaleString toString valueOf window";
     GLOBALS
@@ -744,10 +771,9 @@ pub fn errors(
             && !file.ends_with(".py")
             && !file.ends_with(".cs")
             && !file.ends_with(".java")
-            && let Some((owner, _)) = index
-                .exports_by_file
-                .iter()
-                .find(|(other, names)| other != &file && names.contains(&name))
+            && let Some((owner, _)) = index.exports_by_file.iter().find(|(other, names)| {
+                other != &file && same_workspace_package(other, &file) && names.contains(&name)
+            })
         {
             errors.push(format!("design.new_exports `{name}` already exists in `{owner}`; extend that module instead"));
         }

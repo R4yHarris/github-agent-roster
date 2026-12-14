@@ -4361,6 +4361,25 @@ impl Boundary {
         names
     }
 
+    fn timeout_as_recoverable_test_failure(
+        outcome: Result<ObservedProcess, Error>,
+        timeout_ms: u64,
+    ) -> Result<ObservedProcess, Error> {
+        match outcome {
+            Ok(out) => Ok(out),
+            Err(err) if err.code == Some("ETIMEDOUT") => Ok(ObservedProcess {
+                exit: 124,
+                stdout: Vec::new(),
+                stderr: format!(
+                    "Test runner timed out after {}s (possible infinite loop or deadlock in recent edit); fix the cause and re-run tests.\n",
+                    timeout_ms / 1000
+                )
+                .into_bytes(),
+            }),
+            Err(err) => Err(err),
+        }
+    }
+
     async fn dotnet_checks(
         &self,
         scope: &[String],
@@ -4795,16 +4814,18 @@ impl Boundary {
                 run_args.extend(mtp_filter_args.iter().cloned());
             }
             commands.push(format!("dotnet {}", run_args.join(" ")));
-            let mut out = self
-                .process_in_dir(
+            let mut out = Self::timeout_as_recoverable_test_failure(
+                self.process_in_dir(
                     &dotnet_cwd,
                     &dotnet,
                     &run_args,
                     &environment,
-                    policy::FULL_TEST_TIMEOUT_MS,
+                    dotnet_test_timeout_ms,
                     4 * 1024 * 1024,
                 )
-                .await?;
+                .await,
+                dotnet_test_timeout_ms,
+            )?;
             if out.exit != 0 {
                 let mtp_combined = format!(
                     "{}\n{}",
@@ -4818,16 +4839,18 @@ impl Boundary {
                     let mut xunit_args = mtp_args.clone();
                     xunit_args.extend(xunit_filter_args);
                     commands.push(format!("dotnet {}", xunit_args.join(" ")));
-                    out = self
-                        .process_in_dir(
+                    out = Self::timeout_as_recoverable_test_failure(
+                        self.process_in_dir(
                             &dotnet_cwd,
                             &dotnet,
                             &xunit_args,
                             &environment,
-                            policy::FULL_TEST_TIMEOUT_MS,
+                            dotnet_test_timeout_ms,
                             4 * 1024 * 1024,
                         )
-                        .await?;
+                        .await,
+                        dotnet_test_timeout_ms,
+                    )?;
                     if out.exit != 0 {
                         let xunit_out = format!(
                             "{}\n{}",
@@ -4838,8 +4861,8 @@ impl Boundary {
                             || xunit_out.contains("error: unknown option:")
                         {
                             commands.push(format!("dotnet {}", mtp_args.join(" ")));
-                            out = self
-                                .process_in_dir(
+                            out = Self::timeout_as_recoverable_test_failure(
+                                self.process_in_dir(
                                     &dotnet_cwd,
                                     &dotnet,
                                     &mtp_args,
@@ -4847,7 +4870,9 @@ impl Boundary {
                                     dotnet_test_timeout_ms,
                                     4 * 1024 * 1024,
                                 )
-                                .await?;
+                                .await,
+                                dotnet_test_timeout_ms,
+                            )?;
                         }
                     }
                 } else if Self::is_dotnet_nbgv_shallow_error(&mtp_combined) {
@@ -4860,8 +4885,8 @@ impl Boundary {
                         nbgv_args.extend(mtp_filter_args);
                     }
                     commands.push(format!("dotnet {}", nbgv_args.join(" ")));
-                    out = self
-                        .process_in_dir(
+                    out = Self::timeout_as_recoverable_test_failure(
+                        self.process_in_dir(
                             &dotnet_cwd,
                             &dotnet,
                             &nbgv_args,
@@ -4869,21 +4894,26 @@ impl Boundary {
                             dotnet_test_timeout_ms,
                             4 * 1024 * 1024,
                         )
-                        .await?;
+                        .await,
+                        dotnet_test_timeout_ms,
+                    )?;
                 }
             }
             out
         } else {
             commands.push(format!("dotnet {}", args.join(" ")));
-            self.process_in_dir(
-                &dotnet_cwd,
-                &dotnet,
-                &args,
-                &environment,
+            Self::timeout_as_recoverable_test_failure(
+                self.process_in_dir(
+                    &dotnet_cwd,
+                    &dotnet,
+                    &args,
+                    &environment,
+                    dotnet_test_timeout_ms,
+                    4 * 1024 * 1024,
+                )
+                .await,
                 dotnet_test_timeout_ms,
-                4 * 1024 * 1024,
-            )
-            .await?
+            )?
         };
         if output.exit != 0 && !used_mtp {
             let combined_dotnet = format!(
