@@ -16729,6 +16729,8 @@ pub struct LineEditor {
     cursor: usize,
     history: Vec<String>,
     history_index: Option<usize>,
+    reverse_search_query: Option<String>,
+    reverse_search_idx: Option<usize>,
     saved_draft: String,
     secret_mode: bool,
     in_bracketed_paste: bool,
@@ -16739,6 +16741,40 @@ pub struct LineEditor {
     cwd: PathBuf,
 }
 
+fn common_prefix(matches: &[String]) -> String {
+    let Some((first, rest)) = matches.split_first() else {
+        return String::new();
+    };
+    let mut prefix: Vec<char> = first.chars().collect();
+    for item in rest {
+        let mut len = 0;
+        for (a, b) in prefix.iter().zip(item.chars()) {
+            if *a == b {
+                len += 1;
+            } else {
+                break;
+            }
+        }
+        prefix.truncate(len);
+    }
+    prefix.into_iter().collect()
+}
+
+fn slash_subcommand_candidates(cmd: &str) -> &'static [&'static str] {
+    match cmd {
+        "/queue" | "/q" => &[
+            "list", "add", "next", "move", "pause", "resume", "run", "drop", "clear",
+        ],
+        "/steer" => &["list", "clear"],
+        "/verbosity" | "/v" | "/loglevel" => &["quiet", "normal", "verbose", "trace"],
+        "/insight" | "/i" => &["--probe", "--route"],
+        "/schedule" | "/cron" => &["list", "add", "pause", "resume", "run", "drop", "clear"],
+        "/autonomy" | "/auto" => &["status", "on", "off", "tick"],
+        "/attach" | "/paste" => &["list", "clear", "drop"],
+        _ => &[],
+    }
+}
+
 impl LineEditor {
     pub fn new(history: Vec<String>, secret_mode: bool) -> Self {
         Self {
@@ -16746,6 +16782,8 @@ impl LineEditor {
             cursor: 0,
             history,
             history_index: None,
+            reverse_search_query: None,
+            reverse_search_idx: None,
             saved_draft: String::new(),
             secret_mode,
             in_bracketed_paste: false,
@@ -16819,6 +16857,19 @@ impl LineEditor {
                 }
             }
         }
+        if let Some((cmd, rest)) = current.split_once(' ') {
+            let sub_opts = slash_subcommand_candidates(cmd);
+            if !sub_opts.is_empty() && !rest.contains(' ') {
+                let matching: Vec<String> = sub_opts
+                    .iter()
+                    .filter(|opt| opt.starts_with(rest))
+                    .map(|opt| (*opt).to_owned())
+                    .collect();
+                if matching.len() > 1 {
+                    return matching;
+                }
+            }
+        }
         if let Some(rest) = current
             .strip_prefix("/paste ")
             .or_else(|| current.strip_prefix("/attach "))
@@ -16831,6 +16882,34 @@ impl LineEditor {
             }
         }
         Vec::new()
+    }
+
+    pub fn reverse_history_search(&mut self) -> bool {
+        if self.secret_mode || self.history.is_empty() {
+            return false;
+        }
+        let query = match &self.reverse_search_query {
+            Some(q) => q.clone(),
+            None => {
+                let current = self.text();
+                self.saved_draft = current.clone();
+                self.reverse_search_query = Some(current.clone());
+                current
+            }
+        };
+        let query_lower = query.to_ascii_lowercase();
+        let start_before = self.reverse_search_idx.unwrap_or(self.history.len());
+        for idx in (0..start_before).rev() {
+            let entry = &self.history[idx];
+            if query_lower.is_empty() || entry.to_ascii_lowercase().contains(&query_lower) {
+                self.reverse_search_idx = Some(idx);
+                self.history_index = Some(idx);
+                self.chars = entry.chars().collect();
+                self.cursor = self.chars.len();
+                return true;
+            }
+        }
+        false
     }
 
     pub fn text(&self) -> String {
@@ -16911,6 +16990,8 @@ impl LineEditor {
         self.chars.insert(self.cursor, ch);
         self.cursor += 1;
         self.history_index = None;
+        self.reverse_search_query = None;
+        self.reverse_search_idx = None;
         true
     }
 
@@ -17057,6 +17138,34 @@ impl LineEditor {
                 [] => false,
             };
         }
+        if let Some((cmd, rest)) = current.split_once(' ') {
+            let sub_opts = slash_subcommand_candidates(cmd);
+            if !sub_opts.is_empty() && !rest.contains(' ') {
+                let matching: Vec<String> = sub_opts
+                    .iter()
+                    .filter(|opt| opt.starts_with(rest))
+                    .map(|opt| (*opt).to_owned())
+                    .collect();
+                match matching.as_slice() {
+                    [only] => {
+                        let next_text = format!("{cmd} {only} ");
+                        self.chars = next_text.chars().collect();
+                        self.cursor = self.chars.len();
+                        return true;
+                    }
+                    items if items.len() > 1 => {
+                        let lcp = common_prefix(items);
+                        if lcp.len() > rest.len() {
+                            let next_text = format!("{cmd} {lcp}");
+                            self.chars = next_text.chars().collect();
+                            self.cursor = self.chars.len();
+                            return true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
         if let Some(at_pos) = current.rfind('@') {
             if at_pos == 0
                 || current
@@ -17074,6 +17183,15 @@ impl LineEditor {
                         self.cursor = self.chars.len();
                         return true;
                     }
+                    if matches.len() > 1 {
+                        let lcp = common_prefix(&matches);
+                        if lcp.len() > partial.len() {
+                            let next_text = format!("{}@{lcp}", &current[..at_pos]);
+                            self.chars = next_text.chars().collect();
+                            self.cursor = self.chars.len();
+                            return true;
+                        }
+                    }
                 }
             }
         }
@@ -17090,6 +17208,15 @@ impl LineEditor {
                     self.chars = next_text.chars().collect();
                     self.cursor = self.chars.len();
                     return true;
+                }
+                if matches.len() > 1 {
+                    let lcp = common_prefix(&matches);
+                    if lcp.len() > rest.len() {
+                        let next_text = format!("{prefix}{lcp}");
+                        self.chars = next_text.chars().collect();
+                        self.cursor = self.chars.len();
+                        return true;
+                    }
                 }
             }
         }
@@ -17174,6 +17301,10 @@ impl LineEditor {
                 0x0b => {
                     pending.drain(0..1);
                     changed |= self.kill_to_end();
+                }
+                0x12 => {
+                    pending.drain(0..1);
+                    changed |= self.reverse_history_search();
                 }
                 0x15 => {
                     pending.drain(0..1);
@@ -17449,6 +17580,47 @@ pub fn route_live_run_line(
     if trimmed.is_empty() {
         return None;
     }
+    if trimmed == "/steer" || trimmed == "/steer list" {
+        let notes = match steering_inbox.lock() {
+            Ok(guard) => guard.iter().cloned().collect::<Vec<_>>(),
+            Err(poisoned) => poisoned.into_inner().iter().cloned().collect::<Vec<_>>(),
+        };
+        if notes.is_empty() {
+            return Some("[Steer] No pending mid-run steering notes. Type /steer TEXT to guide the next coder turn.\n".to_owned());
+        }
+        let body = notes
+            .iter()
+            .enumerate()
+            .map(|(i, n)| format!("  {}. {}", i + 1, n.chars().take(100).collect::<String>()))
+            .collect::<Vec<_>>()
+            .join("\n");
+        return Some(format!(
+            "[Steer] {} pending note(s):\n{body}\n",
+            notes.len()
+        ));
+    }
+    if trimmed == "/queue" || trimmed == "/queue list" || trimmed == "/q" {
+        let items = match live_queue.lock() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        };
+        if items.is_empty() {
+            return Some(
+                "[Queue] No live-queued Asks yet. Type /queue TEXT to schedule the next Ask.\n"
+                    .to_owned(),
+            );
+        }
+        let body = items
+            .iter()
+            .enumerate()
+            .map(|(i, a)| format!("  {}. {}", i + 1, a.chars().take(100).collect::<String>()))
+            .collect::<Vec<_>>()
+            .join("\n");
+        return Some(format!(
+            "[Queue] {} live-queued Ask(s):\n{body}\n",
+            items.len()
+        ));
+    }
     if let Some(note) = trimmed.strip_prefix("/steer").map(str::trim) {
         if note.is_empty() || note.len() > 2048 {
             return Some("Use /steer TEXT (max 2048 chars).\n".to_owned());
@@ -17564,6 +17736,7 @@ impl LiveRunInputGuard {
                     Ok(0) => continue,
                     Ok(n) => {
                         let text = String::from_utf8_lossy(&buf[..n]);
+                        let mut out = std::io::stdout();
                         for ch in text.chars() {
                             match ch {
                                 '\r' | '\n' => {
@@ -17573,17 +17746,34 @@ impl LiveRunInputGuard {
                                         &steering_inbox,
                                         &live_queue,
                                     ) {
-                                        let mut out = std::io::stdout();
-                                        let _ = out.write_all(b"\r\n");
+                                        let _ = out.write_all(b"\r\x1b[2K");
                                         let _ = out.write_all(msg.as_bytes());
                                         let _ = out.flush();
                                     }
                                 }
+                                '\x15' => {
+                                    if !line_buf.is_empty() {
+                                        line_buf.clear();
+                                        let _ = out.write_all(b"\r\x1b[2K");
+                                        let _ = out.flush();
+                                    }
+                                }
                                 '\x7f' | '\x08' => {
-                                    line_buf.pop();
+                                    if line_buf.pop().is_some() {
+                                        let preview = if line_buf.is_empty() {
+                                            "\r\x1b[2K".to_owned()
+                                        } else {
+                                            format!("\r\x1b[2Klive> {line_buf}")
+                                        };
+                                        let _ = out.write_all(preview.as_bytes());
+                                        let _ = out.flush();
+                                    }
                                 }
                                 c if !c.is_control() && line_buf.len() < 4096 => {
                                     line_buf.push(c);
+                                    let preview = format!("\r\x1b[2Klive> {line_buf}");
+                                    let _ = out.write_all(preview.as_bytes());
+                                    let _ = out.flush();
                                 }
                                 _ => {}
                             }
@@ -19673,6 +19863,62 @@ mod tests {
             recommend_fleet_profile_for_scope(&sample_fleet, 4, 8).map(|r| r.0),
             Some("spark-dsv41".to_owned())
         );
+
+        let spaced_file = root.join("my spec file.txt");
+        fs::write(&spaced_file, "hello").map_err(|e| Error::new("Error", e.to_string()))?;
+        let escaped_input = "./my\\ spec\\ file.txt analyze this".to_owned();
+        let escaped_hits =
+            crate::attachments::detect_file_drops(&escaped_input, &root, &Value::object(vec![]));
+        assert_eq!(escaped_hits.len(), 1);
+        assert_eq!(escaped_hits[0].remainder, "analyze this");
+
+        let ml_a = root.join("zeta_one.rs");
+        let ml_b = root.join("zeta_two.rs");
+        fs::write(&ml_a, "fn a() {}").map_err(|e| Error::new("Error", e.to_string()))?;
+        fs::write(&ml_b, "fn b() {}").map_err(|e| Error::new("Error", e.to_string()))?;
+        let multiline_drops = format!("{}\n{}\nexplain both", ml_a.display(), ml_b.display());
+        let ml_hits =
+            crate::attachments::detect_file_drops(&multiline_drops, &root, &Value::object(vec![]));
+        assert_eq!(ml_hits.len(), 2);
+        assert_eq!(ml_hits[1].remainder, "explain both");
+
+        let mut hist_ed = LineEditor::new(
+            vec![
+                "/insight --probe".to_owned(),
+                "fix rust decoding bug".to_owned(),
+                "/queue add verify python".to_owned(),
+                "fix python markdown xss".to_owned(),
+            ],
+            false,
+        )
+        .with_cwd(&root);
+        let mut pbuf = Vec::new();
+        let _ = hist_ed.feed_bytes(&mut pbuf, b"python\x12");
+        assert_eq!(hist_ed.text(), "fix python markdown xss");
+        let _ = hist_ed.feed_bytes(&mut pbuf, b"\x12");
+        assert_eq!(hist_ed.text(), "/queue add verify python");
+
+        let mut sub_ed = LineEditor::new(vec![], false).with_cwd(&root);
+        let mut sbuf = Vec::new();
+        let _ = sub_ed.feed_bytes(&mut sbuf, b"/verbosity ve\t");
+        assert_eq!(sub_ed.text(), "/verbosity verbose ");
+        let mut cand_ed = LineEditor::new(vec![], false).with_cwd(&root);
+        let _ = cand_ed.feed_bytes(&mut sbuf, b"/queue ");
+        assert!(cand_ed.tab_candidates().contains(&"pause".to_owned()));
+
+        let mut lcp_ed = LineEditor::new(vec![], false).with_cwd(&root);
+        let _ = lcp_ed.feed_bytes(&mut sbuf, b"check @zet\t");
+        assert_eq!(lcp_ed.text(), "check @zeta_");
+
+        let live_steer =
+            std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
+        let live_q = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let _ = route_live_run_line("/steer keep diff tight", &live_steer, &live_q);
+        let _ = route_live_run_line("/queue follow up tests", &live_steer, &live_q);
+        let steer_list = route_live_run_line("/steer", &live_steer, &live_q).unwrap_or_default();
+        assert!(steer_list.contains("1 pending note"));
+        let queue_list = route_live_run_line("/queue", &live_steer, &live_q).unwrap_or_default();
+        assert!(queue_list.contains("1 live-queued Ask"));
 
         let _ = fs::remove_dir_all(&root);
         Ok(())

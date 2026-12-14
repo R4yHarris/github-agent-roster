@@ -3275,6 +3275,96 @@ impl Boundary {
         }
     }
 
+    pub(crate) fn synthesize_pyproject_dist_info(root: &Path) -> Option<PathBuf> {
+        let pyproject = root.join("pyproject.toml");
+        let meta = fs::symlink_metadata(&pyproject).ok()?;
+        if !meta.is_file() || secure::linked(&meta) || meta.len() > 262_144 {
+            return None;
+        }
+        let raw = fs::read_to_string(&pyproject).ok()?;
+        let mut pkg_name: Option<String> = None;
+        let mut pkg_version = String::from("0.0.0");
+        let mut groups: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+        let mut section = String::new();
+
+        let unquote = |s: &str| -> String {
+            let t = s.trim();
+            if (t.starts_with('"') && t.ends_with('"') && t.len() >= 2)
+                || (t.starts_with('\'') && t.ends_with('\'') && t.len() >= 2)
+            {
+                t[1..t.len() - 1].to_owned()
+            } else {
+                t.to_owned()
+            }
+        };
+
+        for raw_line in raw.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if line.starts_with('[') && line.ends_with(']') && !line.starts_with("[[") {
+                section = line[1..line.len() - 1].trim().to_owned();
+                continue;
+            }
+            let Some((lhs, rhs_raw)) = line.split_once('=') else {
+                continue;
+            };
+            let key = unquote(lhs);
+            let rhs_clean = rhs_raw.split(" #").next().unwrap_or(rhs_raw).trim();
+            let val = unquote(rhs_clean);
+            if key.is_empty() || val.is_empty() {
+                continue;
+            }
+            if section == "project" {
+                if key == "name" {
+                    pkg_name = Some(val);
+                } else if key == "version" && !rhs_clean.starts_with('{') {
+                    pkg_version = val;
+                }
+            } else if let Some(rest) = section.strip_prefix("project.entry-points.") {
+                let group = unquote(rest);
+                if !group.is_empty() && val.contains(':') {
+                    groups.entry(group).or_default().push((key, val));
+                }
+            }
+        }
+        if groups.is_empty() {
+            return None;
+        }
+        let name = pkg_name.unwrap_or_else(|| "roster_pkg".to_owned());
+        let norm_name: String = name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() {
+                    c.to_ascii_lowercase()
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let mut ep_body = String::new();
+        for (group, items) in &groups {
+            ep_body.push_str(&format!("[{group}]\n"));
+            for (k, v) in items {
+                ep_body.push_str(&format!("{k} = {v}\n"));
+            }
+            ep_body.push('\n');
+        }
+        let digest = crate::identity::sha256_hex(
+            format!("{norm_name}\n{pkg_version}\n{ep_body}").as_bytes(),
+        );
+        let scratch = std::env::temp_dir().join(format!("roster-py-distinfo-{}", &digest[..12]));
+        let dist_dir = scratch.join(format!("{norm_name}-{pkg_version}.dist-info"));
+        if fs::create_dir_all(&dist_dir).is_err() {
+            return None;
+        }
+        let metadata = format!("Metadata-Version: 2.1\nName: {name}\nVersion: {pkg_version}\n");
+        let _ = fs::write(dist_dir.join("METADATA"), metadata);
+        let _ = fs::write(dist_dir.join("entry_points.txt"), ep_body);
+        Some(scratch)
+    }
+
     async fn python_checks(
         &self,
         scope: &[String],
@@ -3285,15 +3375,16 @@ impl Boundary {
             .join("roster-pycache")
             .display()
             .to_string();
-        let py_path = if self.root.join("src").is_dir() {
-            if cfg!(windows) {
-                "src;.".to_owned()
-            } else {
-                "src:.".to_owned()
-            }
+        let sep = if cfg!(windows) { ';' } else { ':' };
+        let mut py_entries: Vec<String> = if self.root.join("src").is_dir() {
+            vec!["src".to_owned(), ".".to_owned()]
         } else {
-            ".".to_owned()
+            vec![".".to_owned()]
         };
+        if let Some(dist_dir) = Self::synthesize_pyproject_dist_info(&self.root) {
+            py_entries.push(dist_dir.display().to_string());
+        }
+        let py_path = py_entries.join(&sep.to_string());
         let mut environment = BTreeMap::from([
             ("ROSTER_SEAT".to_owned(), "coder".to_owned()),
             ("PYTHONDONTWRITEBYTECODE".to_owned(), "1".to_owned()),
@@ -3944,16 +4035,22 @@ impl Boundary {
                             };
                             if extracted {
                                 let mut base_env = environment.clone();
-                                let base_pp = if base_dir.join("src").is_dir() {
-                                    let sep = if cfg!(windows) { ';' } else { ':' };
-                                    format!(
-                                        "{}{sep}{}",
-                                        base_dir.join("src").display(),
-                                        base_dir.display()
-                                    )
+                                let sep = if cfg!(windows) { ';' } else { ':' };
+                                let mut base_entries: Vec<String> = if base_dir.join("src").is_dir()
+                                {
+                                    vec![
+                                        base_dir.join("src").display().to_string(),
+                                        base_dir.display().to_string(),
+                                    ]
                                 } else {
-                                    base_dir.display().to_string()
+                                    vec![base_dir.display().to_string()]
                                 };
+                                if let Some(dist_dir) =
+                                    Self::synthesize_pyproject_dist_info(&base_dir)
+                                {
+                                    base_entries.push(dist_dir.display().to_string());
+                                }
+                                let base_pp = base_entries.join(&sep.to_string());
                                 base_env.insert("PYTHONPATH".to_owned(), base_pp);
                                 let mut base_args = vec![
                                     "-B".to_owned(),
@@ -7980,6 +8077,22 @@ mod rca_v7_tests {
             Boundary::normalize_pytest_path_filter(&base, "test_something"),
             None
         );
+        fs::write(
+            base.join("pyproject.toml"),
+            "[project]\nname = 'Markdown'\n\n[project.entry-points.'markdown.extensions']\nfenced_code = 'markdown.extensions.fenced_code:FencedCodeExtension'\nlegacy_attrs = 'markdown.extensions.legacy_attrs:LegacyAttrExtension'\n",
+        )?;
+        let Some(dist_root) = Boundary::synthesize_pyproject_dist_info(&base) else {
+            return Err(std::io::Error::other("missing dist-info dir"));
+        };
+        let ep_file = dist_root
+            .join("markdown-0.0.0.dist-info")
+            .join("entry_points.txt");
+        let ep_txt = fs::read_to_string(&ep_file)?;
+        assert!(ep_txt.contains("[markdown.extensions]"));
+        assert!(
+            ep_txt.contains("fenced_code = markdown.extensions.fenced_code:FencedCodeExtension")
+        );
+        let _ = fs::remove_dir_all(&dist_root);
         let _ = fs::remove_dir_all(&base);
         Ok(())
     }

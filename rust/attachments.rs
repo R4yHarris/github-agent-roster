@@ -332,6 +332,39 @@ fn starts_like_file_drop(input: &str) -> bool {
     false
 }
 
+fn unescape_posix_path_token(raw: &str) -> Option<(String, String)> {
+    if !raw.contains('\\') {
+        return None;
+    }
+    let mut path = String::new();
+    let mut chars = raw.char_indices().peekable();
+    let mut end_idx = raw.len();
+    while let Some((idx, ch)) = chars.next() {
+        if ch == '\\' {
+            if let Some((_, next_ch)) = chars.peek().copied() {
+                if matches!(
+                    next_ch,
+                    ' ' | '(' | ')' | '[' | ']' | '\'' | '"' | '&' | ';'
+                ) {
+                    path.push(next_ch);
+                    chars.next();
+                    continue;
+                }
+            }
+            path.push(ch);
+        } else if ch.is_whitespace() {
+            end_idx = idx;
+            break;
+        } else {
+            path.push(ch);
+        }
+    }
+    if path.is_empty() {
+        return None;
+    }
+    Some((path, raw[end_idx..].trim().to_owned()))
+}
+
 pub fn detect_file_drop(user_input: &str, cwd: &Path, env: &Value) -> Option<FileDropMatch> {
     let raw_trimmed = user_input.trim();
     let stripped = raw_trimmed
@@ -347,6 +380,16 @@ pub fn detect_file_drop(user_input: &str, cwd: &Path, env: &Value) -> Option<Fil
             is_image,
             remainder: String::new(),
         });
+    }
+    if let Some((unescaped, remainder)) = unescape_posix_path_token(stripped) {
+        if let Some(resolved) = resolve_attachment_candidate(&unescaped, cwd, env) {
+            let is_image = is_image_path(&resolved);
+            return Some(FileDropMatch {
+                path: resolved,
+                is_image,
+                remainder,
+            });
+        }
     }
     let first_char = stripped.chars().next()?;
     if matches!(first_char, '"' | '\'') {
@@ -396,6 +439,40 @@ pub fn detect_file_drop(user_input: &str, cwd: &Path, env: &Value) -> Option<Fil
 
 pub fn detect_file_drops(user_input: &str, cwd: &Path, env: &Value) -> Vec<FileDropMatch> {
     let mut matches = Vec::new();
+    let normalized = user_input.replace("\r\n", "\n").replace('\r', "\n");
+    if normalized.contains('\n') {
+        let lines: Vec<&str> = normalized
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
+        let mut idx = 0_usize;
+        while idx < lines.len() && matches.len() < 16 {
+            let line = lines[idx];
+            let Some(mut hit) = detect_file_drop(line, cwd, env) else {
+                break;
+            };
+            idx += 1;
+            let mut rest_parts = Vec::new();
+            if !hit.remainder.is_empty() {
+                rest_parts.push(hit.remainder.clone());
+            }
+            if idx < lines.len() {
+                rest_parts.push(lines[idx..].join("\n"));
+            }
+            hit.remainder = rest_parts.join("\n").trim().to_owned();
+            matches.push(hit);
+            if !matches.last().is_some_and(|m| m.remainder.is_empty())
+                && idx < lines.len()
+                && detect_file_drop(lines[idx], cwd, env).is_none()
+            {
+                break;
+            }
+        }
+        if !matches.is_empty() {
+            return matches;
+        }
+    }
     let mut remaining = user_input.trim().to_owned();
     while matches.len() < 16 && !remaining.is_empty() {
         let Some(hit) = detect_file_drop(&remaining, cwd, env) else {
