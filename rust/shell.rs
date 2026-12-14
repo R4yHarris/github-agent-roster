@@ -368,12 +368,15 @@ pub fn commands() -> &'static [CommandPage] {
         CommandPage {
             name: "insight",
             group: "Session",
-            usage: "/insight [--probe|--route DIFF FILES]",
-            description: "Show live orchestration insight: active seat & verbosity, 1-to-N benchmarked fleet capacity and context-aware routing matrix (with --probe for live endpoint RTT & served model health, or --route DIFF FILES to query recommended hardware), staged attachments, steering notes, queued Asks, and scheduled jobs.",
-            example: "/insight --probe",
+            usage: "/insight [--probe|--bench|--plan|--route DIFF FILES|--events [N]]",
+            description: "Show live orchestration insight: active seat & verbosity, 1-to-N benchmarked fleet capacity, live endpoint health (--probe), real hardware TTFT & tok/s benchmarking (--bench), 1-to-N parallel queue-to-fleet velocity scheduling (--plan), scope routing (--route DIFF FILES), and recent event ring buffer (--events [N]).",
+            example: "/insight --bench",
             flags: &[
                 "--probe: probe each configured fleet endpoint /v1/models with a 2s timeout for live UP/DOWN status, RTT latency, and served model ID",
+                "--bench: benchmark each configured fleet endpoint with a live chat completion to measure latency (ms) and throughput (tok/s), saved to .roster/fleet-benchmarks.json",
+                "--plan: compute an optimal 1-to-N parallel dispatch plan mapping queued Asks onto benchmarked hardware worker slots with projected speedup",
                 "--route DIFF FILES: recommend the optimal 1-to-N fleet endpoint for difficulty 1-5 and target file count (local hardware first)",
+                "--events [N]: inspect the last N recorded orchestration, steering, queue, and autonomy events from the session ring buffer",
             ],
             aliases: &["i"],
         },
@@ -2841,12 +2844,189 @@ pub struct ScheduledJob {
 }
 
 pub fn schedule_interval_seconds(interval: &str) -> u64 {
-    match interval.trim().to_ascii_lowercase().as_str() {
-        "hourly" => 3600,
-        "daily" | "weekdays" => 86_400,
-        "weekly" => 604_800,
-        _ => 3600,
+    let trimmed = interval.trim();
+    match trimmed.to_ascii_lowercase().as_str() {
+        "hourly" => return 3600,
+        "daily" | "weekdays" => return 86_400,
+        "weekly" => return 604_800,
+        _ => {}
     }
+    let parts: Vec<&str> = trimmed.split_whitespace().collect();
+    if parts.len() == 5 {
+        let (min, hour, dom, _mon, dow) = (parts[0], parts[1], parts[2], parts[3], parts[4]);
+        if let Some(step) = min.strip_prefix("*/").and_then(|s| s.parse::<u64>().ok()) {
+            if step > 0 && hour == "*" {
+                return step.saturating_mul(60);
+            }
+        }
+        if min == "*" && hour == "*" {
+            return 60;
+        }
+        if let Some(step) = hour.strip_prefix("*/").and_then(|s| s.parse::<u64>().ok()) {
+            if step > 0 {
+                return step.saturating_mul(3600);
+            }
+        }
+        if hour == "*" {
+            return 3600;
+        }
+        if dow != "*" && dom == "*" && !dow.contains('-') && !dow.contains(',') {
+            return 604_800;
+        }
+        return 86_400;
+    }
+    3600
+}
+
+pub fn format_schedule_eta(job: &ScheduledJob, now_epoch: u64) -> String {
+    if !job.enabled {
+        return "paused".to_owned();
+    }
+    let Some(last) = job.last_run_epoch else {
+        return "due now".to_owned();
+    };
+    let period = schedule_interval_seconds(&job.interval);
+    let elapsed = now_epoch.saturating_sub(last);
+    if elapsed >= period {
+        return "due now".to_owned();
+    }
+    let rem = period - elapsed;
+    if rem >= 86_400 {
+        format!("in {}d {}h", rem / 86_400, (rem % 86_400) / 3600)
+    } else if rem >= 3600 {
+        format!("in {}h {}m", rem / 3600, (rem % 3600) / 60)
+    } else if rem >= 60 {
+        format!("in {}m", rem / 60)
+    } else {
+        format!("in {rem}s")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FleetBenchmarkEntry {
+    pub profile_id: String,
+    pub model: String,
+    pub latency_ms: u64,
+    pub completion_tokens: u64,
+    pub tok_per_sec: f64,
+    pub status: String,
+}
+
+pub fn build_parallel_fleet_plan(
+    fleet: &crate::fleet::Fleet,
+    asks: &[String],
+    benchmarks: &std::collections::BTreeMap<String, FleetBenchmarkEntry>,
+) -> String {
+    let profiles = fleet.profiles();
+    if profiles.is_empty() {
+        return "1-to-N Fleet Velocity Plan: no profiles configured in .roster/fleet.yml.\n"
+            .to_owned();
+    }
+    let mut slots: Vec<(String, String, u64, f64, String)> = Vec::new();
+    for p in profiles {
+        let v = p.as_value();
+        let id = clean_display(v.get("id"), "-");
+        let model = clean_display(v.get("model"), "-");
+        let ctx = domain::safe_integer(v.get("context_max")).unwrap_or(65_536);
+        let conc = domain::safe_integer(v.get("concurrency"))
+            .unwrap_or(1)
+            .clamp(1, 8) as usize;
+        let url = clean_display(v.get("base_url"), "");
+        let tier = if url.contains("127.0.0.1") || url.contains("localhost") {
+            "local $0".to_owned()
+        } else if url.contains("192.168.") || url.contains("10.") {
+            "LAN $0".to_owned()
+        } else {
+            "cloud".to_owned()
+        };
+        let tps = benchmarks
+            .get(&id)
+            .filter(|b| b.tok_per_sec > 0.1)
+            .map_or(if ctx >= 200_000 { 65.0 } else { 45.0 }, |b| b.tok_per_sec);
+        for _ in 0..conc {
+            slots.push((id.clone(), model.clone(), ctx, tps, tier.clone()));
+        }
+    }
+    let work: Vec<String> = if asks.is_empty() {
+        vec![
+            "[sample] Compact single-file bugfix (Diff 2)".to_owned(),
+            "[sample] Multi-module feature refactor (Diff 4, 8 files)".to_owned(),
+            "[sample] Security regression & test suite hardening (Diff 3)".to_owned(),
+        ]
+    } else {
+        asks.to_vec()
+    };
+    let mut indexed_work: Vec<(usize, &String, bool, f64)> = work
+        .iter()
+        .enumerate()
+        .map(|(idx, ask)| {
+            let lower = ask.to_ascii_lowercase();
+            let heavy = ask.len() > 140
+                || lower.contains("multi")
+                || lower.contains("refactor")
+                || lower.contains("architecture")
+                || lower.contains("diff 4")
+                || lower.contains("diff 5");
+            let est_tokens = if heavy { 6000.0 } else { 2800.0 };
+            (idx, ask, heavy, est_tokens)
+        })
+        .collect();
+    indexed_work.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| b.3.total_cmp(&a.3)));
+
+    let mut slot_loads = vec![0.0_f64; slots.len()];
+    let mut assignments: Vec<(usize, String)> = Vec::new();
+    let mut seq_secs = 0.0_f64;
+    for (idx, ask, heavy, est_tokens) in indexed_work {
+        let best_slot = (0..slots.len())
+            .min_by(|&a, &b| {
+                let pen_a = if heavy && slots[a].2 < 200_000 {
+                    120.0
+                } else {
+                    0.0
+                };
+                let pen_b = if heavy && slots[b].2 < 200_000 {
+                    120.0
+                } else {
+                    0.0
+                };
+                let finish_a = slot_loads[a] + (est_tokens / slots[a].3) + pen_a;
+                let finish_b = slot_loads[b] + (est_tokens / slots[b].3) + pen_b;
+                finish_a.total_cmp(&finish_b)
+            })
+            .unwrap_or(0);
+        let dur = (est_tokens / slots[best_slot].3).max(15.0);
+        seq_secs += dur;
+        slot_loads[best_slot] += dur;
+        let preview: String = ask.chars().take(72).collect();
+        assignments.push((
+            idx,
+            format!(
+                "  - Ask #{:<2} -> slot {:<2} [{:<16} | {:<8} | {:>5.1} tok/s | ~{:>4.0}s] {preview}",
+                idx + 1,
+                best_slot + 1,
+                slots[best_slot].0,
+                slots[best_slot].4,
+                slots[best_slot].3,
+                dur
+            ),
+        ));
+    }
+    assignments.sort_by_key(|(idx, _)| *idx);
+    let assignment_lines: Vec<String> = assignments.into_iter().map(|(_, s)| s).collect();
+    let wall_secs = slot_loads.into_iter().fold(0.0_f64, f64::max).max(1.0);
+    let speedup = seq_secs / wall_secs;
+    let source = if asks.is_empty() {
+        "sample 3-Ask workload (queue Asks with /queue TEXT to plan your live batch)"
+    } else {
+        "live Ask queue"
+    };
+    format!(
+        "=== 1-to-N Benchmarked Fleet Velocity Plan ({source}) ===\nParallel Worker Slots: {} across {} profile(s) | Queued Asks: {}\n{}\nProjected Wall Clock: sequential ~{seq_secs:.0}s -> 1-to-N parallel ~{wall_secs:.0}s ({speedup:.2}x fleet speedup)\n",
+        slots.len(),
+        profiles.len(),
+        work.len(),
+        assignment_lines.join("\n")
+    )
 }
 
 pub fn recommend_fleet_profile_for_scope(
@@ -2981,6 +3161,7 @@ pub struct ShellSession {
     pub verbosity: Verbosity,
     pub schedules: Vec<ScheduledJob>,
     pub autonomy_enabled: bool,
+    pub event_log: std::collections::VecDeque<String>,
 }
 
 impl ShellSession {
@@ -3109,6 +3290,7 @@ impl ShellSession {
             },
             schedules: Self::load_schedules_from_root(&history_root),
             autonomy_enabled: false,
+            event_log: std::collections::VecDeque::with_capacity(200),
         })
     }
 
@@ -3766,6 +3948,23 @@ impl ShellSession {
                 )))
             }
             "insight" => {
+                if let Some(ev_rest) = raw_args.strip_prefix("--events").map(str::trim) {
+                    let count = if ev_rest.is_empty() {
+                        20_usize
+                    } else {
+                        ev_rest.parse::<usize>().unwrap_or(20).clamp(1, 200)
+                    };
+                    let out = self.format_event_ring_buffer(count);
+                    return Ok(ShellAction::Continue(self.redact_text(&out)?));
+                }
+                if raw_args == "--plan" || raw_args == "plan" {
+                    let out = self.format_fleet_velocity_plan()?;
+                    return Ok(ShellAction::Continue(self.redact_text(&out)?));
+                }
+                if raw_args == "--bench" || raw_args == "bench" {
+                    let out = self.benchmark_fleet_endpoints().await?;
+                    return Ok(ShellAction::Continue(self.redact_text(&out)?));
+                }
                 if let Some(route_rest) = raw_args.strip_prefix("--route").map(str::trim) {
                     let parts: Vec<&str> = route_rest.split_whitespace().collect();
                     let (diff, files) = if parts.len() == 2
@@ -3790,12 +3989,13 @@ impl ShellSession {
                         ),
                         None => "No fleet profiles configured.\n".to_owned(),
                     };
+                    self.record_event(format!("insight --route {diff} {files}"));
                     return Ok(ShellAction::Continue(self.redact_text(&out)?));
                 }
                 let probe = raw_args == "--probe" || raw_args == "probe";
                 if !raw_args.is_empty() && !probe {
                     return Err(Error::type_error(
-                        "Use /insight [--probe|--route DIFF FILES].",
+                        "Use /insight [--probe|--bench|--plan|--route DIFF FILES|--events [N]].",
                     ));
                 }
                 let out = self.format_orchestration_insight_live(probe).await?;
@@ -5669,13 +5869,18 @@ impl ShellSession {
                         .to_owned(),
                 );
             }
+            let now_epoch = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
             let mut out = String::from("Scheduled Autonomy Jobs (.roster/schedules.json):\n");
             for (idx, job) in self.schedules.iter().enumerate() {
                 let state = if job.enabled { "active" } else { "paused" };
+                let eta = format_schedule_eta(job, now_epoch);
                 out.push_str(&format!(
-                    "{}. [{}] ({}) {}\n",
+                    "{}. [{} · next: {}] ({}) {}\n",
                     idx + 1,
                     state,
+                    eta,
                     job.interval,
                     job.ask
                 ));
@@ -5844,6 +6049,235 @@ impl ShellSession {
         }
     }
 
+    pub fn record_event(&mut self, summary: String) {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        if self.event_log.len() >= 200 {
+            self.event_log.pop_front();
+        }
+        self.event_log.push_back(format!("[{ts}] {summary}"));
+    }
+
+    pub fn format_event_ring_buffer(&self, limit: usize) -> String {
+        if self.event_log.is_empty() {
+            return "Orchestration Event Ring Buffer: empty (events record as seats, tools, routes, benchmarks, and autonomy ticks execute).\n".to_owned();
+        }
+        let skip = self.event_log.len().saturating_sub(limit);
+        let lines: Vec<String> = self
+            .event_log
+            .iter()
+            .skip(skip)
+            .map(|e| format!("  {e}"))
+            .collect();
+        format!(
+            "Orchestration Event Ring Buffer (showing {} of {}):\n{}\n",
+            lines.len(),
+            self.event_log.len(),
+            lines.join("\n")
+        )
+    }
+
+    fn load_fleet_benchmarks(&self) -> std::collections::BTreeMap<String, FleetBenchmarkEntry> {
+        let mut map = std::collections::BTreeMap::new();
+        let path = self.session_storage_root().join("fleet-benchmarks.json");
+        let Ok(raw) = fs::read_to_string(&path) else {
+            return map;
+        };
+        let Ok(parsed) = crate::json::parse(&Text::from(raw.as_str())) else {
+            return map;
+        };
+        let Some(items) = domain::items(&parsed) else {
+            return map;
+        };
+        for item in items {
+            let profile_id = clean_display(item.get("profile_id"), "");
+            if profile_id.is_empty() {
+                continue;
+            }
+            let model = clean_display(item.get("model"), "-");
+            let latency_ms = domain::safe_integer(item.get("latency_ms")).unwrap_or(0);
+            let completion_tokens =
+                domain::safe_integer(item.get("completion_tokens")).unwrap_or(0);
+            let tok_per_sec = item
+                .get("tok_per_sec")
+                .and_then(|v| match v {
+                    Value::Number(n) => Some(*n),
+                    _ => None,
+                })
+                .unwrap_or(0.0);
+            let status = clean_display(item.get("status"), "unknown");
+            map.insert(
+                profile_id.clone(),
+                FleetBenchmarkEntry {
+                    profile_id,
+                    model,
+                    latency_ms,
+                    completion_tokens,
+                    tok_per_sec,
+                    status,
+                },
+            );
+        }
+        map
+    }
+
+    fn save_fleet_benchmarks(&self, entries: &[FleetBenchmarkEntry]) -> Result<(), Error> {
+        let dir = self.session_storage_root();
+        let _ = files::create_private_directories(&dir);
+        let path = dir.join("fleet-benchmarks.json");
+        let arr = Value::Array(
+            entries
+                .iter()
+                .map(|e| {
+                    Value::object(vec![
+                        ("profile_id", Value::string(&e.profile_id)),
+                        ("model", Value::string(&e.model)),
+                        ("latency_ms", Value::Number(e.latency_ms as f64)),
+                        (
+                            "completion_tokens",
+                            Value::Number(e.completion_tokens as f64),
+                        ),
+                        ("tok_per_sec", Value::Number(e.tok_per_sec)),
+                        ("status", Value::string(&e.status)),
+                    ])
+                })
+                .collect(),
+        );
+        let _ =
+            files::atomic_write_file(&path, &Text::from(format!("{}\n", arr.pretty()).as_str()))?;
+        Ok(())
+    }
+
+    pub async fn benchmark_fleet_endpoints(&mut self) -> Result<String, Error> {
+        let root = self.current_root();
+        let fleet =
+            crate::fleet::load_with_env(&root, Some(&self.installation), Some(&self.environment))?;
+        let Ok(client) = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(15))
+            .build()
+        else {
+            return Err(Error::new(
+                "Error",
+                "Failed to initialize HTTP benchmark client",
+            ));
+        };
+        let mut results = Vec::new();
+        let mut out = String::from(
+            "=== Live 1-to-N Hardware Fleet Benchmark (POST /chat/completions, max_tokens=24) ===\n",
+        );
+        for p in fleet.profiles() {
+            let v = p.as_value();
+            let id = clean_display(v.get("id"), "-");
+            let model = clean_display(v.get("model"), "-");
+            let url = clean_display(v.get("base_url"), "");
+            let api_key_env = clean_display(v.get("api_key_env"), "");
+            let trimmed = url.trim().trim_end_matches('/');
+            let endpoint = format!("{trimmed}/chat/completions");
+            let body = Value::object(vec![
+                ("model", Value::string(&model)),
+                ("max_tokens", Value::Number(24.0)),
+                ("temperature", Value::Number(0.0)),
+                (
+                    "messages",
+                    Value::Array(vec![Value::object(vec![
+                        ("role", Value::string("user")),
+                        (
+                            "content",
+                            Value::string("Reply with 12 words confirming readiness for Rust, Python, Java, C#, and TypeScript."),
+                        ),
+                    ])]),
+                ),
+            ])
+            .json();
+            let mut req = client
+                .post(&endpoint)
+                .header("Content-Type", "application/json")
+                .body(body);
+            if !api_key_env.is_empty()
+                && api_key_env != "-"
+                && let Ok(Some(key)) = config::environment_value(&self.environment, &api_key_env)
+                && let Ok(key_str) = key.to_utf8()
+                && !key_str.trim().is_empty()
+            {
+                req = req.header("Authorization", format!("Bearer {}", key_str.trim()));
+            }
+            let started = std::time::Instant::now();
+            let entry = match req.send().await {
+                Ok(resp) if resp.status().is_success() => {
+                    let text = resp.text().await.unwrap_or_default();
+                    let ms = started.elapsed().as_millis().max(1) as u64;
+                    let parsed = crate::json::parse(&Text::from(text.as_str())).ok();
+                    let served_model = parsed
+                        .as_ref()
+                        .and_then(|j| j.get("model"))
+                        .and_then(Value::as_string)
+                        .and_then(|t| t.to_utf8().ok())
+                        .unwrap_or_else(|| model.clone());
+                    let comp_tokens = parsed
+                        .as_ref()
+                        .and_then(|j| j.get("usage"))
+                        .and_then(|u| u.get("completion_tokens"))
+                        .and_then(|n| domain::safe_integer(Some(n)))
+                        .unwrap_or(16)
+                        .max(1);
+                    let tps = (comp_tokens as f64) / (ms as f64 / 1000.0);
+                    FleetBenchmarkEntry {
+                        profile_id: id.clone(),
+                        model: served_model,
+                        latency_ms: ms,
+                        completion_tokens: comp_tokens,
+                        tok_per_sec: (tps * 10.0).round() / 10.0,
+                        status: "UP".to_owned(),
+                    }
+                }
+                Ok(resp) => FleetBenchmarkEntry {
+                    profile_id: id.clone(),
+                    model: model.clone(),
+                    latency_ms: started.elapsed().as_millis() as u64,
+                    completion_tokens: 0,
+                    tok_per_sec: 0.0,
+                    status: format!("HTTP {}", resp.status().as_u16()),
+                },
+                Err(_) => FleetBenchmarkEntry {
+                    profile_id: id.clone(),
+                    model: model.clone(),
+                    latency_ms: started.elapsed().as_millis() as u64,
+                    completion_tokens: 0,
+                    tok_per_sec: 0.0,
+                    status: "DOWN".to_owned(),
+                },
+            };
+            out.push_str(&format!(
+                "  - {:<16} [{:<7}] {:>5}ms | {:>6.1} tok/s ({:>2} tok) | model={}\n",
+                entry.profile_id,
+                entry.status,
+                entry.latency_ms,
+                entry.tok_per_sec,
+                entry.completion_tokens,
+                entry.model
+            ));
+            results.push(entry);
+        }
+        let _ = self.save_fleet_benchmarks(&results);
+        self.record_event(format!("insight --bench ({} profile(s))", results.len()));
+        out.push_str("Saved benchmark telemetry to .roster/fleet-benchmarks.json (0600).\n");
+        Ok(out)
+    }
+
+    pub fn format_fleet_velocity_plan(&mut self) -> Result<String, Error> {
+        let root = self.current_root();
+        let fleet =
+            crate::fleet::load_with_env(&root, Some(&self.installation), Some(&self.environment))?;
+        let benchmarks = self.load_fleet_benchmarks();
+        let plan = build_parallel_fleet_plan(&fleet, &self.ask_queue, &benchmarks);
+        self.record_event(format!(
+            "insight --plan ({} queued Ask(s))",
+            self.ask_queue.len()
+        ));
+        Ok(plan)
+    }
+
     pub async fn format_orchestration_insight_live(&self, probe: bool) -> Result<String, Error> {
         let mut out = self.format_orchestration_insight()?;
         if !probe {
@@ -5897,6 +6331,7 @@ impl ShellSession {
                 profiles.len(),
                 total_slots
             ));
+            let benchmarks = self.load_fleet_benchmarks();
             for p in profiles {
                 let v = p.as_value();
                 let id = clean_display(v.get("id"), "-");
@@ -5912,8 +6347,13 @@ impl ShellSession {
                 } else {
                     "cloud routed"
                 };
+                let bench_note = benchmarks
+                    .get(&id)
+                    .filter(|b| b.tok_per_sec > 0.0)
+                    .map(|b| format!(" · {:.1} tok/s ({}ms)", b.tok_per_sec, b.latency_ms))
+                    .unwrap_or_default();
                 out.push_str(&format!(
-                    "  - {id:<16} model={pm:<26} hw={hw:<15} ctx={ctx:<8} slots={conc} ({route_hint})\n"
+                    "  - {id:<16} model={pm:<26} hw={hw:<15} ctx={ctx:<8} slots={conc} ({route_hint}{bench_note})\n"
                 ));
             }
             if let Some((id, m, ctx, r)) = recommend_fleet_profile_for_scope(fleet, 2, 2) {
@@ -16767,7 +17207,7 @@ fn slash_subcommand_candidates(cmd: &str) -> &'static [&'static str] {
         ],
         "/steer" => &["list", "clear"],
         "/verbosity" | "/v" | "/loglevel" => &["quiet", "normal", "verbose", "trace"],
-        "/insight" | "/i" => &["--probe", "--route"],
+        "/insight" | "/i" => &["--probe", "--bench", "--plan", "--route", "--events"],
         "/schedule" | "/cron" => &["list", "add", "pause", "resume", "run", "drop", "clear"],
         "/autonomy" | "/auto" => &["status", "on", "off", "tick"],
         "/attach" | "/paste" => &["list", "clear", "drop"],
@@ -19919,6 +20359,60 @@ mod tests {
         assert!(steer_list.contains("1 pending note"));
         let queue_list = route_live_run_line("/queue", &live_steer, &live_q).unwrap_or_default();
         assert!(queue_list.contains("1 live-queued Ask"));
+
+        assert_eq!(schedule_interval_seconds("*/15 * * * *"), 900);
+        assert_eq!(schedule_interval_seconds("0 */2 * * *"), 7200);
+        assert_eq!(schedule_interval_seconds("30 9 * * 1-5"), 86_400);
+        assert_eq!(schedule_interval_seconds("0 0 * * 0"), 604_800);
+        let due_job = ScheduledJob {
+            id: 1,
+            interval: "*/15 * * * *".to_owned(),
+            ask: "check regressions".to_owned(),
+            enabled: true,
+            last_run_epoch: Some(1000),
+        };
+        assert_eq!(format_schedule_eta(&due_job, 1300), "in 10m");
+        assert_eq!(format_schedule_eta(&due_job, 2000), "due now");
+
+        let mut bench_map = std::collections::BTreeMap::new();
+        bench_map.insert(
+            "rtx-3090-qwen4".to_owned(),
+            FleetBenchmarkEntry {
+                profile_id: "rtx-3090-qwen4".to_owned(),
+                model: "qwen4-35b-a3b".to_owned(),
+                latency_ms: 420,
+                completion_tokens: 24,
+                tok_per_sec: 57.1,
+                status: "UP".to_owned(),
+            },
+        );
+        bench_map.insert(
+            "spark-dsv41".to_owned(),
+            FleetBenchmarkEntry {
+                profile_id: "spark-dsv41".to_owned(),
+                model: "deepseek-v4.1-flash".to_owned(),
+                latency_ms: 310,
+                completion_tokens: 24,
+                tok_per_sec: 77.4,
+                status: "UP".to_owned(),
+            },
+        );
+        let plan = build_parallel_fleet_plan(
+            &sample_fleet,
+            &[
+                "Fix compact typo in parser".to_owned(),
+                "Refactor multi-file engine across 8 modules (Diff 4)".to_owned(),
+            ],
+            &bench_map,
+        );
+        assert!(plan.contains("Parallel Worker Slots: 2"));
+        assert!(plan.contains("rtx-3090-qwen4"));
+        assert!(plan.contains("spark-dsv41"));
+        assert!(plan.contains("fleet speedup"));
+
+        session.record_event("test-event".to_owned());
+        let ev_out = session.dispatch_line("/insight --events 5").await?;
+        assert!(matches!(ev_out, ShellAction::Continue(ref s) if s.contains("test-event")));
 
         let _ = fs::remove_dir_all(&root);
         Ok(())
