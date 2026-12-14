@@ -2923,9 +2923,16 @@ pub fn build_parallel_fleet_plan(
             .to_owned();
     }
     let mut slots: Vec<(String, String, u64, f64, String)> = Vec::new();
+    let mut skipped_down: Vec<String> = Vec::new();
     for p in profiles {
         let v = p.as_value();
         let id = clean_display(v.get("id"), "-");
+        if let Some(bench) = benchmarks.get(&id)
+            && bench.status != "UP"
+        {
+            skipped_down.push(format!("{id} ({})", bench.status));
+            continue;
+        }
         let model = clean_display(v.get("model"), "-");
         let ctx = domain::safe_integer(v.get("context_max")).unwrap_or(65_536);
         let conc = domain::safe_integer(v.get("concurrency"))
@@ -2946,6 +2953,12 @@ pub fn build_parallel_fleet_plan(
         for _ in 0..conc {
             slots.push((id.clone(), model.clone(), ctx, tps, tier.clone()));
         }
+    }
+    if slots.is_empty() {
+        return format!(
+            "1-to-N Fleet Velocity Plan: no healthy profiles available (skipped: {}).\n",
+            skipped_down.join(", ")
+        );
     }
     let work: Vec<String> = if asks.is_empty() {
         vec![
@@ -3020,10 +3033,18 @@ pub fn build_parallel_fleet_plan(
     } else {
         "live Ask queue"
     };
+    let skipped_note = if skipped_down.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "Auto-excluded unhealthy profile(s): {}\n",
+            skipped_down.join(", ")
+        )
+    };
     format!(
-        "=== 1-to-N Benchmarked Fleet Velocity Plan ({source}) ===\nParallel Worker Slots: {} across {} profile(s) | Queued Asks: {}\n{}\nProjected Wall Clock: sequential ~{seq_secs:.0}s -> 1-to-N parallel ~{wall_secs:.0}s ({speedup:.2}x fleet speedup)\n",
+        "=== 1-to-N Benchmarked Fleet Velocity Plan ({source}) ===\nParallel Worker Slots: {} across {} healthy profile(s) | Queued Asks: {}\n{skipped_note}{}\nProjected Wall Clock: sequential ~{seq_secs:.0}s -> 1-to-N parallel ~{wall_secs:.0}s ({speedup:.2}x fleet speedup)\n",
         slots.len(),
-        profiles.len(),
+        profiles.len().saturating_sub(skipped_down.len()),
         work.len(),
         assignment_lines.join("\n")
     )
@@ -20409,6 +20430,25 @@ mod tests {
         assert!(plan.contains("rtx-3090-qwen4"));
         assert!(plan.contains("spark-dsv41"));
         assert!(plan.contains("fleet speedup"));
+
+        bench_map.insert(
+            "spark-dsv41".to_owned(),
+            FleetBenchmarkEntry {
+                profile_id: "spark-dsv41".to_owned(),
+                model: "deepseek-v4.1-flash".to_owned(),
+                latency_ms: 0,
+                completion_tokens: 0,
+                tok_per_sec: 0.0,
+                status: "DOWN".to_owned(),
+            },
+        );
+        let failover_plan = build_parallel_fleet_plan(
+            &sample_fleet,
+            &["Fix compact typo in parser".to_owned()],
+            &bench_map,
+        );
+        assert!(failover_plan.contains("Auto-excluded unhealthy profile(s): spark-dsv41 (DOWN)"));
+        assert!(failover_plan.contains("rtx-3090-qwen4"));
 
         session.record_event("test-event".to_owned());
         let ev_out = session.dispatch_line("/insight --events 5").await?;
