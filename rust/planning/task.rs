@@ -36,7 +36,7 @@ pub fn acceptance_check(input: &Value, index: usize) -> Result<Text, Error> {
 pub fn allowed_file(input: &Value) -> Result<String, Error> {
     let file = encode(&one_line(input, "Files allowed entry")?);
     if !matches(
-        r"^(?:\*\*/\*|[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*(?:/\*\*)?)$",
+        r"^(?:\*\*/\*|[A-Za-z0-9_.$\[\]@+-]+(?:/[A-Za-z0-9_.$\[\]@+-]+)*(?:/\*\*)?)$",
         &file,
     )? || file.split('/').any(|part| part == "." || part == "..")
         || forbidden_write(&file)

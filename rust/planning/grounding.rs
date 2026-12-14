@@ -713,6 +713,9 @@ pub fn errors(
     for item in members(design, "extend") {
         let file = name_field(item, "file")?;
         if !index.files.contains(&file) {
+            if is_allowed(&file, files) {
+                continue;
+            }
             errors.push(format!(
                 "design.extend names `{file}`, which is not a tracked file"
             ));

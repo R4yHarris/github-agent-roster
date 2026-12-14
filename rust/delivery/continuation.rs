@@ -8,7 +8,7 @@ use crate::llm::http::{Request, Response};
 pub const MAX_REVIEW_REPAIRS: u32 = 2;
 pub const MAX_RESCOPES: u32 = 2;
 pub const MAX_PERSPECTIVES: u32 = 2;
-pub const CONTINUATION_RESERVE_PERCENT: u64 = 70;
+pub const CONTINUATION_RESERVE_PERCENT: u64 = 85;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Counts {
@@ -402,12 +402,12 @@ mod tests {
     fn continuation_budget_allows_unbounded_or_early_attempts() {
         assert!(check_continuation_budget(None, 599_000).is_ok());
         assert!(check_continuation_budget(Some(0), 599_000).is_ok());
-        assert!(check_continuation_budget(Some(600_000), 419_999).is_ok());
+        assert!(check_continuation_budget(Some(600_000), 509_999).is_ok());
     }
 
     #[test]
     fn continuation_budget_blocks_late_fresh_attempts() {
-        let at_threshold = check_continuation_budget(Some(600_000), 420_000);
+        let at_threshold = check_continuation_budget(Some(600_000), 510_000);
         assert!(matches!(
             at_threshold,
             Err(error) if error.code == Some("ROSTER_CONTINUATION_BUDGET")

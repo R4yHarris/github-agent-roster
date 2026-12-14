@@ -1254,5 +1254,37 @@ fn typescript_grounding_indexes_exported_interfaces_and_types_with_actionable_fe
         Some(&mono_index),
     )?;
     assert!(mono_errs.is_empty(), "{mono_errs:?}");
+
+    assert_eq!(
+        task::allowed_file(&Value::string("Source/Bogus/Faker[T].Extensions.cs"))?,
+        "Source/Bogus/Faker[T].Extensions.cs"
+    );
+    assert_eq!(
+        task::allowed_file(&Value::string(
+            "packages/remeda/test/$missingPropertyType.ts"
+        ))?,
+        "packages/remeda/test/$missingPropertyType.ts"
+    );
+    assert!(task::allowed_file(&Value::string("../escape.ts")).is_err());
+    assert!(task::allowed_file(&Value::string("src/a;rm.ts")).is_err());
+
+    let new_file_design = Value::object(vec![(
+        "extend",
+        Value::Array(vec![Value::object(vec![
+            (
+                "file",
+                Value::string("packages/remeda/src/take.test-prop.ts"),
+            ),
+            ("exports", Value::Array(vec![])),
+        ])]),
+    )]);
+    let new_file_errs = grounding::errors(
+        &[],
+        Some(&new_file_design),
+        &["packages/remeda/src/take.test-prop.ts".to_owned()],
+        "Add property test for take",
+        Some(&mono_index),
+    )?;
+    assert!(new_file_errs.is_empty(), "{new_file_errs:?}");
     Ok(())
 }
