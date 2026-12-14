@@ -4742,6 +4742,11 @@ impl Boundary {
         }
         args.push("--logger".to_owned());
         args.push(format!("trx;LogFileName={}", trx_path.display()));
+        let dotnet_test_timeout_ms: u64 = if filter.is_some() || !filters.is_empty() {
+            90_000
+        } else {
+            150_000
+        };
         let mut used_mtp = is_mtp_proj;
         let mut output = if is_mtp_proj {
             let mut mtp_args = vec![
@@ -4839,7 +4844,7 @@ impl Boundary {
                                     &dotnet,
                                     &mtp_args,
                                     &environment,
-                                    policy::FULL_TEST_TIMEOUT_MS,
+                                    dotnet_test_timeout_ms,
                                     4 * 1024 * 1024,
                                 )
                                 .await?;
@@ -4861,7 +4866,7 @@ impl Boundary {
                             &dotnet,
                             &nbgv_args,
                             &environment,
-                            policy::FULL_TEST_TIMEOUT_MS,
+                            dotnet_test_timeout_ms,
                             4 * 1024 * 1024,
                         )
                         .await?;
@@ -4875,7 +4880,7 @@ impl Boundary {
                 &dotnet,
                 &args,
                 &environment,
-                policy::FULL_TEST_TIMEOUT_MS,
+                dotnet_test_timeout_ms,
                 4 * 1024 * 1024,
             )
             .await?
@@ -5345,7 +5350,7 @@ impl Boundary {
         if lower.contains("<istestproject>false</istestproject>") {
             return false;
         }
-        let has_adapter = lower.contains("microsoft.net.test.sdk")
+        lower.contains("microsoft.net.test.sdk")
             || lower.contains("microsoft.testing.platform")
             || lower.contains(
                 "<testingplatformdotnettestsupport>true</testingplatformdotnettestsupport>",
@@ -5358,11 +5363,7 @@ impl Boundary {
             || lower.contains(
                 "<usemicrosofttestingplatformrunner>true</usemicrosofttestingplatformrunner>",
             )
-            || lower.contains("<istestproject>true</istestproject>");
-        if has_adapter {
-            return true;
-        }
-        !lower.contains("<outputtype>exe</outputtype>")
+            || lower.contains("<istestproject>true</istestproject>")
     }
 
     pub(crate) fn discover_dotnet_test_projects(root: &Path) -> Vec<String> {
@@ -8058,6 +8059,9 @@ mod rca_v7_tests {
     -> std::io::Result<()> {
         assert!(!Boundary::is_dotnet_test_project(
             "<Project><PropertyGroup><OutputType>Exe</OutputType></PropertyGroup></Project>"
+        ));
+        assert!(!Boundary::is_dotnet_test_project(
+            "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>netstandard2.0</TargetFramework><IsRoslynComponent>true</IsRoslynComponent></PropertyGroup></Project>"
         ));
         assert!(Boundary::is_dotnet_test_project(
             "<Project><ItemGroup><PackageReference Include=\"Microsoft.NET.Test.Sdk\" /></ItemGroup></Project>"

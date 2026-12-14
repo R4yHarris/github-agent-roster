@@ -252,7 +252,10 @@ pub fn related_exports(
                 ))
             })
             .collect::<Result<Vec<_>, Error>>()?;
-        let score = file_hits * 2 + ranked.iter().map(|(_, hits)| (*hits).min(2)).sum::<usize>();
+        let explicit_mention = if ask.contains(file) { 5 } else { 0 };
+        let score = explicit_mention
+            + file_hits * 2
+            + ranked.iter().map(|(_, hits)| (*hits).min(2)).sum::<usize>();
         if score < 2 {
             continue;
         }
@@ -374,7 +377,7 @@ pub fn read_context(root: &Path, files: &[String], ask: &str) -> Result<Context,
             }
         }
     }
-    let related = related_exports(&sources, &readable, ask, 6, 4)?;
+    let related = related_exports(&sources, &readable, ask, 12, 8)?;
     let mut blocks = Vec::new();
     let mut used = 0;
     for (file, names) in &related {
@@ -392,7 +395,7 @@ pub fn read_context(root: &Path, files: &[String], ask: &str) -> Result<Context,
                 regex(&format!(r"^(?:async\s+)?(?:def|class)\s+{escaped}\b"))?
             } else {
                 regex(&format!(
-                    r"^export\s+(?:default\s+)?(?:async\s+)?(?:function\*?|const|let|class)\s+{escaped}\b"
+                    r"^export\s+(?:default\s+)?(?:declare\s+)?(?:async\s+)?(?:function\*?|const|let|class|interface|type|enum)\s+{escaped}\b"
                 ))?
             };
             let lines = source.split('\n').collect::<Vec<_>>();
