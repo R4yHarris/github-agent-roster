@@ -632,6 +632,8 @@ fn run(args: &[String]) -> Result<Output, Error> {
         }
         local_cli::Command::Decompose(flags) => {
             let mut epic_file: Option<PathBuf> = None;
+            let mut epic_ask: Option<String> = None;
+            let mut use_llm = false;
             let mut epic_issue: Option<u64> = None;
             let mut repo_slug: Option<String> = None;
             let mut project_ref: Option<String> = None;
@@ -647,6 +649,18 @@ fn run(args: &[String]) -> Result<Output, Error> {
                         };
                         epic_file = Some(PathBuf::from(val));
                         i += 2;
+                    }
+                    "--ask" => {
+                        let Some(val) = flags.get(i + 1) else {
+                            return Err(Error::type_error("Use --ask \"TEXT\""));
+                        };
+                        epic_ask = Some(val.clone());
+                        use_llm = true;
+                        i += 2;
+                    }
+                    "--llm" => {
+                        use_llm = true;
+                        i += 1;
                     }
                     "--epic-issue" => {
                         let Some(val) = flags.get(i + 1) else {
@@ -693,10 +707,66 @@ fn run(args: &[String]) -> Result<Output, Error> {
                     }
                 }
             }
-            let epic_path = epic_file.ok_or_else(|| {
-                Error::type_error("Use roster decompose --epic-file PATH [--epic-issue N] [--json]")
-            })?;
-            let mut plan = github_agent_roster::board::load_plan_file(&epic_path)?;
+            let mut plan = if use_llm {
+                let cwd = env::current_dir()
+                    .map_err(|_| Error::new("Error", "Cannot resolve the invocation directory"))?;
+                let environment = with_verbosity(environment()?);
+                let installation = config::default_installation_root(&environment)?;
+                let prompt_text = match (epic_ask, epic_file) {
+                    (Some(txt), _) => txt,
+                    (None, Some(path)) => std::fs::read_to_string(&path).map_err(|e| {
+                        Error::new("Error", format!("Cannot read {}: {e}", path.display()))
+                    })?,
+                    (None, None) => {
+                        return Err(Error::type_error(
+                            "Use roster decompose --ask \"TEXT\" or --epic-file PATH --llm",
+                        ));
+                    }
+                };
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|_| {
+                        Error::new("RuntimeUnavailable", "Cannot initialize decompose runtime")
+                    })?;
+                let (healthy, _) =
+                    runtime.block_on(github_agent_roster::dispatch::probe_live_fleet(
+                        &cwd,
+                        &installation,
+                        &environment,
+                    ))?;
+                let chosen =
+                    github_agent_roster::dispatch::select_profiles_for_task(&healthy, 4, 6)
+                        .into_iter()
+                        .next()
+                        .ok_or_else(|| {
+                            Error::new(
+                                "FleetUnavailable",
+                                "No healthy LLM endpoint for --llm decompose",
+                            )
+                        })?;
+                let api_key = chosen
+                    .api_key_env
+                    .as_deref()
+                    .and_then(|k| env::var(k).ok())
+                    .filter(|v| !v.trim().is_empty());
+                runtime.block_on(github_agent_roster::board::decompose_epic_with_llm(
+                    &prompt_text,
+                    &cwd,
+                    &chosen.base_url,
+                    &chosen.model,
+                    api_key.as_deref(),
+                    epic_issue,
+                    project_ref.clone(),
+                ))?
+            } else {
+                let epic_path = epic_file.ok_or_else(|| {
+                    Error::type_error(
+                        "Use roster decompose --epic-file PATH | --ask \"TEXT\" [--llm] [--json]",
+                    )
+                })?;
+                github_agent_roster::board::load_plan_file(&epic_path)?
+            };
             if epic_issue.is_some() {
                 plan.epic_issue = epic_issue;
             }

@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 
 use crate::board::{
-    BoardColumn, DecompositionPlan, SubTask, topological_waves, validate_decomposition_plan,
+    BoardColumn, DecompositionPlan, SubTask, critical_path_scores, topological_waves,
+    validate_decomposition_plan,
 };
 use crate::json::Value;
 use crate::shell::{FleetBenchmarkEntry, ShellSession};
@@ -70,6 +71,8 @@ pub struct TaskOutcome {
     pub status: String,
     pub exit_code: i32,
     pub reviewer: String,
+    pub started_offset_ms: u64,
+    pub finished_offset_ms: u64,
     pub duration_ms: u64,
     pub worktree: Option<String>,
     pub pr_url: Option<String>,
@@ -91,6 +94,14 @@ impl TaskOutcome {
             ("status", Value::string(&self.status)),
             ("exit_code", Value::Number(f64::from(self.exit_code))),
             ("reviewer", Value::string(&self.reviewer)),
+            (
+                "started_offset_ms",
+                Value::Number(self.started_offset_ms as f64),
+            ),
+            (
+                "finished_offset_ms",
+                Value::Number(self.finished_offset_ms as f64),
+            ),
             ("duration_ms", Value::Number(self.duration_ms as f64)),
             (
                 "worktree",
@@ -660,6 +671,32 @@ async fn integrate_verified_worktree_into_origin(
     Ok(())
 }
 
+pub fn reclaim_stale_prepare_lock(repo_root: &Path) -> bool {
+    let lock_path = repo_root
+        .join(".git")
+        .join("roster-local")
+        .join("prepare.lock");
+    let Ok(meta) = fs::symlink_metadata(&lock_path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    let Ok(raw) = fs::read_to_string(&lock_path) else {
+        return false;
+    };
+    let Ok(val) = crate::json::parse(&Text::from(raw.as_str())) else {
+        return false;
+    };
+    let Some(pid) = domain::safe_integer(val.get("pid")).filter(|p| *p > 0) else {
+        return false;
+    };
+    match crate::state::locks::probe_pid(pid) {
+        Ok(crate::state::locks::Liveness::Dead) => fs::remove_file(&lock_path).is_ok(),
+        _ => false,
+    }
+}
+
 pub async fn run_dispatch(
     repo_root: &Path,
     installation: &Path,
@@ -668,7 +705,14 @@ pub async fn run_dispatch(
     options: &DispatchOptions,
 ) -> Result<DispatchReport, Error> {
     validate_decomposition_plan(plan)?;
+    let _ = reclaim_stale_prepare_lock(repo_root);
     let waves = topological_waves(plan)?;
+    let wave_of: BTreeMap<String, usize> = waves
+        .iter()
+        .enumerate()
+        .flat_map(|(w, ids)| ids.iter().map(move |id| (id.clone(), w + 1)))
+        .collect();
+    let cp_scores = critical_path_scores(plan);
     let (healthy, excluded_down) = probe_live_fleet(repo_root, installation, environment).await?;
     if healthy.is_empty() && !options.dry_run {
         return Err(Error::new(
@@ -703,43 +747,79 @@ pub async fn run_dispatch(
     let wall_start = Instant::now();
     let mut outcomes = Vec::new();
     let mut verified_ids = BTreeSet::new();
+    let mut failed_ids = BTreeSet::new();
+    let mut pending: BTreeSet<String> = plan.tasks.iter().map(|t| t.id.clone()).collect();
+    let mut join_set = tokio::task::JoinSet::new();
+    let mut launch_seq = 0_u64;
 
-    for (w_idx, wave) in waves.iter().enumerate() {
-        let wave_num = w_idx + 1;
-        let mut join_set = tokio::task::JoinSet::new();
-        for (slot_offset, task_id) in wave.iter().enumerate() {
-            let task = task_map
-                .get(task_id)
-                .cloned()
-                .ok_or_else(|| Error::type_error("Missing task in wave"))?;
-            let blocked_dep = task
-                .depends_on
+    loop {
+        let mut progressed = true;
+        while progressed {
+            progressed = false;
+            let blocked_now: Vec<(String, String)> = pending
                 .iter()
-                .find(|dep| !verified_ids.contains(*dep))
-                .cloned();
-            if let Some(dep) = blocked_dep {
-                outcomes.push(TaskOutcome {
-                    id: task.id,
-                    title: task.title,
-                    wave: wave_num,
-                    profile_id: "-".to_owned(),
-                    model: "-".to_owned(),
-                    hardware: "-".to_owned(),
-                    status: "blocked_by_dep".to_owned(),
-                    exit_code: -1,
-                    reviewer: "skipped".to_owned(),
-                    duration_ms: 0,
-                    worktree: None,
-                    pr_url: None,
-                    ai_run: None,
-                    error: Some(format!(
-                        "Blocked because prerequisite '{dep}' did not verify"
-                    )),
-                    failover_used: false,
-                    board_column: BoardColumn::Blocked,
-                });
-                continue;
+                .filter_map(|id| {
+                    let task = task_map.get(id)?;
+                    let bad = task
+                        .depends_on
+                        .iter()
+                        .find(|dep| failed_ids.contains(*dep))?;
+                    Some((id.clone(), bad.clone()))
+                })
+                .collect();
+            for (id, dep) in blocked_now {
+                pending.remove(&id);
+                failed_ids.insert(id.clone());
+                progressed = true;
+                if let Some(task) = task_map.get(&id) {
+                    outcomes.push(TaskOutcome {
+                        id: task.id.clone(),
+                        title: task.title.clone(),
+                        wave: wave_of.get(&id).copied().unwrap_or(1),
+                        profile_id: "-".to_owned(),
+                        model: "-".to_owned(),
+                        hardware: "-".to_owned(),
+                        status: "blocked_by_dep".to_owned(),
+                        exit_code: -1,
+                        reviewer: "skipped".to_owned(),
+                        started_offset_ms: 0,
+                        finished_offset_ms: 0,
+                        duration_ms: 0,
+                        worktree: None,
+                        pr_url: None,
+                        ai_run: None,
+                        error: Some(format!(
+                            "Blocked because prerequisite '{dep}' did not verify"
+                        )),
+                        failover_used: false,
+                        board_column: BoardColumn::Blocked,
+                    });
+                }
             }
+        }
+
+        let mut ready_now: Vec<String> = pending
+            .iter()
+            .filter(|id| {
+                task_map
+                    .get(*id)
+                    .is_some_and(|t| t.depends_on.iter().all(|dep| verified_ids.contains(dep)))
+            })
+            .cloned()
+            .collect();
+        ready_now.sort_by(|a, b| {
+            let sa = cp_scores.get(a).copied().unwrap_or(0);
+            let sb = cp_scores.get(b).copied().unwrap_or(0);
+            sb.cmp(&sa).then_with(|| a.cmp(b))
+        });
+
+        for task_id in ready_now {
+            pending.remove(&task_id);
+            let task = task_map
+                .get(&task_id)
+                .cloned()
+                .ok_or_else(|| Error::type_error("Missing task in DAG"))?;
+            let wave_num = wave_of.get(&task_id).copied().unwrap_or(1);
             let candidates =
                 select_profiles_for_task(&healthy, task.difficulty, task.files_allowed.len());
             if options.dry_run {
@@ -766,6 +846,8 @@ pub async fn run_dispatch(
                     status: "dry_run".to_owned(),
                     exit_code: 0,
                     reviewer: "dry_run".to_owned(),
+                    started_offset_ms: 0,
+                    finished_offset_ms: 0,
                     duration_ms: 0,
                     worktree: None,
                     pr_url: None,
@@ -776,6 +858,9 @@ pub async fn run_dispatch(
                 });
                 continue;
             }
+
+            let slot_offset = (launch_seq % 4) as usize;
+            launch_seq += 1;
 
             let repo_root = repo_root.to_path_buf();
             let exe = exe.clone();
@@ -834,10 +919,12 @@ pub async fn run_dispatch(
                         break;
                     };
                     tried_profiles.insert(prof.id.clone());
+                    let started_offset_ms = wall_start.elapsed().as_millis() as u64;
                     let started = Instant::now();
                     let mut exit_code = 1_i32;
                     let mut combined = String::new();
                     for prep_try in 0..6 {
+                        let _ = reclaim_stale_prepare_lock(&repo_root);
                         let mut cmd = tokio::process::Command::new(&exe);
                         cmd.current_dir(&repo_root);
                         if let Some(issue_num) = task.issue_number {
@@ -899,6 +986,7 @@ pub async fn run_dispatch(
                         break;
                     }
                     let duration_ms = started.elapsed().as_millis() as u64;
+                    let finished_offset_ms = wall_start.elapsed().as_millis() as u64;
                     let worktree = parse_stdout_field(&combined, "Worktree:");
                     let mut reviewer = "unavailable".to_owned();
                     let mut ai_run = None;
@@ -973,6 +1061,8 @@ pub async fn run_dispatch(
                         },
                         exit_code,
                         reviewer,
+                        started_offset_ms,
+                        finished_offset_ms,
                         duration_ms,
                         worktree,
                         pr_url,
@@ -997,17 +1087,28 @@ pub async fn run_dispatch(
                 last_outcome.ok_or_else(|| Error::new("Error", "No candidate fleet profile ran"))
             });
         }
-        while let Some(joined) = join_set.join_next().await {
+        if join_set.is_empty() {
+            if pending.is_empty() {
+                break;
+            }
+            if options.dry_run {
+                continue;
+            }
+            break;
+        }
+        if let Some(joined) = join_set.join_next().await {
             let outcome =
                 joined.map_err(|e| Error::new("Error", format!("Worker task panicked: {e}")))??;
             if outcome.status == "verified" {
                 verified_ids.insert(outcome.id.clone());
+            } else {
+                failed_ids.insert(outcome.id.clone());
             }
             outcomes.push(outcome);
         }
     }
 
-    outcomes.sort_by_key(|o| (o.wave, o.id.clone()));
+    outcomes.sort_by_key(|o| (o.wave, o.started_offset_ms, o.id.clone()));
     let sequential_ms: u64 = outcomes.iter().map(|o| o.duration_ms).sum();
     let wall_clock_ms = wall_start.elapsed().as_millis() as u64;
     let verified = outcomes.iter().filter(|o| o.status == "verified").count();

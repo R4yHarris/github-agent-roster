@@ -37,7 +37,7 @@ pub const HELP: &str = "Usage:
   roster clean [--target issue|repo|machine-history|curated-memory] [--issue N] [--store DIR] [--scope SCOPE] [--state-root PATH] [--exclude NAME]... [--execute --yes]
   roster bench
   roster insight [--probe|--bench|--plan [--probe]|--json|--route DIFF FILES]
-  roster decompose --epic-file PATH [--epic-issue N] [--repo OWNER/REPO] [--project OWNER/N] [--sync-github] [--out PATH] [--json]
+  roster decompose --epic-file PATH|--ask \"TEXT\" [--llm] [--epic-issue N] [--repo OWNER/REPO] [--project OWNER/N] [--sync-github] [--out PATH] [--json]
   roster dispatch --plan PATH [--max-parallel N] [--base REF] [--no-fetch] [--integrate-origin] [--publish] [--dry-run] [--json]
   roster status --issue N [--offline] [--json]
   roster stats [--delivery] [--json] [--ref REVISION_OR_RANGE] [--evals PATH]
@@ -354,7 +354,7 @@ pub fn subcommand_help(name: &str) -> Option<&'static str> {
             "Usage:\n  roster insight [--probe|--bench|--plan [--probe]|--json|--route DIFF FILES]\n\nShows live 1-to-N fleet capacity, endpoint health, hardware tok/s benchmarks, live-healthy parallel dispatch plans, or JSON telemetry.\n",
         ),
         "decompose" => Some(
-            "Usage:\n  roster decompose --epic-file PATH [--epic-issue N] [--repo OWNER/REPO] [--project OWNER/N] [--sync-github] [--out PATH] [--json]\n\nDecomposes an Epic specification into a validated acyclic DAG of disjoint sub-tasks and optionally syncs child issues to a GitHub Projects v2 board.\n",
+            "Usage:\n  roster decompose --epic-file PATH|--ask \"TEXT\" [--llm] [--epic-issue N] [--repo OWNER/REPO] [--project OWNER/N] [--sync-github] [--out PATH] [--json]\n\nDecomposes a structured or free-form (--llm) Epic specification into a validated acyclic DAG of disjoint sub-tasks and optionally syncs child issues to a GitHub Projects v2 board.\n",
         ),
         "dispatch" => Some(
             "Usage:\n  roster dispatch --plan PATH [--max-parallel N] [--base REF] [--no-fetch] [--integrate-origin] [--publish] [--dry-run] [--json]\n\nExecutes a validated sub-task DAG across 1-to-N live healthy hardware/LLM fleet endpoints in parallel isolated worktrees with dependency gating, failover, and optional verified PR publication.\n",

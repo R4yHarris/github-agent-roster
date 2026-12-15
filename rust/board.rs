@@ -690,6 +690,314 @@ pub fn sync_plan_to_github_board(
     Ok(actions)
 }
 
+pub fn critical_path_scores(plan: &DecompositionPlan) -> BTreeMap<String, u32> {
+    let mut children: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    let diff_map: BTreeMap<&str, u32> = plan
+        .tasks
+        .iter()
+        .map(|t| (t.id.as_str(), u32::from(t.difficulty)))
+        .collect();
+    for t in &plan.tasks {
+        for dep in &t.depends_on {
+            children
+                .entry(dep.as_str())
+                .or_default()
+                .push(t.id.as_str());
+        }
+    }
+    let mut memo: BTreeMap<String, u32> = BTreeMap::new();
+    fn depth(
+        id: &str,
+        children: &BTreeMap<&str, Vec<&str>>,
+        diff_map: &BTreeMap<&str, u32>,
+        memo: &mut BTreeMap<String, u32>,
+    ) -> u32 {
+        if let Some(&v) = memo.get(id) {
+            return v;
+        }
+        let own = diff_map.get(id).copied().unwrap_or(2) * 10;
+        let child_max = children
+            .get(id)
+            .map(|cs| {
+                cs.iter()
+                    .map(|c| depth(c, children, diff_map, memo))
+                    .max()
+                    .unwrap_or(0)
+            })
+            .unwrap_or(0);
+        let fanout_bonus = children.get(id).map_or(0, |cs| cs.len() as u32 * 5);
+        let score = own + child_max + fanout_bonus;
+        memo.insert(id.to_owned(), score);
+        score
+    }
+    for t in &plan.tasks {
+        let _ = depth(&t.id, &children, &diff_map, &mut memo);
+    }
+    memo
+}
+
+pub fn parse_llm_decomposition_json(
+    raw: &str,
+    epic_issue: Option<u64>,
+    project_ref: Option<String>,
+) -> Result<DecompositionPlan, Error> {
+    let trimmed = raw.trim();
+    let json_slice = if let Some(start) = trimmed.find('{')
+        && let Some(end) = trimmed.rfind('}')
+        && end >= start
+    {
+        &trimmed[start..=end]
+    } else {
+        trimmed
+    };
+    let val = crate::json::parse(&Text::from(json_slice))?;
+    let mut plan = DecompositionPlan::from_value(&val)?;
+    if epic_issue.is_some() {
+        plan.epic_issue = epic_issue;
+    }
+    if project_ref.is_some() {
+        plan.project_ref = project_ref;
+    }
+    validate_decomposition_plan(&plan)?;
+    Ok(plan)
+}
+
+fn collect_repo_tree_hint(root: &Path) -> String {
+    let mut entries = Vec::new();
+    for subdir in [".", "src", "test", "tests", "lib", "rust"] {
+        let dir = if subdir == "." {
+            root.to_path_buf()
+        } else {
+            root.join(subdir)
+        };
+        let Ok(rd) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in rd.flatten().take(40) {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with('.')
+                || matches!(name.as_str(), "node_modules" | "target" | "vendor")
+            {
+                continue;
+            }
+            let rel = if subdir == "." {
+                name
+            } else {
+                format!("{subdir}/{name}")
+            };
+            entries.push(rel);
+        }
+    }
+    entries.sort();
+    entries.dedup();
+    entries.truncate(80);
+    entries.join(", ")
+}
+
+pub async fn decompose_epic_with_llm(
+    epic_ask: &str,
+    repo_root: &Path,
+    base_url: &str,
+    model: &str,
+    api_key: Option<&str>,
+    epic_issue: Option<u64>,
+    project_ref: Option<String>,
+) -> Result<DecompositionPlan, Error> {
+    let tree = collect_repo_tree_hint(repo_root);
+    let system_prompt = "You are a principal software architect decomposing a software engineering Epic into an acyclic DAG of parallelizable sub-tasks for an autonomous multi-agent roster. Return ONLY strict JSON matching {\"epic_title\":\"...\",\"tasks\":[{\"id\":\"kebab-id\",\"title\":\"...\",\"ask\":\"detailed implementation instructions\",\"files_allowed\":[\"src/a.js\",\"test/a.test.js\"],\"acceptance_checks\":[\"check 1\"],\"depends_on\":[],\"difficulty\":3}]}. Rules: 2-8 tasks; IDs ASCII kebab-case; concurrent tasks without a depends_on edge MUST have strictly disjoint files_allowed; NEVER include .github/workflows/*, agent-policy.yml, vendor/*, .env, or *.pem; maximize Wave 1 parallelism and place integration/e2e tasks in later waves depending on foundation tasks.";
+    let user_prompt = format!(
+        "Repository layout: {tree}\n\nEpic request:\n{epic_ask}\n\nReturn ONLY the JSON decomposition plan."
+    );
+    let endpoint = format!("{}/chat/completions", base_url.trim_end_matches('/'));
+    let mut messages = vec![
+        Value::object(vec![
+            ("role", Value::string("system")),
+            ("content", Value::string(system_prompt)),
+        ]),
+        Value::object(vec![
+            ("role", Value::string("user")),
+            ("content", Value::string(&user_prompt)),
+        ]),
+    ];
+    let mut last_err = Error::new("Error", "LLM decomposition did not produce a valid DAG");
+    for _attempt in 0..2 {
+        let payload = Value::object(vec![
+            ("model", Value::string(model)),
+            ("temperature", Value::Number(0.1)),
+            ("max_tokens", Value::Number(4096.0)),
+            ("messages", Value::Array(messages.clone())),
+        ]);
+        let mut cmd = tokio::process::Command::new("curl");
+        cmd.args([
+            "-sS",
+            "--max-time",
+            "60",
+            "-X",
+            "POST",
+            &endpoint,
+            "-H",
+            "Content-Type: application/json",
+        ]);
+        if let Some(key) = api_key
+            && !key.trim().is_empty()
+        {
+            cmd.args(["-H", &format!("Authorization: Bearer {key}")]);
+        }
+        cmd.args(["-d", &payload.json()]);
+        let out = cmd
+            .output()
+            .await
+            .map_err(|e| Error::new("Error", format!("Failed to call LLM decomposer: {e}")))?;
+        if !out.status.success() {
+            return Err(Error::new(
+                "Error",
+                format!(
+                    "LLM decomposer request failed: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ),
+            ));
+        }
+        let body = String::from_utf8_lossy(&out.stdout).to_string();
+        let parsed_resp = crate::json::parse(&Text::from(body.as_str()))?;
+        let content = parsed_resp
+            .get("choices")
+            .and_then(domain::items)
+            .and_then(|arr| arr.first())
+            .and_then(|c| c.get("message"))
+            .and_then(|m| m.get("content"))
+            .and_then(Value::as_string)
+            .and_then(|t| t.to_utf8().ok())
+            .ok_or_else(|| Error::new("Error", "LLM decomposer returned empty content"))?;
+        match parse_llm_decomposition_json(&content, epic_issue, project_ref.clone()) {
+            Ok(plan) => return Ok(plan),
+            Err(err) => {
+                messages.push(Value::object(vec![
+                    ("role", Value::string("assistant")),
+                    ("content", Value::string(&content)),
+                ]));
+                messages.push(Value::object(vec![
+                    ("role", Value::string("user")),
+                    (
+                        "content",
+                        Value::string(&format!(
+                            "Validation failed: {}. Fix the JSON DAG so concurrent tasks have disjoint files_allowed, no cycles, and no protected paths. Return ONLY JSON.",
+                            err.message
+                        )),
+                    ),
+                ]));
+                last_err = err;
+            }
+        }
+    }
+    Err(last_err)
+}
+
+pub fn transition_github_project_item(
+    owner: &str,
+    project_number: u64,
+    item_id: &str,
+    column: BoardColumn,
+    dry_run: bool,
+) -> Result<String, Error> {
+    if dry_run {
+        return Ok(format!(
+            "[dry-run] gh project item-edit --id {item_id} --project {owner}/{project_number} -> Status={}",
+            column.as_str()
+        ));
+    }
+    let fields_out = Command::new("gh")
+        .args([
+            "project",
+            "field-list",
+            &project_number.to_string(),
+            "--owner",
+            owner,
+            "--format",
+            "json",
+        ])
+        .output()
+        .map_err(|e| {
+            Error::new(
+                "Error",
+                format!("Failed to invoke gh project field-list: {e}"),
+            )
+        })?;
+    if !fields_out.status.success() {
+        return Err(Error::new(
+            "GitHubProjectError",
+            format!(
+                "gh project field-list failed: {}",
+                String::from_utf8_lossy(&fields_out.stderr).trim()
+            ),
+        ));
+    }
+    let val = crate::json::parse(&Text::from(
+        String::from_utf8_lossy(&fields_out.stdout).as_ref(),
+    ))?;
+    let status_field = val
+        .get("fields")
+        .and_then(domain::items)
+        .and_then(|arr| {
+            arr.iter().find(|f| {
+                f.get("name")
+                    .and_then(Value::as_string)
+                    .and_then(|t| t.to_utf8().ok())
+                    .is_some_and(|n| n.eq_ignore_ascii_case("Status"))
+            })
+        })
+        .ok_or_else(|| Error::new("GitHubProjectError", "Project has no Status field"))?;
+    let field_id = req_str(status_field, "id")?;
+    let option_id = status_field
+        .get("options")
+        .and_then(domain::items)
+        .and_then(|opts| {
+            opts.iter().find(|o| {
+                o.get("name")
+                    .and_then(Value::as_string)
+                    .and_then(|t| t.to_utf8().ok())
+                    .is_some_and(|n| n.eq_ignore_ascii_case(column.as_str()))
+            })
+        })
+        .and_then(|o| req_str(o, "id").ok())
+        .ok_or_else(|| {
+            Error::new(
+                "GitHubProjectError",
+                format!("Project Status field has no option '{}'", column.as_str()),
+            )
+        })?;
+    let edit_out = Command::new("gh")
+        .args([
+            "project",
+            "item-edit",
+            "--id",
+            item_id,
+            "--field-id",
+            &field_id,
+            "--single-select-option-id",
+            &option_id,
+        ])
+        .output()
+        .map_err(|e| {
+            Error::new(
+                "Error",
+                format!("Failed to invoke gh project item-edit: {e}"),
+            )
+        })?;
+    if !edit_out.status.success() {
+        return Err(Error::new(
+            "GitHubProjectError",
+            format!(
+                "gh project item-edit failed: {}",
+                String::from_utf8_lossy(&edit_out.stderr).trim()
+            ),
+        ));
+    }
+    Ok(format!(
+        "Moved project item {item_id} on {owner}/{project_number} -> {}",
+        column.as_str()
+    ))
+}
+
 pub fn format_plan_summary(plan: &DecompositionPlan) -> Result<String, Error> {
     let waves = topological_waves(plan)?;
     let mut out = format!(
@@ -808,5 +1116,25 @@ Wire rate_limiter, csv_exporter, and audit_logger into src/export_service.js.\n"
 ## Task: bad | Edit CI\nFiles: .github/workflows/ci.yml\nModify workflow\n";
         let err = decompose_markdown_epic(hostile, None, None);
         assert!(err.is_err());
+    }
+
+    #[test]
+    fn critical_path_ranks_bottleneck_roots_highest_and_parses_fenced_llm_json() -> Result<(), Error>
+    {
+        let fenced = "```json\n{\"epic_title\":\"Gateway\",\"tasks\":[\
+{\"id\":\"core\",\"title\":\"Core\",\"ask\":\"Build core\",\"files_allowed\":[\"src/core.js\"],\"acceptance_checks\":[\"works\"],\"depends_on\":[],\"difficulty\":3},\
+{\"id\":\"leaf\",\"title\":\"Leaf\",\"ask\":\"Build leaf\",\"files_allowed\":[\"src/leaf.js\"],\"acceptance_checks\":[\"works\"],\"depends_on\":[],\"difficulty\":2},\
+{\"id\":\"mid\",\"title\":\"Mid\",\"ask\":\"Build mid\",\"files_allowed\":[\"src/mid.js\"],\"acceptance_checks\":[\"works\"],\"depends_on\":[\"core\"],\"difficulty\":4},\
+{\"id\":\"top\",\"title\":\"Top\",\"ask\":\"Build top\",\"files_allowed\":[\"src/top.js\"],\"acceptance_checks\":[\"works\"],\"depends_on\":[\"mid\"],\"difficulty\":4}\
+]}\n```";
+        let plan = parse_llm_decomposition_json(fenced, Some(77), Some("R4yHarris/9".to_owned()))?;
+        let scores = critical_path_scores(&plan);
+        assert!(
+            scores.get("core").copied().unwrap_or(0) > scores.get("leaf").copied().unwrap_or(0)
+        );
+        let dry =
+            transition_github_project_item("R4yHarris", 9, "PVTI_1", BoardColumn::InReview, true)?;
+        assert!(dry.contains("Status=In Review"));
+        Ok(())
     }
 }
