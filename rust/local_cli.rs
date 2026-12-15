@@ -36,7 +36,9 @@ pub const HELP: &str = "Usage:
   roster history show <session-or-run-or-record-id> [--format json|text|summary] [--store DIR]
   roster clean [--target issue|repo|machine-history|curated-memory] [--issue N] [--store DIR] [--scope SCOPE] [--state-root PATH] [--exclude NAME]... [--execute --yes]
   roster bench
-  roster insight [--probe|--bench|--plan|--json|--route DIFF FILES]
+  roster insight [--probe|--bench|--plan [--probe]|--json|--route DIFF FILES]
+  roster decompose --epic-file PATH [--epic-issue N] [--repo OWNER/REPO] [--project OWNER/N] [--sync-github] [--out PATH] [--json]
+  roster dispatch --plan PATH [--max-parallel N] [--base REF] [--no-fetch] [--integrate-origin] [--publish] [--dry-run] [--json]
   roster status --issue N [--offline] [--json]
   roster stats [--delivery] [--json] [--ref REVISION_OR_RANGE] [--evals PATH]
   roster learn --recurring
@@ -125,6 +127,8 @@ pub enum Command {
     OpenShellDoctor(crate::openshell::OpenShellDoctorOptions),
     FleetList,
     Insight(Vec<String>),
+    Decompose(Vec<String>),
+    Dispatch(Vec<String>),
     History(history::Request),
     Clean(crate::state::clean::CliOptions),
     Bench,
@@ -349,6 +353,12 @@ pub fn subcommand_help(name: &str) -> Option<&'static str> {
         "insight" => Some(
             "Usage:\n  roster insight [--probe|--bench|--plan [--probe]|--json|--route DIFF FILES]\n\nShows live 1-to-N fleet capacity, endpoint health, hardware tok/s benchmarks, live-healthy parallel dispatch plans, or JSON telemetry.\n",
         ),
+        "decompose" => Some(
+            "Usage:\n  roster decompose --epic-file PATH [--epic-issue N] [--repo OWNER/REPO] [--project OWNER/N] [--sync-github] [--out PATH] [--json]\n\nDecomposes an Epic specification into a validated acyclic DAG of disjoint sub-tasks and optionally syncs child issues to a GitHub Projects v2 board.\n",
+        ),
+        "dispatch" => Some(
+            "Usage:\n  roster dispatch --plan PATH [--max-parallel N] [--base REF] [--no-fetch] [--integrate-origin] [--publish] [--dry-run] [--json]\n\nExecutes a validated sub-task DAG across 1-to-N live healthy hardware/LLM fleet endpoints in parallel isolated worktrees with dependency gating, failover, and optional verified PR publication.\n",
+        ),
         "clean" => Some(
             "Usage:\n  roster clean [--target issue|repo|machine-history|curated-memory] [--issue N] [--store DIR] [--scope SCOPE] [--state-root PATH] [--exclude NAME]... [--execute --yes]\n\nDry-runs cleanup by default; pass --execute --yes to delete selected state.\n",
         ),
@@ -457,6 +467,8 @@ pub fn parse(args: &[String]) -> Result<Command, Error> {
         ),
         [command, operation] if command == "fleet" && operation == "list" => Ok(Command::FleetList),
         [command, flags @ ..] if command == "insight" => Ok(Command::Insight(flags.to_vec())),
+        [command, flags @ ..] if command == "decompose" => Ok(Command::Decompose(flags.to_vec())),
+        [command, flags @ ..] if command == "dispatch" => Ok(Command::Dispatch(flags.to_vec())),
         [command, flags @ ..] if command == "history" => {
             Ok(Command::History(history::Request::parse(flags)?))
         }

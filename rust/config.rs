@@ -1292,6 +1292,7 @@ fn invocation_overrides(config: Config, environment: &Value) -> Result<Config, E
         ("ROSTER_LLM_BASE_URL", "llm", "base_url"),
         ("ROSTER_LLM_MODEL", "llm", "model"),
         ("ROSTER_LLM_API_KEY_ENV", "llm", "api_key_env"),
+        ("ROSTER_LLM_CONTEXT_MAX", "llm", "context_max"),
         ("ROSTER_LLM_REQUEST_TIMEOUT_MS", "llm", "request_timeout_ms"),
         ("ROSTER_TASK_TIMEOUT_MS", "seat", "task_timeout_ms"),
         ("ROSTER_START_BASE", "start", "base"),
@@ -1320,6 +1321,16 @@ fn invocation_overrides(config: Config, environment: &Value) -> Result<Config, E
             "api_key_env" => {
                 api_key_name(raw, name)?;
                 Value::String(raw.clone())
+            }
+            "context_max" => {
+                let parsed = integer_value(Some(&Value::String(raw.clone())), name)?;
+                let tokens = parsed.as_number().ok_or_else(|| invalid(name))?;
+                if !(1024.0..=16_777_216.0).contains(&tokens) {
+                    return Err(invalid(format!(
+                        "{name} must be an integer between 1024 and 16777216"
+                    )));
+                }
+                parsed
             }
             "request_timeout_ms" | "task_timeout_ms" => {
                 let parsed = integer_value(Some(&Value::String(raw.clone())), name)?;

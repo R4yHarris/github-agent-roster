@@ -6129,7 +6129,7 @@ impl ShellSession {
         ))
     }
 
-    async fn probe_endpoint_models(base_url: &str) -> String {
+    pub async fn probe_endpoint_models(base_url: &str) -> String {
         let trimmed = base_url.trim().trim_end_matches('/');
         if trimmed.is_empty() {
             return "DOWN (no base_url)".to_owned();

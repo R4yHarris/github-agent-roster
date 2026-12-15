@@ -1,6 +1,6 @@
 use std::env;
 use std::io::{self, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use github_agent_roster::text::Text;
@@ -629,6 +629,221 @@ fn run(args: &[String]) -> Result<Output, Error> {
                 _ => String::new(),
             };
             return Ok(Output::success(out));
+        }
+        local_cli::Command::Decompose(flags) => {
+            let mut epic_file: Option<PathBuf> = None;
+            let mut epic_issue: Option<u64> = None;
+            let mut repo_slug: Option<String> = None;
+            let mut project_ref: Option<String> = None;
+            let mut out_path: Option<PathBuf> = None;
+            let mut sync_github = false;
+            let mut json_out = false;
+            let mut i = 0_usize;
+            while i < flags.len() {
+                match flags[i].as_str() {
+                    "--epic-file" => {
+                        let Some(val) = flags.get(i + 1) else {
+                            return Err(Error::type_error("Use --epic-file PATH"));
+                        };
+                        epic_file = Some(PathBuf::from(val));
+                        i += 2;
+                    }
+                    "--epic-issue" => {
+                        let Some(val) = flags.get(i + 1) else {
+                            return Err(Error::type_error("Use --epic-issue N"));
+                        };
+                        epic_issue = Some(val.parse::<u64>().map_err(|_| {
+                            Error::type_error("--epic-issue must be a positive integer")
+                        })?);
+                        i += 2;
+                    }
+                    "--repo" => {
+                        let Some(val) = flags.get(i + 1) else {
+                            return Err(Error::type_error("Use --repo OWNER/REPO"));
+                        };
+                        repo_slug = Some(val.clone());
+                        i += 2;
+                    }
+                    "--project" => {
+                        let Some(val) = flags.get(i + 1) else {
+                            return Err(Error::type_error("Use --project OWNER/NUMBER"));
+                        };
+                        project_ref = Some(val.clone());
+                        i += 2;
+                    }
+                    "--out" => {
+                        let Some(val) = flags.get(i + 1) else {
+                            return Err(Error::type_error("Use --out PATH"));
+                        };
+                        out_path = Some(PathBuf::from(val));
+                        i += 2;
+                    }
+                    "--sync-github" => {
+                        sync_github = true;
+                        i += 1;
+                    }
+                    "--json" => {
+                        json_out = true;
+                        i += 1;
+                    }
+                    other => {
+                        return Err(Error::type_error(format!(
+                            "Unsupported decompose flag '{other}'. Run 'roster decompose --help'."
+                        )));
+                    }
+                }
+            }
+            let epic_path = epic_file.ok_or_else(|| {
+                Error::type_error("Use roster decompose --epic-file PATH [--epic-issue N] [--json]")
+            })?;
+            let mut plan = github_agent_roster::board::load_plan_file(&epic_path)?;
+            if epic_issue.is_some() {
+                plan.epic_issue = epic_issue;
+            }
+            if project_ref.is_some() {
+                plan.project_ref = project_ref.clone();
+            }
+            let mut sync_log = Vec::new();
+            if let Some(ref slug) = repo_slug {
+                let (proj_owner, proj_num) = match project_ref.as_deref() {
+                    Some(pr) => {
+                        let Some((o, n)) = pr.split_once('/') else {
+                            return Err(Error::type_error(
+                                "Use --project OWNER/NUMBER (e.g. R4yHarris/7)",
+                            ));
+                        };
+                        let num = n.parse::<u64>().map_err(|_| {
+                            Error::type_error("Project number in --project must be an integer")
+                        })?;
+                        (Some(o), Some(num))
+                    }
+                    None => (None, None),
+                };
+                sync_log = github_agent_roster::board::sync_plan_to_github_board(
+                    &mut plan,
+                    slug,
+                    proj_owner,
+                    proj_num,
+                    !sync_github,
+                )?;
+            }
+            let plan_val = plan.to_value()?;
+            if let Some(ref dest) = out_path {
+                std::fs::write(dest, format!("{}\n", plan_val.pretty())).map_err(|e| {
+                    Error::new(
+                        "Error",
+                        format!("Cannot write plan {}: {e}", dest.display()),
+                    )
+                })?;
+            }
+            let stdout = if json_out {
+                format!("{}\n", plan_val.pretty())
+            } else {
+                let mut text = github_agent_roster::board::format_plan_summary(&plan)?;
+                if !sync_log.is_empty() {
+                    text.push_str("\nBoard sync actions:\n");
+                    for line in sync_log {
+                        text.push_str(&format!("  - {line}\n"));
+                    }
+                }
+                text
+            };
+            return Ok(Output::success(stdout));
+        }
+        local_cli::Command::Dispatch(flags) => {
+            let cwd = env::current_dir()
+                .map_err(|_| Error::new("Error", "Cannot resolve the invocation directory"))?;
+            let environment = with_verbosity(environment()?);
+            let installation = config::default_installation_root(&environment)?;
+            let mut opts = github_agent_roster::dispatch::DispatchOptions::default();
+            let mut i = 0_usize;
+            while i < flags.len() {
+                match flags[i].as_str() {
+                    "--plan" => {
+                        let Some(val) = flags.get(i + 1) else {
+                            return Err(Error::type_error("Use --plan PATH"));
+                        };
+                        opts.plan_path = Some(PathBuf::from(val));
+                        i += 2;
+                    }
+                    "--max-parallel" => {
+                        let Some(val) = flags.get(i + 1) else {
+                            return Err(Error::type_error("Use --max-parallel N"));
+                        };
+                        opts.max_parallel = val.parse::<usize>().map_err(|_| {
+                            Error::type_error("--max-parallel must be an integer 1..=16")
+                        })?;
+                        i += 2;
+                    }
+                    "--base" => {
+                        let Some(val) = flags.get(i + 1) else {
+                            return Err(Error::type_error("Use --base REF"));
+                        };
+                        opts.base = Some(val.clone());
+                        i += 2;
+                    }
+                    "--no-fetch" => {
+                        opts.no_fetch = true;
+                        i += 1;
+                    }
+                    "--skip-review" => {
+                        opts.skip_review = true;
+                        i += 1;
+                    }
+                    "--integrate-origin" => {
+                        opts.integrate_origin = true;
+                        i += 1;
+                    }
+                    "--publish" => {
+                        opts.publish = true;
+                        i += 1;
+                    }
+                    "--dry-run" => {
+                        opts.dry_run = true;
+                        i += 1;
+                    }
+                    "--json" => {
+                        opts.json = true;
+                        i += 1;
+                    }
+                    other => {
+                        return Err(Error::type_error(format!(
+                            "Unsupported dispatch flag '{other}'. Run 'roster dispatch --help'."
+                        )));
+                    }
+                }
+            }
+            let plan_path = opts.plan_path.clone().ok_or_else(|| {
+                Error::type_error("Use roster dispatch --plan PATH [--max-parallel N] [--json]")
+            })?;
+            let plan = github_agent_roster::board::load_plan_file(&plan_path)?;
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|_| {
+                    Error::new(
+                        "RuntimeUnavailable",
+                        "Cannot initialize the native multi-agent runtime",
+                    )
+                })?;
+            let report = runtime.block_on(github_agent_roster::dispatch::run_dispatch(
+                &cwd,
+                &installation,
+                &environment,
+                &plan,
+                &opts,
+            ))?;
+            let stdout = if opts.json {
+                format!("{}\n", report.to_value().pretty())
+            } else {
+                report.format_text()
+            };
+            let ok = opts.dry_run || (report.failed == 0 && report.blocked == 0);
+            return Ok(Output {
+                stdout,
+                success: ok,
+                diagnostic: None,
+            });
         }
         local_cli::Command::CopilotDoctor(options) => {
             let report = github_agent_roster::capabilities::check_copilot_doctor(&options)?;
