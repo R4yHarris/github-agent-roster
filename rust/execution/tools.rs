@@ -6310,10 +6310,25 @@ impl Boundary {
         {
             let mut vargs = vec![
                 vitest.display().to_string(),
-                "typecheck".to_owned(),
-                "--run".to_owned(),
+                "run".to_owned(),
+                "--typecheck".to_owned(),
+                "--typecheck.only".to_owned(),
                 "--no-file-parallelism".to_owned(),
             ];
+            if !self.root.join("tsconfig.json").is_file()
+                && let Some(first_pkg) =
+                    tests
+                        .first()
+                        .and_then(|t| t.split('/').next())
+                        .filter(|pkg| {
+                            !pkg.is_empty()
+                                && tests.iter().all(|t| t.starts_with(&format!("{pkg}/")))
+                        })
+                && self.root.join(first_pkg).join("tsconfig.json").is_file()
+            {
+                vargs.push("--typecheck.tsconfig".to_owned());
+                vargs.push(format!("{first_pkg}/tsconfig.json"));
+            }
             if let Some(f) = filter {
                 vargs.push("-t".to_owned());
                 vargs.push(f.to_owned());
@@ -6324,9 +6339,10 @@ impl Boundary {
                 venv.insert("NODE_PATH".to_owned(), nm_dir.display().to_string());
             }
             result.full_equivalent = filter.is_none();
-            result
-                .commands
-                .push(format!("vitest typecheck --run {}", tests.join(" ")));
+            result.commands.push(format!(
+                "vitest run --typecheck --typecheck.only {}",
+                tests.join(" ")
+            ));
             result.output = self
                 .process(
                     &run_node,
@@ -6959,9 +6975,17 @@ impl Boundary {
                     "--manifest-path".to_owned(),
                     manifest_rel.clone(),
                 ];
+                let sub_touches_src = requirements
+                    .files
+                    .iter()
+                    .chain(self.written.iter())
+                    .any(|f| f.starts_with(&format!("{sc}/src/")));
                 if sub_integration_stems.is_empty() {
                     test_step.push(target_flag.to_owned());
                 } else {
+                    if target_flag == "--lib" && sub_touches_src {
+                        test_step.push("--lib".to_owned());
+                    }
                     for stem in &sub_integration_stems {
                         test_step.push("--test".to_owned());
                         test_step.push(stem.clone());
@@ -7075,10 +7099,19 @@ impl Boundary {
                 [first_step, check_step, test_step]
             } else if !is_roster_self && !had_root_lock {
                 let mut test_step = vec!["test".to_owned()];
+                let touches_src = self.root.join("src").join("lib.rs").is_file()
+                    && requirements
+                        .files
+                        .iter()
+                        .chain(self.written.iter())
+                        .any(|f| f.starts_with("src/"));
                 if integration_stems.is_empty() {
                     test_step.push("--lib".to_owned());
                     test_step.push("--tests".to_owned());
                 } else {
+                    if touches_src {
+                        test_step.push("--lib".to_owned());
+                    }
                     for stem in &integration_stems {
                         test_step.push("--test".to_owned());
                         test_step.push(stem.clone());
@@ -7115,7 +7148,16 @@ impl Boundary {
                         }
                     }
                     let mut t_args = vec!["test".to_owned()];
+                    let touches_src = self.root.join("src").join("lib.rs").is_file()
+                        && requirements
+                            .files
+                            .iter()
+                            .chain(self.written.iter())
+                            .any(|f| f.starts_with("src/"));
                     if !integration_stems.is_empty() {
+                        if touches_src {
+                            t_args.push("--lib".to_owned());
+                        }
                         for stem in &integration_stems {
                             t_args.push("--test".to_owned());
                             t_args.push(stem.clone());

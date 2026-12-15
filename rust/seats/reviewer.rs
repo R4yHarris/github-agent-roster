@@ -1530,7 +1530,7 @@ impl<T: Transport, O: Observer> Driver<'_, T, O> {
             config.as_value(),
             admission,
             ChatOptions {
-                retry_length: false,
+                retry_length: true,
                 stream: true,
             },
         )?
@@ -1616,7 +1616,7 @@ impl<T: Transport, O: Observer> Driver<'_, T, O> {
             config.as_value(),
             admission,
             ChatOptions {
-                retry_length: false,
+                retry_length: true,
                 stream: true,
             },
         )?
