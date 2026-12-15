@@ -794,18 +794,43 @@ pub async fn run_dispatch(
                 let ask_path = write_dispatch_ask_file(&repo_root, &task, epic_issue)?;
                 let mut failover_used = false;
                 let mut last_outcome: Option<TaskOutcome> = None;
+                let mut tried_profiles = BTreeSet::new();
 
-                for (attempt_idx, prof) in candidates.iter().take(2).enumerate() {
+                for attempt_idx in 0..2 {
                     if attempt_idx > 0 {
                         failover_used = true;
                     }
-                    let Some(psem) = sems.get(&prof.id) else {
-                        continue;
+                    let mut picked: Option<(LiveProfile, tokio::sync::OwnedSemaphorePermit)> = None;
+                    for cand in &candidates {
+                        if tried_profiles.contains(&cand.id) {
+                            continue;
+                        }
+                        if let Some(psem) = sems.get(&cand.id)
+                            && let Ok(permit) = Arc::clone(psem).try_acquire_owned()
+                        {
+                            picked = Some((cand.clone(), permit));
+                            break;
+                        }
+                    }
+                    if picked.is_none() {
+                        for cand in &candidates {
+                            if tried_profiles.contains(&cand.id) {
+                                continue;
+                            }
+                            if let Some(psem) = sems.get(&cand.id) {
+                                let permit = Arc::clone(psem)
+                                    .acquire_owned()
+                                    .await
+                                    .map_err(|_| Error::new("Error", "Profile semaphore closed"))?;
+                                picked = Some((cand.clone(), permit));
+                                break;
+                            }
+                        }
+                    }
+                    let Some((prof, _prof_permit)) = picked else {
+                        break;
                     };
-                    let _prof_permit = psem
-                        .acquire()
-                        .await
-                        .map_err(|_| Error::new("Error", "Profile semaphore closed"))?;
+                    tried_profiles.insert(prof.id.clone());
                     let started = Instant::now();
                     let mut cmd = tokio::process::Command::new(&exe);
                     cmd.current_dir(&repo_root);
@@ -840,6 +865,8 @@ pub async fn run_dispatch(
                     cmd.env("ROSTER_LLM_CONTEXT_MAX", prof.context_max.to_string());
                     if let Some(ref ake) = prof.api_key_env {
                         cmd.env("ROSTER_LLM_API_KEY_ENV", ake);
+                    } else {
+                        cmd.env_remove("ROSTER_LLM_API_KEY_ENV");
                     }
                     let res = tokio::time::timeout(Duration::from_secs(660), cmd.output()).await;
                     let duration_ms = started.elapsed().as_millis() as u64;
