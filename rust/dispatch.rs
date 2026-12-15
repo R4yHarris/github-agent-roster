@@ -707,7 +707,7 @@ pub async fn run_dispatch(
     for (w_idx, wave) in waves.iter().enumerate() {
         let wave_num = w_idx + 1;
         let mut join_set = tokio::task::JoinSet::new();
-        for task_id in wave {
+        for (slot_offset, task_id) in wave.iter().enumerate() {
             let task = task_map
                 .get(task_id)
                 .cloned()
@@ -787,6 +787,9 @@ pub async fn run_dispatch(
             let epic_issue = plan.epic_issue;
 
             join_set.spawn(async move {
+                if slot_offset > 0 {
+                    tokio::time::sleep(Duration::from_millis((slot_offset as u64) * 1200)).await;
+                }
                 let _global_permit = gsem
                     .acquire()
                     .await
@@ -832,56 +835,70 @@ pub async fn run_dispatch(
                     };
                     tried_profiles.insert(prof.id.clone());
                     let started = Instant::now();
-                    let mut cmd = tokio::process::Command::new(&exe);
-                    cmd.current_dir(&repo_root);
-                    if let Some(issue_num) = task.issue_number {
-                        cmd.args([
-                            "run",
-                            "--issue",
-                            &issue_num.to_string(),
-                            "--runtime",
-                            "builtin",
-                        ]);
-                    } else {
-                        cmd.args([
-                            "run",
-                            "--ask-file",
-                            &ask_path.display().to_string(),
-                            "--runtime",
-                            "builtin",
-                        ]);
-                    }
-                    if let Some(ref b) = opts.base {
-                        cmd.args(["--base", b]);
-                    }
-                    if opts.no_fetch {
-                        cmd.arg("--no-fetch");
-                    }
-                    if opts.skip_review {
-                        cmd.arg("--skip-review");
-                    }
-                    cmd.env("ROSTER_LLM_BASE_URL", &prof.base_url);
-                    cmd.env("ROSTER_LLM_MODEL", &prof.model);
-                    cmd.env("ROSTER_LLM_CONTEXT_MAX", prof.context_max.to_string());
-                    if let Some(ref ake) = prof.api_key_env {
-                        cmd.env("ROSTER_LLM_API_KEY_ENV", ake);
-                    } else {
-                        cmd.env_remove("ROSTER_LLM_API_KEY_ENV");
-                    }
-                    let res = tokio::time::timeout(Duration::from_secs(660), cmd.output()).await;
-                    let duration_ms = started.elapsed().as_millis() as u64;
-                    let (exit_code, combined) = match res {
-                        Ok(Ok(out)) => (
-                            out.status.code().unwrap_or(1),
-                            format!(
-                                "{}\n{}",
-                                String::from_utf8_lossy(&out.stdout),
-                                String::from_utf8_lossy(&out.stderr)
+                    let mut exit_code = 1_i32;
+                    let mut combined = String::new();
+                    for prep_try in 0..6 {
+                        let mut cmd = tokio::process::Command::new(&exe);
+                        cmd.current_dir(&repo_root);
+                        if let Some(issue_num) = task.issue_number {
+                            cmd.args([
+                                "run",
+                                "--issue",
+                                &issue_num.to_string(),
+                                "--runtime",
+                                "builtin",
+                            ]);
+                        } else {
+                            cmd.args([
+                                "run",
+                                "--ask-file",
+                                &ask_path.display().to_string(),
+                                "--runtime",
+                                "builtin",
+                            ]);
+                        }
+                        if let Some(ref b) = opts.base {
+                            cmd.args(["--base", b]);
+                        }
+                        if opts.no_fetch {
+                            cmd.arg("--no-fetch");
+                        }
+                        if opts.skip_review {
+                            cmd.arg("--skip-review");
+                        }
+                        cmd.env("ROSTER_LLM_BASE_URL", &prof.base_url);
+                        cmd.env("ROSTER_LLM_MODEL", &prof.model);
+                        cmd.env("ROSTER_LLM_CONTEXT_MAX", prof.context_max.to_string());
+                        if let Some(ref ake) = prof.api_key_env {
+                            cmd.env("ROSTER_LLM_API_KEY_ENV", ake);
+                        } else {
+                            cmd.env_remove("ROSTER_LLM_API_KEY_ENV");
+                        }
+                        let res =
+                            tokio::time::timeout(Duration::from_secs(660), cmd.output()).await;
+                        let (rc, out_txt) = match res {
+                            Ok(Ok(out)) => (
+                                out.status.code().unwrap_or(1),
+                                format!(
+                                    "{}\n{}",
+                                    String::from_utf8_lossy(&out.stdout),
+                                    String::from_utf8_lossy(&out.stderr)
+                                ),
                             ),
-                        ),
-                        Ok(Err(e)) => (1, format!("Failed to spawn roster worker: {e}")),
-                        Err(_) => (124, "Worker timed out after 660s".to_owned()),
-                    };
+                            Ok(Err(e)) => (1, format!("Failed to spawn roster worker: {e}")),
+                            Err(_) => (124, "Worker timed out after 660s".to_owned()),
+                        };
+                        exit_code = rc;
+                        combined = out_txt;
+                        if rc != 0 && combined.contains("lock \"prepare\" is held") && prep_try < 5
+                        {
+                            tokio::time::sleep(Duration::from_millis(750 * (prep_try as u64 + 1)))
+                                .await;
+                            continue;
+                        }
+                        break;
+                    }
+                    let duration_ms = started.elapsed().as_millis() as u64;
                     let worktree = parse_stdout_field(&combined, "Worktree:");
                     let mut reviewer = "unavailable".to_owned();
                     let mut ai_run = None;
