@@ -6315,19 +6315,51 @@ impl Boundary {
                 "--typecheck.only".to_owned(),
                 "--no-file-parallelism".to_owned(),
             ];
-            if !self.root.join("tsconfig.json").is_file()
-                && let Some(first_pkg) =
-                    tests
-                        .first()
-                        .and_then(|t| t.split('/').next())
-                        .filter(|pkg| {
-                            !pkg.is_empty()
-                                && tests.iter().all(|t| t.starts_with(&format!("{pkg}/")))
-                        })
-                && self.root.join(first_pkg).join("tsconfig.json").is_file()
+            let mut tsconfig_rel = if self.root.join("tsconfig.json").is_file() {
+                Some("tsconfig.json".to_owned())
+            } else {
+                tests
+                    .first()
+                    .and_then(|t| t.split('/').next())
+                    .filter(|pkg| {
+                        !pkg.is_empty() && tests.iter().all(|t| t.starts_with(&format!("{pkg}/")))
+                    })
+                    .filter(|pkg| self.root.join(pkg).join("tsconfig.json").is_file())
+                    .map(|pkg| format!("{pkg}/tsconfig.json"))
+            };
+            let mut tmp_tsconfig: Option<PathBuf> = None;
+            if let Some(rel) = tsconfig_rel.as_deref() {
+                let abs_tsconfig = self.root.join(rel);
+                let raw_tsconfig = fs::read_to_string(&abs_tsconfig).unwrap_or_default();
+                let lower_tsconfig = raw_tsconfig.to_ascii_lowercase();
+                if lower_tsconfig.contains("\"moduleresolution\"")
+                    && (lower_tsconfig.contains("\"node\"")
+                        || lower_tsconfig.contains("\"node10\""))
+                {
+                    let nanos = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_nanos());
+                    let overlay_path = std::env::temp_dir().join(format!(
+                        "roster-vitest-tsconfig-{}-{nanos}.json",
+                        std::process::id()
+                    ));
+                    let overlay = serde_json::json!({
+                        "extends": abs_tsconfig.display().to_string(),
+                        "compilerOptions": {
+                            "moduleResolution": "bundler"
+                        }
+                    });
+                    if fs::write(&overlay_path, overlay.to_string()).is_ok() {
+                        tsconfig_rel = Some(overlay_path.display().to_string());
+                        tmp_tsconfig = Some(overlay_path);
+                    }
+                }
+            }
+            if let Some(ts_arg) = tsconfig_rel.as_deref()
+                && (ts_arg != "tsconfig.json" || tmp_tsconfig.is_some())
             {
                 vargs.push("--typecheck.tsconfig".to_owned());
-                vargs.push(format!("{first_pkg}/tsconfig.json"));
+                vargs.push(ts_arg.to_owned());
             }
             if let Some(f) = filter {
                 vargs.push("-t".to_owned());
@@ -6343,7 +6375,7 @@ impl Boundary {
                 "vitest run --typecheck --typecheck.only {}",
                 tests.join(" ")
             ));
-            result.output = self
+            let proc_res = self
                 .process(
                     &run_node,
                     &vargs,
@@ -6351,7 +6383,11 @@ impl Boundary {
                     policy::FULL_TEST_TIMEOUT_MS,
                     4 * 1024 * 1024,
                 )
-                .await?;
+                .await;
+            if let Some(tmp) = tmp_tsconfig {
+                let _ = fs::remove_file(tmp);
+            }
+            result.output = proc_res?;
             return Ok(result);
         }
         args.extend([

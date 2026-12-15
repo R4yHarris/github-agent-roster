@@ -2315,6 +2315,7 @@ impl<T: Transport, O: Observer> Driver<'_, T, O> {
             if !decoded.calls.is_empty() && synth_summary.is_none() {
                 let before = boundary.written_files();
                 let mut refresh = false;
+                let mut turn_denial_fps = BTreeSet::new();
                 for (index, call) in decoded.calls.iter().enumerate() {
                     if ![
                         "read_file",
@@ -2486,17 +2487,21 @@ impl<T: Transport, O: Observer> Driver<'_, T, O> {
                             } else {
                                 let fingerprint =
                                     format!("{}:{}:{}", call.name, call.args.json(), error.message);
-                                let count = progress.denials.entry(fingerprint).or_default();
-                                *count += 1;
-                                if *count >= 2 {
-                                    return Err(Handoff::NoProgress.error("The same invalid tool call repeated without a successful correction").caused_by(error));
+                                if turn_denial_fps.insert(fingerprint.clone()) {
+                                    let count = progress.denials.entry(fingerprint).or_default();
+                                    *count += 1;
+                                    if *count >= 3 {
+                                        return Err(Handoff::NoProgress
+                                            .error("The same invalid tool call repeated without a successful correction")
+                                            .caused_by(error));
+                                    }
                                 }
                             }
                             let recovery_hint = match call.name.as_str() {
-                                "edit_file" => "Call read_file on the target path to inspect exact current lines before retrying edit_file.",
-                                "write_file" => "Verify the path is in Allowed Files and provide complete valid file content.",
-                                "run_test" => "Check the filter argument or call run_test with no filter.",
-                                _ => "Inspect the error message and adjust arguments before retrying.",
+                                "edit_file" => "Do NOT repeat the exact same arguments. Call read_file on the target path to inspect exact current lines before retrying edit_file.",
+                                "write_file" => "Do NOT repeat the exact same arguments. Verify the path is in Allowed Files and provide complete valid file content.",
+                                "run_test" => "Do NOT repeat the exact same arguments. Check the filter argument or call run_test with no filter.",
+                                _ => "Do NOT repeat the exact same arguments. Inspect the error message and adjust arguments or path before retrying.",
                             };
                             Value::object(vec![
                                 ("error", Value::string(&error.message)),
