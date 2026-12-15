@@ -467,13 +467,56 @@ async fn native(
 fn run(args: &[String]) -> Result<Output, Error> {
     use std::io::IsTerminal;
     let started = std::time::Instant::now();
-    let (debug_flag, effective_args) = match args.first().map(String::as_str) {
-        Some("--debug") => (true, &args[1..]),
-        _ => (false, args),
+    let mut debug_flag = false;
+    let mut cli_verbosity: Option<String> = None;
+    let mut idx = 0_usize;
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "--debug" => {
+                debug_flag = true;
+                idx += 1;
+            }
+            "--quiet" | "-q" => {
+                cli_verbosity = Some("quiet".to_owned());
+                idx += 1;
+            }
+            "--verbose" | "-v" => {
+                cli_verbosity = Some("verbose".to_owned());
+                idx += 1;
+            }
+            "--verbosity" => {
+                let Some(val) = args.get(idx + 1) else {
+                    return Err(Error::type_error(
+                        "Use --verbosity <quiet|normal|verbose|trace>.",
+                    ));
+                };
+                if !matches!(val.as_str(), "quiet" | "normal" | "verbose" | "trace") {
+                    return Err(Error::type_error(
+                        "Invalid --verbosity level; choose quiet, normal, verbose, or trace.",
+                    ));
+                }
+                cli_verbosity = Some(val.clone());
+                idx += 2;
+            }
+            _ => break,
+        }
+    }
+    let effective_args = &args[idx..];
+    let with_verbosity = |mut env_val: json::Value| -> json::Value {
+        if let Some(ref level) = cli_verbosity
+            && let json::Value::Object(ref mut members) = env_val
+        {
+            members.retain(|(k, _)| k.to_utf8().ok().as_deref() != Some("ROSTER_VERBOSITY"));
+            members.push((
+                github_agent_roster::text::Text::from("ROSTER_VERBOSITY"),
+                json::Value::string(level),
+            ));
+        }
+        env_val
     };
     let is_tty = io::stdin().is_terminal() && io::stdout().is_terminal();
     if (is_tty && effective_args.is_empty()) || effective_args == ["shell"] {
-        let environment = environment()?;
+        let environment = with_verbosity(environment()?);
         let installation = config::default_installation_root(&environment)?;
         let cwd = env::current_dir()
             .map_err(|_| Error::new("Error", "Cannot resolve the invocation directory"))?;
@@ -559,7 +602,7 @@ fn run(args: &[String]) -> Result<Output, Error> {
         local_cli::Command::Insight(flags) => {
             let cwd = env::current_dir()
                 .map_err(|_| Error::new("Error", "Cannot resolve the invocation directory"))?;
-            let environment = environment()?;
+            let environment = with_verbosity(environment()?);
             let installation = config::default_installation_root(&environment)?;
             let mut session = github_agent_roster::shell::ShellSession::new(
                 &cwd,

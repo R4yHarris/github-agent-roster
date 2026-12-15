@@ -3289,7 +3289,7 @@ impl ShellSession {
             statusbar: true,
             debug,
             history,
-            ask_queue: Vec::new(),
+            ask_queue: Self::load_queue_from_root(&history_root),
             queued_input: Vec::new(),
             fleet_profile_id: None,
             route_next: false,
@@ -3322,7 +3322,12 @@ impl ShellSession {
             verbosity: if debug_enabled {
                 Verbosity::Trace
             } else {
-                Verbosity::Normal
+                config::environment_value(environment, "ROSTER_VERBOSITY")
+                    .ok()
+                    .flatten()
+                    .and_then(|t| t.to_utf8().ok())
+                    .and_then(|s| Verbosity::parse(&s))
+                    .unwrap_or(Verbosity::Normal)
             },
             schedules: Self::load_schedules_from_root(&history_root),
             autonomy_enabled: false,
@@ -4021,8 +4026,13 @@ impl ShellSession {
                     let out = self.format_event_ring_buffer(count);
                     return Ok(ShellAction::Continue(self.redact_text(&out)?));
                 }
-                if raw_args == "--plan" || raw_args == "plan" {
-                    let out = self.format_fleet_velocity_plan()?;
+                if raw_args == "--plan"
+                    || raw_args == "plan"
+                    || raw_args == "--plan --probe"
+                    || raw_args == "--probe --plan"
+                {
+                    let live_probe = raw_args.contains("--probe");
+                    let out = self.format_fleet_velocity_plan_live(live_probe).await?;
                     return Ok(ShellAction::Continue(self.redact_text(&out)?));
                 }
                 if raw_args == "--bench" || raw_args == "bench" {
@@ -4918,6 +4928,7 @@ impl ShellSession {
                 }
                 if raw_args == "clear" {
                     self.ask_queue.clear();
+                    let _ = self.save_queue();
                     return Ok(ShellAction::Continue("Ask queue cleared.\n".to_owned()));
                 }
                 if raw_args == "pause" {
@@ -4939,6 +4950,7 @@ impl ShellSession {
                         return Ok(ShellAction::Continue("No Asks queued.\n".to_owned()));
                     }
                     let next = self.ask_queue.remove(0);
+                    let _ = self.save_queue();
                     let out = self.run_ask_text(&next).await?;
                     return Ok(ShellAction::Continue(format!(
                         "Starting queued Ask: {next}\n{out}"
@@ -4953,6 +4965,7 @@ impl ShellSession {
                     {
                         let updated = replacement.trim().to_owned();
                         self.ask_queue[idx - 1] = updated.clone();
+                        let _ = self.save_queue();
                         return Ok(ShellAction::Continue(format!(
                             "Updated queued Ask #{idx}: {updated}\n"
                         )));
@@ -4968,6 +4981,7 @@ impl ShellSession {
                     {
                         let item = self.ask_queue.remove(idx - 1);
                         self.ask_queue.insert(0, item.clone());
+                        let _ = self.save_queue();
                         return Ok(ShellAction::Continue(format!(
                             "Promoted queued Ask {idx} -> 1: {item}\n"
                         )));
@@ -4988,6 +5002,7 @@ impl ShellSession {
                     {
                         let item = self.ask_queue.remove(from - 1);
                         self.ask_queue.insert(to - 1, item.clone());
+                        let _ = self.save_queue();
                         return Ok(ShellAction::Continue(format!(
                             "Moved queued Ask {from} -> {to}: {item}\n"
                         )));
@@ -5005,6 +5020,7 @@ impl ShellSession {
                                 ));
                             }
                             let removed = self.ask_queue.remove(idx - 1);
+                            let _ = self.save_queue();
                             return Ok(ShellAction::Continue(format!(
                                 "Dropped {idx}. {removed}\n"
                             )));
@@ -5022,6 +5038,7 @@ impl ShellSession {
                     ));
                 }
                 self.ask_queue.push(raw_args.to_owned());
+                let _ = self.save_queue();
                 let preview: String = raw_args.chars().take(120).collect();
                 Ok(ShellAction::Continue(format!(
                     "Queued Ask {}: {preview}\n",
@@ -5812,6 +5829,36 @@ impl ShellSession {
             .join(".roster")
     }
 
+    fn load_queue_from_root(root: &Path) -> Vec<String> {
+        let path = root.join(".roster").join("queue.json");
+        let Ok(raw) = fs::read_to_string(&path) else {
+            return Vec::new();
+        };
+        let Ok(val) = crate::json::parse(&Text::from(raw.as_str())) else {
+            return Vec::new();
+        };
+        let Some(items) = domain::items(&val) else {
+            return Vec::new();
+        };
+        items
+            .iter()
+            .filter_map(|v| v.as_string().and_then(|t| t.to_utf8().ok()))
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty() && s.len() <= 4096)
+            .take(16)
+            .collect()
+    }
+
+    fn save_queue(&self) -> Result<(), Error> {
+        let dir = self.session_storage_root();
+        let _ = files::create_private_directories(&dir);
+        let path = dir.join("queue.json");
+        let arr = Value::Array(self.ask_queue.iter().map(|a| Value::string(a)).collect());
+        let _ =
+            files::atomic_write_file(&path, &Text::from(format!("{}\n", arr.pretty()).as_str()))?;
+        Ok(())
+    }
+
     fn load_schedules_from_root(root: &Path) -> Vec<ScheduledJob> {
         let path = root.join(".roster").join("schedules.json");
         let Ok(raw) = fs::read_to_string(&path) else {
@@ -6429,6 +6476,45 @@ impl ShellSession {
             ),
         ]);
         Ok(format!("{}\n", payload.pretty()))
+    }
+
+    pub async fn format_fleet_velocity_plan_live(&mut self, probe: bool) -> Result<String, Error> {
+        let root = self.current_root();
+        let fleet =
+            crate::fleet::load_with_env(&root, Some(&self.installation), Some(&self.environment))?;
+        let mut benchmarks = self.load_fleet_benchmarks();
+        if probe {
+            for p in fleet.profiles() {
+                let v = p.as_value();
+                let id = clean_display(v.get("id"), "-");
+                let model = clean_display(v.get("model"), "-");
+                let url = clean_display(v.get("base_url"), "");
+                let status = Self::probe_endpoint_models(&url).await;
+                let norm_status = if status.starts_with("UP") {
+                    "UP".to_owned()
+                } else {
+                    status
+                };
+                benchmarks
+                    .entry(id.clone())
+                    .and_modify(|e| e.status = norm_status.clone())
+                    .or_insert(FleetBenchmarkEntry {
+                        profile_id: id,
+                        model,
+                        latency_ms: 0,
+                        completion_tokens: 0,
+                        tok_per_sec: 0.0,
+                        status: norm_status,
+                    });
+            }
+        }
+        let plan = build_parallel_fleet_plan(&fleet, &self.ask_queue, &benchmarks);
+        self.record_event(format!(
+            "insight --plan{} ({} queued Ask(s))",
+            if probe { " --probe" } else { "" },
+            self.ask_queue.len()
+        ));
+        Ok(plan)
     }
 
     pub fn format_fleet_velocity_plan(&mut self) -> Result<String, Error> {

@@ -20,6 +20,7 @@ use crate::status;
 pub const HELP: &str = "Usage:
   roster                     Open the interactive shell in a TTY
   roster --debug [COMMAND]   Enable process-only debug JSONL logging
+  roster --verbosity LEVEL [COMMAND]   Set output verbosity (quiet|normal|verbose|trace)
   roster --help
   roster init
   roster onboard [--discover]
@@ -346,7 +347,7 @@ pub fn subcommand_help(name: &str) -> Option<&'static str> {
             "Usage:\n  roster fleet list\n\nLists checked canonical fleet profiles without probing endpoints.\n",
         ),
         "insight" => Some(
-            "Usage:\n  roster insight [--probe|--bench|--plan|--json|--route DIFF FILES]\n\nShows live 1-to-N fleet capacity, endpoint health, hardware tok/s benchmarks, parallel dispatch plans, or JSON telemetry.\n",
+            "Usage:\n  roster insight [--probe|--bench|--plan [--probe]|--json|--route DIFF FILES]\n\nShows live 1-to-N fleet capacity, endpoint health, hardware tok/s benchmarks, live-healthy parallel dispatch plans, or JSON telemetry.\n",
         ),
         "clean" => Some(
             "Usage:\n  roster clean [--target issue|repo|machine-history|curated-memory] [--issue N] [--store DIR] [--scope SCOPE] [--state-root PATH] [--exclude NAME]... [--execute --yes]\n\nDry-runs cleanup by default; pass --execute --yes to delete selected state.\n",
