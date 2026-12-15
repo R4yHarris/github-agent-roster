@@ -3055,6 +3055,15 @@ pub fn recommend_fleet_profile_for_scope(
     difficulty: u8,
     file_count: usize,
 ) -> Option<(String, String, u64, String)> {
+    recommend_fleet_profile_for_scope_filtered(fleet, difficulty, file_count, None)
+}
+
+pub fn recommend_fleet_profile_for_scope_filtered(
+    fleet: &crate::fleet::Fleet,
+    difficulty: u8,
+    file_count: usize,
+    healthy_ids: Option<&std::collections::BTreeSet<String>>,
+) -> Option<(String, String, u64, String)> {
     let needs_large_context = difficulty >= 4 || file_count >= 5;
     let min_ctx = if needs_large_context {
         200_000_u64
@@ -3065,6 +3074,12 @@ pub fn recommend_fleet_profile_for_scope(
     for p in fleet.profiles() {
         let v = p.as_value();
         let id = clean_display(v.get("id"), "-");
+        if let Some(allowed) = healthy_ids
+            && !allowed.is_empty()
+            && !allowed.contains(&id)
+        {
+            continue;
+        }
         let model = clean_display(v.get("model"), "-");
         let url = clean_display(v.get("base_url"), "");
         let ctx = domain::safe_integer(v.get("context_max")).unwrap_or(0);
@@ -6406,28 +6421,45 @@ impl ShellSession {
     }
 
     pub async fn format_orchestration_insight_live(&self, probe: bool) -> Result<String, Error> {
-        let mut out = self.format_orchestration_insight()?;
         if !probe {
-            return Ok(out);
+            return self.format_orchestration_insight();
         }
         let root = self.current_root();
-        let Ok(fleet) =
+        let fleet =
             crate::fleet::load_with_env(&root, Some(&self.installation), Some(&self.environment))
-        else {
-            return Ok(out);
-        };
-        out.push_str("\nLive Endpoint Health Probe (2s timeout):\n");
-        for p in fleet.profiles() {
-            let v = p.as_value();
-            let id = clean_display(v.get("id"), "-");
-            let url = clean_display(v.get("base_url"), "");
-            let status = Self::probe_endpoint_models(&url).await;
-            out.push_str(&format!("  - {id:<16} [{status}] ({url})\n"));
+                .ok();
+        let mut probed_rows = Vec::new();
+        let mut healthy_ids = std::collections::BTreeSet::new();
+        if let Some(ref fl) = fleet {
+            for p in fl.profiles() {
+                let v = p.as_value();
+                let id = clean_display(v.get("id"), "-");
+                let url = clean_display(v.get("base_url"), "");
+                let status = Self::probe_endpoint_models(&url).await;
+                if status.starts_with("UP") {
+                    healthy_ids.insert(id.clone());
+                }
+                probed_rows.push((id, status, url));
+            }
+        }
+        let mut out = self.format_orchestration_insight_with_health(Some(&healthy_ids))?;
+        if !probed_rows.is_empty() {
+            out.push_str("\nLive Endpoint Health Probe (2s timeout):\n");
+            for (id, status, url) in probed_rows {
+                out.push_str(&format!("  - {id:<16} [{status}] ({url})\n"));
+            }
         }
         Ok(out)
     }
 
     pub fn format_orchestration_insight(&self) -> Result<String, Error> {
+        self.format_orchestration_insight_with_health(None)
+    }
+
+    fn format_orchestration_insight_with_health(
+        &self,
+        healthy_ids: Option<&std::collections::BTreeSet<String>>,
+    ) -> Result<String, Error> {
         let mut out = String::from("=== Roster Live Orchestration Insight ===\n");
         let state = clean_display(self.display.get("state"), "idle");
         let seat = clean_display(self.display.get("seat"), "coder");
@@ -6483,12 +6515,16 @@ impl ShellSession {
                     "  - {id:<16} model={pm:<26} hw={hw:<15} ctx={ctx:<8} slots={conc} ({route_hint}{bench_note})\n"
                 ));
             }
-            if let Some((id, m, ctx, r)) = recommend_fleet_profile_for_scope(fleet, 2, 2) {
+            if let Some((id, m, ctx, r)) =
+                recommend_fleet_profile_for_scope_filtered(fleet, 2, 2, healthy_ids)
+            {
                 out.push_str(&format!(
                     "  Auto-route (Diff 1-3, 1-4 files):  {id} ({m}, ctx={ctx}) — {r}\n"
                 ));
             }
-            if let Some((id, m, ctx, r)) = recommend_fleet_profile_for_scope(fleet, 4, 8) {
+            if let Some((id, m, ctx, r)) =
+                recommend_fleet_profile_for_scope_filtered(fleet, 4, 8, healthy_ids)
+            {
                 out.push_str(&format!(
                     "  Auto-route (Diff 4-5, 5+ files):   {id} ({m}, ctx={ctx}) — {r}\n"
                 ));

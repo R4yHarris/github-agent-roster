@@ -1816,7 +1816,33 @@ impl<T: Transport, O: Observer> Driver<'_, T, O> {
             draft.responses.observe(&completion)?;
             evidence.check(boundary, coder, &options.projection).await?;
             let content = response_content(&completion)?;
-            if let Some(requests) = verification::parse_review_requests(&content)? {
+            let parsed_requests = match verification::parse_review_requests(&content) {
+                Ok(requests) => requests,
+                Err(error)
+                    if corrections
+                        < if options.previous_findings.is_empty() {
+                            1
+                        } else {
+                            2
+                        } =>
+                {
+                    corrections += 1;
+                    messages.push(message("assistant", content));
+                    messages.push(message(
+                        "user",
+                        Text::from(
+                            format!(
+                                "Invalid review request JSON: {}. All changed files and full actual diff are already provided; return the strict verdict JSON directly without emitting requests.",
+                                error.message
+                            )
+                            .as_str(),
+                        ),
+                    ));
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            if let Some(requests) = parsed_requests {
                 if reads >= MAX_READ_ROUNDS {
                     return Err(Handoff::Unavailable
                         .error("Reviewer read-round budget exhausted without a strict verdict"));

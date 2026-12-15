@@ -35,6 +35,7 @@ pub const HELP: &str = "Usage:
   roster history show <session-or-run-or-record-id> [--format json|text|summary] [--store DIR]
   roster clean [--target issue|repo|machine-history|curated-memory] [--issue N] [--store DIR] [--scope SCOPE] [--state-root PATH] [--exclude NAME]... [--execute --yes]
   roster bench
+  roster insight [--probe|--bench|--plan|--json|--route DIFF FILES]
   roster status --issue N [--offline] [--json]
   roster stats [--delivery] [--json] [--ref REVISION_OR_RANGE] [--evals PATH]
   roster learn --recurring
