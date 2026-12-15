@@ -484,6 +484,59 @@ pub fn detect_file_drops(user_input: &str, cwd: &Path, env: &Value) -> Vec<FileD
     matches
 }
 
+pub fn extract_inline_pasted_paths(user_input: &str, cwd: &Path, env: &Value) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let chars: Vec<(usize, char)> = user_input.char_indices().collect();
+    let mut i = 0_usize;
+    while i < chars.len() && found.len() < 16 {
+        let (start_byte, ch) = chars[i];
+        if matches!(ch, '"' | '\'') {
+            let mut j = i + 1;
+            while j < chars.len() && chars[j].1 != ch {
+                j += 1;
+            }
+            if j < chars.len() {
+                let inner_start = start_byte + ch.len_utf8();
+                let inner_end = chars[j].0;
+                let candidate = user_input[inner_start..inner_end].trim();
+                if starts_like_file_drop(candidate)
+                    && let Some(resolved) = resolve_attachment_candidate(candidate, cwd, env)
+                    && !found.contains(&resolved)
+                {
+                    found.push(resolved);
+                }
+                i = j + 1;
+                continue;
+            }
+        }
+        if !ch.is_whitespace() && (i == 0 || chars[i - 1].1.is_whitespace()) {
+            let mut j = i;
+            while j < chars.len() && !chars[j].1.is_whitespace() {
+                j += 1;
+            }
+            let end_byte = if j < chars.len() {
+                chars[j].0
+            } else {
+                user_input.len()
+            };
+            let raw_tok = user_input[start_byte..end_byte]
+                .trim_matches(|c: char| matches!(c, ',' | ';' | '(' | ')' | '[' | ']' | '`'));
+            let cleaned = raw_tok.trim_end_matches(['.', ':', '?', '!']);
+            if !cleaned.starts_with('@')
+                && starts_like_file_drop(cleaned)
+                && let Some(resolved) = resolve_attachment_candidate(cleaned, cwd, env)
+                && !found.contains(&resolved)
+            {
+                found.push(resolved);
+            }
+            i = j;
+            continue;
+        }
+        i += 1;
+    }
+    found
+}
+
 pub fn build_session_attachment(id: usize, path: &Path) -> Result<SessionAttachment, Error> {
     build_session_attachment_with_range(id, path, None)
 }

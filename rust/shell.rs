@@ -3908,6 +3908,30 @@ impl ShellSession {
                     }
                 }
             }
+            let pasted_paths =
+                crate::attachments::extract_inline_pasted_paths(text, &self.cwd, &self.environment);
+            for path in pasted_paths {
+                let already_attached = self.attachments.iter().any(|a| a.path == path);
+                if !already_attached {
+                    let next_id = self.attachments.len() + 1;
+                    if let Ok(mut att) =
+                        crate::attachments::build_session_attachment(next_id, &path)
+                    {
+                        if let Some(ref excerpt) = att.text_excerpt {
+                            if let Ok(redacted) = self.redact_text(excerpt) {
+                                att.text_excerpt = Some(redacted);
+                            }
+                        }
+                        if self.live_output {
+                            use std::io::Write;
+                            let badge = crate::attachments::format_attachment_badge(&att);
+                            let _ = writeln!(std::io::stdout(), "{badge}");
+                            let _ = std::io::stdout().flush();
+                        }
+                        self.attachments.push(att);
+                    }
+                }
+            }
             if let Some(cmd) = translate_natural_language_command(text) {
                 let act = Box::pin(self.dispatch_line(&cmd)).await?;
                 return match act {
@@ -17367,9 +17391,9 @@ fn common_prefix(matches: &[String]) -> String {
 fn slash_subcommand_candidates(cmd: &str) -> &'static [&'static str] {
     match cmd {
         "/queue" | "/q" => &[
-            "list", "add", "edit", "next", "move", "pause", "resume", "run", "drop", "clear",
+            "list", "add", "edit", "next", "move", "pop", "pause", "resume", "run", "drop", "clear",
         ],
-        "/steer" => &["list", "clear"],
+        "/steer" => &["list", "pop", "clear"],
         "/verbosity" | "/v" | "/loglevel" => &["quiet", "normal", "verbose", "trace"],
         "/insight" | "/i" => &[
             "--probe", "--bench", "--plan", "--route", "--events", "--json",
@@ -18210,6 +18234,85 @@ pub fn route_live_run_line(
     let trimmed = clean.trim();
     if trimmed.is_empty() {
         return None;
+    }
+    if trimmed == "/steer pop" {
+        let popped = match steering_inbox.lock() {
+            Ok(mut guard) => guard.pop_back(),
+            Err(poisoned) => poisoned.into_inner().pop_back(),
+        };
+        return Some(match popped {
+            Some(note) => {
+                let preview: String = note.chars().take(80).collect();
+                format!("[Steer] Removed last pending note: {preview}\n")
+            }
+            None => "[Steer] No pending steering notes to pop.\n".to_owned(),
+        });
+    }
+    if trimmed == "/queue clear" || trimmed == "/q clear" {
+        let cleared = match live_queue.lock() {
+            Ok(mut guard) => {
+                let n = guard.len();
+                guard.clear();
+                n
+            }
+            Err(poisoned) => {
+                let mut guard = poisoned.into_inner();
+                let n = guard.len();
+                guard.clear();
+                n
+            }
+        };
+        return Some(format!("[Queue] Cleared {cleared} live-queued Ask(s).\n"));
+    }
+    if trimmed == "/queue pop" || trimmed == "/q pop" {
+        let popped = match live_queue.lock() {
+            Ok(mut guard) => guard.pop(),
+            Err(poisoned) => poisoned.into_inner().pop(),
+        };
+        return Some(match popped {
+            Some(ask) => {
+                let preview: String = ask.chars().take(80).collect();
+                format!("[Queue] Removed last live-queued Ask: {preview}\n")
+            }
+            None => "[Queue] No live-queued Asks to pop.\n".to_owned(),
+        });
+    }
+    if let Some(num_str) = trimmed
+        .strip_prefix("/queue next ")
+        .or_else(|| trimmed.strip_prefix("/q next "))
+        .map(str::trim)
+    {
+        let Ok(pos) = num_str.parse::<usize>() else {
+            return Some("Use /queue next <1-based-index>.\n".to_owned());
+        };
+        let promoted = match live_queue.lock() {
+            Ok(mut guard) => {
+                if pos == 0 || pos > guard.len() {
+                    None
+                } else {
+                    let item = guard.remove(pos - 1);
+                    guard.insert(0, item.clone());
+                    Some(item)
+                }
+            }
+            Err(poisoned) => {
+                let mut guard = poisoned.into_inner();
+                if pos == 0 || pos > guard.len() {
+                    None
+                } else {
+                    let item = guard.remove(pos - 1);
+                    guard.insert(0, item.clone());
+                    Some(item)
+                }
+            }
+        };
+        return Some(match promoted {
+            Some(ask) => {
+                let preview: String = ask.chars().take(80).collect();
+                format!("[Queue] Promoted Ask #{pos} to #1 (next up): {preview}\n")
+            }
+            None => format!("[Queue] No live-queued Ask at position #{pos}.\n"),
+        });
     }
     if trimmed == "/steer clear" {
         let cleared = match steering_inbox.lock() {
@@ -20563,11 +20666,38 @@ mod tests {
             std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
         let live_q = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let _ = route_live_run_line("/steer keep diff tight", &live_steer, &live_q);
+        let _ = route_live_run_line("/steer also check edge cases", &live_steer, &live_q);
+        let popped_steer =
+            route_live_run_line("/steer pop", &live_steer, &live_q).unwrap_or_default();
+        assert!(popped_steer.contains("also check edge cases"));
         let _ = route_live_run_line("/queue follow up tests", &live_steer, &live_q);
+        let _ = route_live_run_line("/queue urgent hotfix", &live_steer, &live_q);
+        let promoted =
+            route_live_run_line("/queue next 2", &live_steer, &live_q).unwrap_or_default();
+        assert!(promoted.contains("Promoted Ask #2 to #1") && promoted.contains("urgent hotfix"));
+        let popped_q = route_live_run_line("/queue pop", &live_steer, &live_q).unwrap_or_default();
+        assert!(popped_q.contains("follow up tests"));
         let steer_list = route_live_run_line("/steer", &live_steer, &live_q).unwrap_or_default();
         assert!(steer_list.contains("1 pending note"));
         let queue_list = route_live_run_line("/queue", &live_steer, &live_q).unwrap_or_default();
-        assert!(queue_list.contains("1 live-queued Ask"));
+        assert!(queue_list.contains("1 live-queued Ask") && queue_list.contains("urgent hotfix"));
+        let cleared_q =
+            route_live_run_line("/queue clear", &live_steer, &live_q).unwrap_or_default();
+        assert!(cleared_q.contains("Cleared 1"));
+
+        let inline_file = root.join("src_inline_demo.txt");
+        let _ = std::fs::write(&inline_file, "inline pasted demo");
+        let inline_prompt = format!(
+            "Please review '{}' and ./src_inline_demo.txt before editing.",
+            inline_file.display()
+        );
+        let pasted = crate::attachments::extract_inline_pasted_paths(
+            &inline_prompt,
+            &root,
+            &Value::object(vec![]),
+        );
+        assert_eq!(pasted.len(), 1);
+        assert!(pasted[0].ends_with("src_inline_demo.txt"));
 
         assert_eq!(schedule_interval_seconds("*/15 * * * *"), 900);
         assert_eq!(schedule_interval_seconds("0 */2 * * *"), 7200);

@@ -775,7 +775,10 @@ pub fn errors(
             && !file.ends_with(".cs")
             && !file.ends_with(".java")
             && let Some((owner, _)) = index.exports_by_file.iter().find(|(other, names)| {
-                other != &file && same_workspace_package(other, &file) && names.contains(&name)
+                other != &file
+                    && !is_allowed(other, files)
+                    && same_workspace_package(other, &file)
+                    && names.contains(&name)
             })
         {
             errors.push(format!("design.new_exports `{name}` already exists in `{owner}`; extend that module instead"));
