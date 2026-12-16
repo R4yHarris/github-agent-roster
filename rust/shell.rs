@@ -1002,16 +1002,12 @@ pub fn format_spinner_line(
     let clean_state = cur_state
         .replace(&format!(" ({model})"), "")
         .replace(&format!(" with {model}"), "");
-    let plain = if cols >= 104 {
-        format!(
-            "{frame} Working [{clean_state}] · {turn_s} (sess {sess_s}) · {model} · type /steer or /queue"
-        )
-    } else if cols >= 72 {
-        format!("{frame} [{clean_state}] · {turn_s} · {model} · /steer | /queue")
+    let plain = if cols >= 78 {
+        format!("{frame} [{clean_state}] · {turn_s} ({sess_s}) · {model} · /steer | /queue")
     } else {
         format!("{frame} [{clean_state}] · {turn_s} · /steer")
     };
-    let max_chars = cols.saturating_sub(2).max(16);
+    let max_chars = cols.saturating_sub(2).clamp(16, 78);
     let clipped: String = plain.chars().take(max_chars).collect();
     let vis_len = clipped.chars().count();
     let rendered = if color {
@@ -20640,8 +20636,6 @@ pub async fn start_repl(
     let mut current_prompt = String::from("roster> ");
     #[cfg(not(unix))]
     let win_stdin = WindowsPersistentStdin::spawn();
-    #[cfg(not(unix))]
-    let mut tray_start_y: Option<i16> = None;
     loop {
         if session.autonomy_enabled {
             let now_epoch = std::time::SystemTime::now()
@@ -20660,8 +20654,7 @@ pub async fn start_repl(
                 session.tray_visible = false;
             }
         }
-        #[allow(unused_mut)]
-        let mut cols = terminal_columns();
+        let cols = terminal_columns();
         let draw_tray = |session: &mut ShellSession,
                          stdout: &mut std::io::Stdout,
                          current_prompt: &mut String,
@@ -20703,84 +20696,19 @@ pub async fn start_repl(
                 .map_err(|e| Error::new("Error", e.to_string()))
         };
         if !session.tray_visible {
-            #[cfg(not(unix))]
-            {
-                let h = winapi_util::HandleRef::stdout();
-                tray_start_y = winapi_util::console::screen_buffer_info(&h)
-                    .ok()
-                    .map(|info| info.cursor_position().1);
-            }
             draw_tray(&mut session, &mut stdout, &mut current_prompt, cols)?;
         }
 
         #[cfg(not(unix))]
         let Some(trimmed_line) = ({
-            let mut received = None;
-            let mut pending_cols: Option<usize> = None;
-            let mut pending_since = std::time::Instant::now();
-            loop {
-                let res = match win_stdin.rx.lock() {
-                    Ok(g) => g.recv_timeout(std::time::Duration::from_millis(80)),
-                    Err(p) => p
-                        .into_inner()
-                        .recv_timeout(std::time::Duration::from_millis(80)),
-                };
-                match res {
-                    Ok(Some(line)) => {
-                        received = Some(line);
-                        break;
-                    }
-                    Ok(None) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                        let cur_cols = terminal_columns();
-                        if cur_cols != cols {
-                            if pending_cols != Some(cur_cols) {
-                                pending_cols = Some(cur_cols);
-                                pending_since = std::time::Instant::now();
-                            } else if pending_since.elapsed()
-                                >= std::time::Duration::from_millis(220)
-                                && session.tray_visible
-                            {
-                                pending_cols = None;
-                                if session.turn_count == 0 {
-                                    let refreshed = collect_banner_facts(
-                                        cwd,
-                                        installation,
-                                        environment,
-                                        &session.config,
-                                    );
-                                    let b = format_banner(&refreshed, color);
-                                    let _ = stdout
-                                        .write_all(format!("\x1b[2J\x1b[H{b}").as_bytes())
-                                        .and_then(|()| stdout.flush());
-                                } else {
-                                    let h = winapi_util::HandleRef::stdout();
-                                    let cur_y = winapi_util::console::screen_buffer_info(&h)
-                                        .ok()
-                                        .map(|info| info.cursor_position().1);
-                                    let up_rows = match (tray_start_y, cur_y) {
-                                        (Some(sy), Some(cy)) if cy > sy => (cy - sy) as usize,
-                                        _ => session.bar_lines.max(3),
-                                    };
-                                    let _ = stdout
-                                        .write_all(format!("\x1b[{up_rows}A\r\x1b[J").as_bytes())
-                                        .and_then(|()| stdout.flush());
-                                }
-                                cols = cur_cols;
-                                session.tray_visible = false;
-                                let h = winapi_util::HandleRef::stdout();
-                                tray_start_y = winapi_util::console::screen_buffer_info(&h)
-                                    .ok()
-                                    .map(|info| info.cursor_position().1);
-                                draw_tray(&mut session, &mut stdout, &mut current_prompt, cols)?;
-                            }
-                        } else {
-                            pending_cols = None;
-                        }
-                    }
-                }
+            let res = match win_stdin.rx.lock() {
+                Ok(g) => g.recv(),
+                Err(p) => p.into_inner().recv(),
+            };
+            match res {
+                Ok(Some(line)) => Some(line),
+                _ => None,
             }
-            received
         }) else {
             break;
         };
@@ -22594,11 +22522,11 @@ mod tests {
                 cols,
                 false,
             );
-            assert!(vis_len <= cols.saturating_sub(2));
+            assert!(vis_len <= cols.saturating_sub(2).min(78));
             assert!(rendered.contains("/steer"));
             assert_eq!(
                 rendered.matches("qwen4-35b-a3b").count(),
-                usize::from(cols >= 72)
+                usize::from(cols >= 78)
             );
         }
 
