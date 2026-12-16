@@ -37,8 +37,13 @@ pub const HELP: &str = "Usage:
   roster clean [--target issue|repo|machine-history|curated-memory] [--issue N] [--store DIR] [--scope SCOPE] [--state-root PATH] [--exclude NAME]... [--execute --yes]
   roster bench
   roster insight [--probe|--bench|--plan [--probe]|--json|--route DIFF FILES]
+  roster watch [--once|--follow|--interval SECS|--limit N|--json]
+  roster queue [list|add TEXT|pop|next|clear|--json]
+  roster schedule [list|add <hourly|daily|weekdays|weekly|5-field-cron> <ASK>|pause N|resume N|run N|drop N|clear|tick|--json]
+  roster steer [list|add TEXT|pop|clear|--json]
+  roster autonomy [--plan PATH|--drain-queue] [--tick-schedules] [--bench] [--max-parallel N] [--max-retries N] [--max-cycles N] [--interval SECS] [--board-state PATH] [--base REF] [--no-fetch] [--integrate-origin] [--publish] [--dry-run] [--json]
   roster decompose --epic-file PATH|--ask \"TEXT\" [--llm] [--epic-issue N] [--repo OWNER/REPO] [--project OWNER/N] [--sync-github] [--out PATH] [--json]
-  roster dispatch --plan PATH [--max-parallel N] [--max-retries N] [--board-state PATH] [--base REF] [--no-fetch] [--integrate-origin] [--publish] [--dry-run] [--json]
+  roster dispatch --plan PATH [--bench] [--max-parallel N] [--max-retries N] [--board-state PATH] [--base REF] [--no-fetch] [--integrate-origin] [--publish] [--dry-run] [--json]
   roster status --issue N [--offline] [--json]
   roster stats [--delivery] [--json] [--ref REVISION_OR_RANGE] [--evals PATH]
   roster learn --recurring
@@ -127,6 +132,11 @@ pub enum Command {
     OpenShellDoctor(crate::openshell::OpenShellDoctorOptions),
     FleetList,
     Insight(Vec<String>),
+    Watch(Vec<String>),
+    Queue(Vec<String>),
+    Schedule(Vec<String>),
+    Steer(Vec<String>),
+    Autonomy(Vec<String>),
     Decompose(Vec<String>),
     Dispatch(Vec<String>),
     History(history::Request),
@@ -357,7 +367,22 @@ pub fn subcommand_help(name: &str) -> Option<&'static str> {
             "Usage:\n  roster decompose --epic-file PATH|--ask \"TEXT\" [--llm] [--epic-issue N] [--repo OWNER/REPO] [--project OWNER/N] [--sync-github] [--out PATH] [--json]\n\nDecomposes a structured or free-form (--llm) Epic specification into a validated acyclic DAG of disjoint sub-tasks and optionally syncs child issues to a GitHub Projects v2 board.\n",
         ),
         "dispatch" => Some(
-            "Usage:\n  roster dispatch --plan PATH [--max-parallel N] [--max-retries N] [--board-state PATH] [--base REF] [--no-fetch] [--integrate-origin] [--publish] [--dry-run] [--json]\n\nExecutes a validated sub-task DAG across 1-to-N live healthy hardware/LLM fleet endpoints in parallel isolated worktrees with dependency gating, cross-profile auto-retry, board lifecycle tracking, and optional verified PR publication.\n",
+            "Usage:\n  roster dispatch --plan PATH [--bench] [--max-parallel N] [--max-retries N] [--board-state PATH] [--base REF] [--no-fetch] [--integrate-origin] [--publish] [--dry-run] [--json]\n\nExecutes a validated sub-task DAG across 1-to-N live healthy hardware/LLM fleet endpoints in parallel isolated worktrees with dependency gating, optional live benchmarked routing (--bench), cross-profile auto-retry, board lifecycle tracking, and optional verified PR publication.\n",
+        ),
+        "watch" => Some(
+            "Usage:\n  roster [--verbosity quiet|normal|verbose|trace] watch [--once|--follow] [--interval SECS] [--limit N] [--json]\n\nStreams or snapshots live orchestration insight: benchmarked 1-to-N fleet telemetry, active board columns, recent autonomy ledger cycles, durable queue, cron schedules, and pending steering notes.\n",
+        ),
+        "queue" => Some(
+            "Usage:\n  roster queue [list|add TEXT|pop|next|clear|--json]\n\nManages the durable local Ask queue (.roster/queue.json) shared between CLI automation and the interactive REPL.\n",
+        ),
+        "schedule" | "cron" => Some(
+            "Usage:\n  roster schedule [list|add <hourly|daily|weekdays|weekly|5-field-cron> <ASK>|pause N|resume N|run N|drop N|clear|tick|--json]\n\nManages durable recurring autonomy jobs (.roster/schedules.json) and enqueues due jobs into .roster/queue.json.\n",
+        ),
+        "steer" => Some(
+            "Usage:\n  roster steer [list|add TEXT|pop|clear|--json]\n\nManages the durable cross-terminal steering inbox (.roster/steer.json) applied on the next coder turn without mutating Allowed Files or TASK.md.\n",
+        ),
+        "autonomy" => Some(
+            "Usage:\n  roster autonomy [--plan PATH|--drain-queue] [--tick-schedules] [--bench] [--max-parallel N] [--max-retries N] [--max-cycles N] [--interval SECS] [--board-state PATH] [--base REF] [--no-fetch] [--integrate-origin] [--publish] [--dry-run] [--json]\n\nRuns deterministic continuous-autonomy cycles: fires due cron schedules, refreshes optional live fleet benchmarks, drains queued Asks or dispatches an Epic DAG across 1-to-N hardware tiers, and records every cycle in .roster/autonomy-ledger.jsonl.\n",
         ),
         "clean" => Some(
             "Usage:\n  roster clean [--target issue|repo|machine-history|curated-memory] [--issue N] [--store DIR] [--scope SCOPE] [--state-root PATH] [--exclude NAME]... [--execute --yes]\n\nDry-runs cleanup by default; pass --execute --yes to delete selected state.\n",
@@ -467,6 +492,13 @@ pub fn parse(args: &[String]) -> Result<Command, Error> {
         ),
         [command, operation] if command == "fleet" && operation == "list" => Ok(Command::FleetList),
         [command, flags @ ..] if command == "insight" => Ok(Command::Insight(flags.to_vec())),
+        [command, flags @ ..] if command == "watch" => Ok(Command::Watch(flags.to_vec())),
+        [command, flags @ ..] if command == "queue" => Ok(Command::Queue(flags.to_vec())),
+        [command, flags @ ..] if command == "schedule" || command == "cron" => {
+            Ok(Command::Schedule(flags.to_vec()))
+        }
+        [command, flags @ ..] if command == "steer" => Ok(Command::Steer(flags.to_vec())),
+        [command, flags @ ..] if command == "autonomy" => Ok(Command::Autonomy(flags.to_vec())),
         [command, flags @ ..] if command == "decompose" => Ok(Command::Decompose(flags.to_vec())),
         [command, flags @ ..] if command == "dispatch" => Ok(Command::Dispatch(flags.to_vec())),
         [command, flags @ ..] if command == "history" => {
@@ -719,4 +751,49 @@ fn tools_host(environment: &Value, git: PathBuf) -> Result<crate::execution::too
         contracts: None,
         environment: host::minimal_environment(environment)?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Command, HELP, parse};
+
+    #[test]
+    fn parses_wave19_operator_and_autonomy_subcommands() -> Result<(), crate::Error> {
+        let s = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
+        assert!(matches!(
+            parse(&s(&["watch", "--once", "--json"]))?,
+            Command::Watch(_)
+        ));
+        assert!(matches!(
+            parse(&s(&["queue", "add", "ship feature"]))?,
+            Command::Queue(_)
+        ));
+        assert!(matches!(
+            parse(&s(&["schedule", "list", "--json"]))?,
+            Command::Schedule(_)
+        ));
+        assert!(matches!(
+            parse(&s(&["cron", "tick"]))?,
+            Command::Schedule(_)
+        ));
+        assert!(matches!(parse(&s(&["steer", "pop"]))?, Command::Steer(_)));
+        assert!(matches!(
+            parse(&s(&["autonomy", "--drain-queue", "--bench", "--dry-run"]))?,
+            Command::Autonomy(_)
+        ));
+        assert!(matches!(
+            parse(&s(&["autonomy", "--help"]))?,
+            Command::SubcommandHelp(ref text) if text.contains("--tick-schedules") && text.contains("--bench")
+        ));
+        assert!(matches!(
+            parse(&s(&["watch", "--help"]))?,
+            Command::SubcommandHelp(ref text) if text.contains("--verbosity")
+        ));
+        assert!(HELP.contains("roster watch "));
+        assert!(HELP.contains("roster queue "));
+        assert!(HELP.contains("roster schedule "));
+        assert!(HELP.contains("roster steer "));
+        assert!(HELP.contains("roster autonomy "));
+        Ok(())
+    }
 }

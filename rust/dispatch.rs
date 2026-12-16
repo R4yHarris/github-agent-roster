@@ -29,6 +29,7 @@ pub struct DispatchOptions {
     pub no_fetch: bool,
     pub skip_review: bool,
     pub integrate_origin: bool,
+    pub bench: bool,
 }
 
 impl Default for DispatchOptions {
@@ -46,6 +47,7 @@ impl Default for DispatchOptions {
             no_fetch: false,
             skip_review: false,
             integrate_origin: false,
+            bench: false,
         }
     }
 }
@@ -164,13 +166,31 @@ impl DispatchReport {
         }
     }
 
+    pub fn local_zero_cost_count(&self) -> usize {
+        self.outcomes
+            .iter()
+            .filter(|o| {
+                let hw = o.hardware.to_ascii_lowercase();
+                let pid = o.profile_id.to_ascii_lowercase();
+                hw.contains("rtx")
+                    || hw.contains("spark")
+                    || hw.contains("local")
+                    || hw.contains("lan")
+                    || pid.contains("3090")
+                    || pid.contains("spark")
+            })
+            .count()
+    }
+
     pub fn to_value(&self) -> Value {
+        let local_zero = self.local_zero_cost_count();
         Value::object(vec![
             ("epic_title", Value::string(&self.epic_title)),
             ("total", Value::Number(self.total as f64)),
             ("verified", Value::Number(self.verified as f64)),
             ("failed", Value::Number(self.failed as f64)),
             ("blocked", Value::Number(self.blocked as f64)),
+            ("local_zero_cost_tasks", Value::Number(local_zero as f64)),
             ("sequential_ms", Value::Number(self.sequential_ms as f64)),
             ("wall_clock_ms", Value::Number(self.wall_clock_ms as f64)),
             (
@@ -245,18 +265,38 @@ impl DispatchReport {
                 pr
             ));
         }
+        let local_zero = self.local_zero_cost_count();
+        let local_pct = if self.total == 0 {
+            0.0
+        } else {
+            (local_zero as f64 * 100.0) / self.total as f64
+        };
         out.push_str(&format!(
-            "\nSummary: {}/{} verified, {} failed, {} blocked | seq={:.1}s -> wall={:.1}s ({:.2}x 1-to-N speedup)\n",
+            "\nSummary: {}/{} verified, {} failed, {} blocked | $0 local/LAN offload: {}/{} ({:.0}%) | seq={:.1}s -> wall={:.1}s ({:.2}x 1-to-N speedup)\n",
             self.verified,
             self.total,
             self.failed,
             self.blocked,
+            local_zero,
+            self.total,
+            local_pct,
             self.sequential_ms as f64 / 1000.0,
             self.wall_clock_ms as f64 / 1000.0,
             self.speedup()
         ));
         out
     }
+}
+
+pub fn append_autonomy_ledger(repo_root: &Path, entry: &Value) -> Result<PathBuf, Error> {
+    let dir = repo_root.join(".roster");
+    crate::state::files::create_private_directories(&dir)?;
+    let path = dir.join("autonomy-ledger.jsonl");
+    let mut existing = fs::read_to_string(&path).unwrap_or_default();
+    existing.push_str(&entry.json());
+    existing.push('\n');
+    let _ = crate::state::files::atomic_write_file(&path, &Text::from(existing.as_str()))?;
+    Ok(path)
 }
 
 pub fn select_profiles_for_task(

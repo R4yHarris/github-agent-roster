@@ -3,6 +3,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use github_agent_roster::json::Value;
 use github_agent_roster::text::Text;
 use github_agent_roster::{
     Error, arguments, ask, cancel, catalog, config, delivery, diagnostics, evaluation, execution,
@@ -630,6 +631,511 @@ fn run(args: &[String]) -> Result<Output, Error> {
             };
             return Ok(Output::success(out));
         }
+        local_cli::Command::Watch(flags) => {
+            let cwd = env::current_dir()
+                .map_err(|_| Error::new("Error", "Cannot resolve the invocation directory"))?;
+            let environment = with_verbosity(environment()?);
+            let installation = config::default_installation_root(&environment)?;
+            let mut follow = false;
+            let mut interval_secs = 2_u64;
+            let mut limit = 10_usize;
+            let mut json_out = false;
+            let mut i = 0_usize;
+            while i < flags.len() {
+                match flags[i].as_str() {
+                    "--once" => {
+                        follow = false;
+                        i += 1;
+                    }
+                    "--follow" | "-f" => {
+                        follow = true;
+                        i += 1;
+                    }
+                    "--json" => {
+                        json_out = true;
+                        i += 1;
+                    }
+                    "--interval" => {
+                        let Some(val) = flags.get(i + 1) else {
+                            return Err(Error::type_error("Use --interval SECS (1..=300)"));
+                        };
+                        interval_secs = val
+                            .parse::<u64>()
+                            .map_err(|_| Error::type_error("--interval must be 1..=300"))?
+                            .clamp(1, 300);
+                        i += 2;
+                    }
+                    "--limit" => {
+                        let Some(val) = flags.get(i + 1) else {
+                            return Err(Error::type_error("Use --limit N (1..=100)"));
+                        };
+                        limit = val
+                            .parse::<usize>()
+                            .map_err(|_| Error::type_error("--limit must be 1..=100"))?
+                            .clamp(1, 100);
+                        i += 2;
+                    }
+                    other => {
+                        return Err(Error::type_error(format!(
+                            "Unsupported watch flag '{other}'. Run 'roster watch --help'."
+                        )));
+                    }
+                }
+            }
+            if !follow {
+                let session = github_agent_roster::shell::ShellSession::new(
+                    &cwd,
+                    &installation,
+                    &environment,
+                    debug_flag,
+                )?;
+                let out = session.format_live_watch_snapshot(limit, json_out)?;
+                return Ok(Output::success(out));
+            }
+            for tick in 0..3_usize {
+                let session = github_agent_roster::shell::ShellSession::new(
+                    &cwd,
+                    &installation,
+                    &environment,
+                    debug_flag,
+                )?;
+                let out = session.format_live_watch_snapshot(limit, json_out)?;
+                let _ = io::stdout().write_all(out.as_bytes());
+                let _ = io::stdout().flush();
+                if tick < 2 {
+                    std::thread::sleep(std::time::Duration::from_secs(interval_secs));
+                }
+            }
+            return Ok(Output::success(String::new()));
+        }
+        local_cli::Command::Queue(flags) => {
+            let cwd = env::current_dir()
+                .map_err(|_| Error::new("Error", "Cannot resolve the invocation directory"))?;
+            let environment = with_verbosity(environment()?);
+            let installation = config::default_installation_root(&environment)?;
+            let mut session = github_agent_roster::shell::ShellSession::new(
+                &cwd,
+                &installation,
+                &environment,
+                debug_flag,
+            )?;
+            let json_out = flags.iter().any(|f| f == "--json");
+            let clean: Vec<&str> = flags
+                .iter()
+                .filter(|f| f.as_str() != "--json")
+                .map(String::as_str)
+                .collect();
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|_| {
+                    Error::new(
+                        "RuntimeUnavailable",
+                        "Cannot initialize the native invocation runtime",
+                    )
+                })?;
+            let line = match clean.as_slice() {
+                [] | ["list"] => "/queue list".to_owned(),
+                ["add", rest @ ..] if !rest.is_empty() => format!("/queue {}", rest.join(" ")),
+                ["pop"] => "/queue pop".to_owned(),
+                ["next"] => "/queue next".to_owned(),
+                ["clear"] => "/queue clear".to_owned(),
+                _ => format!("/queue {}", clean.join(" ")),
+            };
+            let out = match runtime.block_on(session.dispatch_line(&line))? {
+                github_agent_roster::shell::ShellAction::Continue(text) => text,
+                _ => String::new(),
+            };
+            return Ok(Output::success(if json_out {
+                session.queue_json()
+            } else {
+                out
+            }));
+        }
+        local_cli::Command::Schedule(flags) => {
+            let cwd = env::current_dir()
+                .map_err(|_| Error::new("Error", "Cannot resolve the invocation directory"))?;
+            let environment = with_verbosity(environment()?);
+            let installation = config::default_installation_root(&environment)?;
+            let mut session = github_agent_roster::shell::ShellSession::new(
+                &cwd,
+                &installation,
+                &environment,
+                debug_flag,
+            )?;
+            let json_out = flags.iter().any(|f| f == "--json");
+            let clean: Vec<&str> = flags
+                .iter()
+                .filter(|f| f.as_str() != "--json")
+                .map(String::as_str)
+                .collect();
+            let out = match clean.as_slice() {
+                ["tick"] => session.handle_autonomy_command("tick")?,
+                [] => session.handle_schedule_command("list")?,
+                _ => session.handle_schedule_command(&clean.join(" "))?,
+            };
+            return Ok(Output::success(if json_out {
+                session.schedules_json()
+            } else {
+                out
+            }));
+        }
+        local_cli::Command::Steer(flags) => {
+            let cwd = env::current_dir()
+                .map_err(|_| Error::new("Error", "Cannot resolve the invocation directory"))?;
+            let environment = with_verbosity(environment()?);
+            let installation = config::default_installation_root(&environment)?;
+            let mut session = github_agent_roster::shell::ShellSession::new(
+                &cwd,
+                &installation,
+                &environment,
+                debug_flag,
+            )?;
+            let json_out = flags.iter().any(|f| f == "--json");
+            let clean: Vec<&str> = flags
+                .iter()
+                .filter(|f| f.as_str() != "--json")
+                .map(String::as_str)
+                .collect();
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|_| {
+                    Error::new(
+                        "RuntimeUnavailable",
+                        "Cannot initialize the native invocation runtime",
+                    )
+                })?;
+            let line = match clean.as_slice() {
+                [] | ["list"] => "/steer list".to_owned(),
+                ["add", rest @ ..] if !rest.is_empty() => format!("/steer {}", rest.join(" ")),
+                ["pop"] => "/steer pop".to_owned(),
+                ["clear"] => "/steer clear".to_owned(),
+                _ => format!("/steer {}", clean.join(" ")),
+            };
+            let out = match runtime.block_on(session.dispatch_line(&line))? {
+                github_agent_roster::shell::ShellAction::Continue(text) => text,
+                _ => String::new(),
+            };
+            return Ok(Output::success(if json_out {
+                session.steer_json()
+            } else {
+                out
+            }));
+        }
+        local_cli::Command::Autonomy(flags) => {
+            let cwd = env::current_dir()
+                .map_err(|_| Error::new("Error", "Cannot resolve the invocation directory"))?;
+            let environment = with_verbosity(environment()?);
+            let installation = config::default_installation_root(&environment)?;
+            let mut opts = github_agent_roster::dispatch::DispatchOptions::default();
+            let mut drain_queue = false;
+            let mut tick_schedules = false;
+            let mut max_cycles = 1_usize;
+            let mut interval_secs = 0_u64;
+            let mut i = 0_usize;
+            while i < flags.len() {
+                match flags[i].as_str() {
+                    "--plan" => {
+                        let Some(val) = flags.get(i + 1) else {
+                            return Err(Error::type_error("Use --plan PATH"));
+                        };
+                        opts.plan_path = Some(PathBuf::from(val));
+                        i += 2;
+                    }
+                    "--drain-queue" => {
+                        drain_queue = true;
+                        i += 1;
+                    }
+                    "--tick-schedules" => {
+                        tick_schedules = true;
+                        i += 1;
+                    }
+                    "--bench" => {
+                        opts.bench = true;
+                        i += 1;
+                    }
+                    "--max-parallel" => {
+                        let Some(val) = flags.get(i + 1) else {
+                            return Err(Error::type_error("Use --max-parallel N"));
+                        };
+                        opts.max_parallel = val
+                            .parse::<usize>()
+                            .map_err(|_| Error::type_error("--max-parallel must be 1..=16"))?
+                            .clamp(1, 16);
+                        i += 2;
+                    }
+                    "--max-retries" => {
+                        let Some(val) = flags.get(i + 1) else {
+                            return Err(Error::type_error("Use --max-retries N"));
+                        };
+                        opts.max_retries = val
+                            .parse::<usize>()
+                            .map_err(|_| Error::type_error("--max-retries must be 0..=3"))?
+                            .clamp(0, 3);
+                        i += 2;
+                    }
+                    "--max-cycles" => {
+                        let Some(val) = flags.get(i + 1) else {
+                            return Err(Error::type_error("Use --max-cycles N (1..=100)"));
+                        };
+                        max_cycles = val
+                            .parse::<usize>()
+                            .map_err(|_| Error::type_error("--max-cycles must be 1..=100"))?
+                            .clamp(1, 100);
+                        i += 2;
+                    }
+                    "--interval" => {
+                        let Some(val) = flags.get(i + 1) else {
+                            return Err(Error::type_error("Use --interval SECS (0..=3600)"));
+                        };
+                        interval_secs = val
+                            .parse::<u64>()
+                            .map_err(|_| Error::type_error("--interval must be 0..=3600"))?
+                            .clamp(0, 3600);
+                        i += 2;
+                    }
+                    "--board-state" => {
+                        let Some(val) = flags.get(i + 1) else {
+                            return Err(Error::type_error("Use --board-state PATH"));
+                        };
+                        opts.board_state_path = Some(PathBuf::from(val));
+                        i += 2;
+                    }
+                    "--base" => {
+                        let Some(val) = flags.get(i + 1) else {
+                            return Err(Error::type_error("Use --base REF"));
+                        };
+                        opts.base = Some(val.clone());
+                        i += 2;
+                    }
+                    "--no-fetch" => {
+                        opts.no_fetch = true;
+                        i += 1;
+                    }
+                    "--skip-review" => {
+                        opts.skip_review = true;
+                        i += 1;
+                    }
+                    "--integrate-origin" => {
+                        opts.integrate_origin = true;
+                        i += 1;
+                    }
+                    "--publish" => {
+                        opts.publish = true;
+                        i += 1;
+                    }
+                    "--dry-run" => {
+                        opts.dry_run = true;
+                        i += 1;
+                    }
+                    "--json" => {
+                        opts.json = true;
+                        i += 1;
+                    }
+                    other => {
+                        return Err(Error::type_error(format!(
+                            "Unsupported autonomy flag '{other}'. Run 'roster autonomy --help'."
+                        )));
+                    }
+                }
+            }
+            if opts.plan_path.is_none() && !drain_queue && !tick_schedules {
+                drain_queue = true;
+                tick_schedules = true;
+            }
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|_| {
+                    Error::new(
+                        "RuntimeUnavailable",
+                        "Cannot initialize the native autonomy runtime",
+                    )
+                })?;
+            let mut session = github_agent_roster::shell::ShellSession::new(
+                &cwd,
+                &installation,
+                &environment,
+                debug_flag,
+            )?;
+            let mut bench_ran = false;
+            if opts.bench {
+                let _ = runtime.block_on(session.benchmark_fleet_endpoints())?;
+                bench_ran = true;
+            }
+            let mut cycles = Vec::new();
+            let mut all_ok = true;
+            let mut text_out = String::new();
+            for cycle in 1..=max_cycles {
+                let now_epoch = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs());
+                let fired_jobs = if tick_schedules {
+                    session.enqueue_due_scheduled_jobs(now_epoch)
+                } else {
+                    Vec::new()
+                };
+                if let Some(ref plan_path) = opts.plan_path {
+                    let plan = github_agent_roster::board::load_plan_file(plan_path)?;
+                    let report = runtime.block_on(github_agent_roster::dispatch::run_dispatch(
+                        &cwd,
+                        &installation,
+                        &environment,
+                        &plan,
+                        &opts,
+                    ))?;
+                    let cycle_ok = opts.dry_run || (report.failed == 0 && report.blocked == 0);
+                    if !cycle_ok {
+                        all_ok = false;
+                    }
+                    let entry = Value::object(vec![
+                        ("cycle", Value::Number(cycle as f64)),
+                        ("timestamp_epoch", Value::Number(now_epoch as f64)),
+                        ("mode", Value::string("plan-dispatch")),
+                        ("bench_ran", Value::Boolean(bench_ran)),
+                        ("dry_run", Value::Boolean(opts.dry_run)),
+                        ("schedules_fired", Value::Number(fired_jobs.len() as f64)),
+                        ("total", Value::Number(report.total as f64)),
+                        ("verified", Value::Number(report.verified as f64)),
+                        ("failed", Value::Number(report.failed as f64)),
+                        ("blocked", Value::Number(report.blocked as f64)),
+                        (
+                            "local_zero_cost_tasks",
+                            Value::Number(report.local_zero_cost_count() as f64),
+                        ),
+                        (
+                            "speedup",
+                            Value::Number((report.speedup() * 100.0).round() / 100.0),
+                        ),
+                    ]);
+                    let _ = github_agent_roster::dispatch::append_autonomy_ledger(&cwd, &entry);
+                    cycles.push(entry);
+                    text_out.push_str(&format!(
+                        "=== Autonomy Cycle {cycle}/{max_cycles} (schedules_fired={}, bench={}) ===\n{}",
+                        fired_jobs.len(),
+                        bench_ran,
+                        report.format_text()
+                    ));
+                } else if drain_queue {
+                    let mut drained = Vec::new();
+                    while let Some(ask) = session.pop_next_queued_ask() {
+                        drained.push(ask);
+                        if opts.dry_run && drained.len() >= 16 {
+                            break;
+                        }
+                    }
+                    let (healthy, _) =
+                        runtime.block_on(github_agent_roster::dispatch::probe_live_fleet(
+                            &cwd,
+                            &installation,
+                            &environment,
+                        ))?;
+                    let mut executed = 0_usize;
+                    let mut verified = 0_usize;
+                    for (idx, ask) in drained.iter().enumerate() {
+                        let chosen =
+                            github_agent_roster::dispatch::select_profiles_for_task(&healthy, 3, 2);
+                        let target_profile = chosen.first().map_or("unrouted", |p| p.id.as_str());
+                        if opts.dry_run {
+                            text_out.push_str(&format!(
+                                "  [dry-run] queue#{} -> {} | {}\n",
+                                idx + 1,
+                                target_profile,
+                                ask
+                            ));
+                            executed += 1;
+                            verified += 1;
+                        } else {
+                            let ask_dir = cwd.join(".roster").join("asks");
+                            let _ = std::fs::create_dir_all(&ask_dir);
+                            let ask_path =
+                                ask_dir.join(format!("autonomy-c{cycle}-q{}.md", idx + 1));
+                            let _ = std::fs::write(&ask_path, format!("{ask}\n"));
+                            let exe = std::env::current_exe().map_err(|e| {
+                                Error::new("Error", format!("Cannot resolve roster binary: {e}"))
+                            })?;
+                            let mut cmd = std::process::Command::new(&exe);
+                            cmd.current_dir(&cwd)
+                                .arg("run")
+                                .arg("--ask-file")
+                                .arg(&ask_path)
+                                .arg("--runtime")
+                                .arg("builtin");
+                            if let Some(ref b) = opts.base {
+                                cmd.arg("--base").arg(b);
+                            }
+                            if opts.no_fetch {
+                                cmd.arg("--no-fetch");
+                            }
+                            if opts.skip_review {
+                                cmd.arg("--skip-review");
+                            }
+                            let status = cmd.status();
+                            executed += 1;
+                            if matches!(status, Ok(st) if st.success()) {
+                                verified += 1;
+                                text_out.push_str(&format!(
+                                    "  [verified] queue#{} -> {} | {}\n",
+                                    idx + 1,
+                                    target_profile,
+                                    ask
+                                ));
+                            } else {
+                                all_ok = false;
+                                text_out.push_str(&format!(
+                                    "  [failed]   queue#{} -> {} | {}\n",
+                                    idx + 1,
+                                    target_profile,
+                                    ask
+                                ));
+                            }
+                        }
+                    }
+                    let entry = Value::object(vec![
+                        ("cycle", Value::Number(cycle as f64)),
+                        ("timestamp_epoch", Value::Number(now_epoch as f64)),
+                        ("mode", Value::string("queue-drain")),
+                        ("bench_ran", Value::Boolean(bench_ran)),
+                        ("dry_run", Value::Boolean(opts.dry_run)),
+                        ("schedules_fired", Value::Number(fired_jobs.len() as f64)),
+                        ("total", Value::Number(executed as f64)),
+                        ("verified", Value::Number(verified as f64)),
+                        (
+                            "failed",
+                            Value::Number(executed.saturating_sub(verified) as f64),
+                        ),
+                        ("speedup", Value::Number(1.0)),
+                    ]);
+                    let _ = github_agent_roster::dispatch::append_autonomy_ledger(&cwd, &entry);
+                    cycles.push(entry);
+                    text_out = format!(
+                        "=== Autonomy Cycle {cycle}/{max_cycles} (schedules_fired={}, drained={executed}, verified={verified}, dry_run={}) ===\n{text_out}",
+                        fired_jobs.len(),
+                        opts.dry_run
+                    );
+                }
+                if cycle < max_cycles && interval_secs > 0 {
+                    std::thread::sleep(std::time::Duration::from_secs(interval_secs));
+                }
+            }
+            let stdout = if opts.json {
+                let summary = Value::object(vec![
+                    ("ok", Value::Boolean(all_ok)),
+                    ("dry_run", Value::Boolean(opts.dry_run)),
+                    ("bench_ran", Value::Boolean(bench_ran)),
+                    ("cycles", Value::Array(cycles)),
+                ]);
+                format!("{}\n", summary.pretty())
+            } else {
+                text_out
+            };
+            return Ok(Output {
+                stdout,
+                success: all_ok,
+                diagnostic: None,
+            });
+        }
         local_cli::Command::Decompose(flags) => {
             let mut epic_file: Option<PathBuf> = None;
             let mut epic_ask: Option<String> = None;
@@ -884,6 +1390,10 @@ fn run(args: &[String]) -> Result<Output, Error> {
                         opts.publish = true;
                         i += 1;
                     }
+                    "--bench" => {
+                        opts.bench = true;
+                        i += 1;
+                    }
                     "--dry-run" => {
                         opts.dry_run = true;
                         i += 1;
@@ -912,6 +1422,15 @@ fn run(args: &[String]) -> Result<Output, Error> {
                         "Cannot initialize the native multi-agent runtime",
                     )
                 })?;
+            if opts.bench {
+                let mut bench_session = github_agent_roster::shell::ShellSession::new(
+                    &cwd,
+                    &installation,
+                    &environment,
+                    debug_flag,
+                )?;
+                let _ = runtime.block_on(bench_session.benchmark_fleet_endpoints())?;
+            }
             let report = runtime.block_on(github_agent_roster::dispatch::run_dispatch(
                 &cwd,
                 &installation,

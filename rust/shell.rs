@@ -3345,7 +3345,7 @@ impl ShellSession {
             last_route_summary: None,
             attachments: Vec::new(),
             paste_counter: 0,
-            steering_inbox: crate::seats::coder::new_steering_inbox(),
+            steering_inbox: Self::load_steering_from_root(&history_root),
             queue_paused: false,
             verbosity: if debug_enabled {
                 Verbosity::Trace
@@ -4109,6 +4109,16 @@ impl ShellSession {
             }
             "schedule" => {
                 let out = self.handle_schedule_command(raw_args)?;
+                Ok(ShellAction::Continue(self.redact_text(&out)?))
+            }
+            "watch" => {
+                let json_out = raw_args.split_whitespace().any(|t| t == "--json");
+                let limit = raw_args
+                    .split_whitespace()
+                    .find_map(|t| t.parse::<usize>().ok())
+                    .unwrap_or(10)
+                    .clamp(1, 100);
+                let out = self.format_live_watch_snapshot(limit, json_out)?;
                 Ok(ShellAction::Continue(self.redact_text(&out)?))
             }
             "clear" => {
@@ -5504,6 +5514,7 @@ impl ShellSession {
                         Ok(mut guard) => guard.pop_back(),
                         Err(poisoned) => poisoned.into_inner().pop_back(),
                     };
+                    let _ = self.save_steering();
                     return Ok(ShellAction::Continue(match popped {
                         Some(note) => format!("Removed last pending steering note: {note}\n"),
                         None => "No pending steering notes to pop.\n".to_owned(),
@@ -5539,6 +5550,7 @@ impl ShellSession {
                             n
                         }
                     };
+                    let _ = self.save_steering();
                     return Ok(ShellAction::Continue(format!(
                         "Cleared {cleared} pending steering note(s).\n"
                     )));
@@ -5559,6 +5571,7 @@ impl ShellSession {
                         guard.len()
                     }
                 };
+                let _ = self.save_steering();
                 let preview: String = arg.chars().take(120).collect();
                 Ok(ShellAction::Continue(format!(
                     "Queued steering note #{count} (applies on next coder turn; Allowed Files and TASK.md remain unchanged): {preview}\n"
@@ -6112,6 +6125,292 @@ impl ShellSession {
         Ok(())
     }
 
+    fn load_steering_from_root(root: &Path) -> crate::seats::coder::SteeringInbox {
+        let inbox = crate::seats::coder::new_steering_inbox();
+        let path = root.join(".roster").join("steer.json");
+        let Ok(raw) = fs::read_to_string(&path) else {
+            return inbox;
+        };
+        let Ok(val) = crate::json::parse(&Text::from(raw.as_str())) else {
+            return inbox;
+        };
+        let Some(items) = domain::items(&val) else {
+            return inbox;
+        };
+        let mut guard = match inbox.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        for item in items.iter().take(32) {
+            if let Some(s) = item.as_string().and_then(|t| t.to_utf8().ok()) {
+                let trimmed = s.trim();
+                if !trimmed.is_empty() && trimmed.len() <= 2048 {
+                    guard.push_back(trimmed.to_owned());
+                }
+            }
+        }
+        drop(guard);
+        inbox
+    }
+
+    fn save_steering(&self) -> Result<(), Error> {
+        let dir = self.session_storage_root();
+        let _ = files::create_private_directories(&dir);
+        let path = dir.join("steer.json");
+        let notes: Vec<Value> = match self.steering_inbox.lock() {
+            Ok(guard) => guard.iter().map(|s| Value::string(s)).collect(),
+            Err(poisoned) => poisoned
+                .into_inner()
+                .iter()
+                .map(|s| Value::string(s))
+                .collect(),
+        };
+        let arr = Value::Array(notes);
+        let _ =
+            files::atomic_write_file(&path, &Text::from(format!("{}\n", arr.pretty()).as_str()))?;
+        Ok(())
+    }
+
+    pub fn queue_json(&self) -> String {
+        let obj = Value::object(vec![
+            ("paused", Value::Boolean(self.queue_paused)),
+            ("count", Value::Number(self.ask_queue.len() as f64)),
+            (
+                "items",
+                Value::Array(self.ask_queue.iter().map(|a| Value::string(a)).collect()),
+            ),
+        ]);
+        format!("{}\n", obj.pretty())
+    }
+
+    pub fn pop_next_queued_ask(&mut self) -> Option<String> {
+        if self.ask_queue.is_empty() {
+            return None;
+        }
+        let next = self.ask_queue.remove(0);
+        let _ = self.save_queue();
+        Some(next)
+    }
+
+    pub fn schedules_json(&self) -> String {
+        let now_epoch = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let jobs = self
+            .schedules
+            .iter()
+            .enumerate()
+            .map(|(idx, job)| {
+                Value::object(vec![
+                    ("id", Value::Number((idx + 1) as f64)),
+                    ("interval", Value::string(&job.interval)),
+                    ("ask", Value::string(&job.ask)),
+                    ("enabled", Value::Boolean(job.enabled)),
+                    ("eta", Value::string(&format_schedule_eta(job, now_epoch))),
+                    (
+                        "last_run_epoch",
+                        job.last_run_epoch
+                            .map_or(Value::Null, |ts| Value::Number(ts as f64)),
+                    ),
+                ])
+            })
+            .collect();
+        let obj = Value::object(vec![
+            ("count", Value::Number(self.schedules.len() as f64)),
+            ("jobs", Value::Array(jobs)),
+        ]);
+        format!("{}\n", obj.pretty())
+    }
+
+    pub fn steer_json(&self) -> String {
+        let notes: Vec<String> = match self.steering_inbox.lock() {
+            Ok(guard) => guard.iter().cloned().collect(),
+            Err(poisoned) => poisoned.into_inner().iter().cloned().collect(),
+        };
+        let obj = Value::object(vec![
+            ("count", Value::Number(notes.len() as f64)),
+            (
+                "notes",
+                Value::Array(notes.iter().map(|s| Value::string(s)).collect()),
+            ),
+        ]);
+        format!("{}\n", obj.pretty())
+    }
+
+    pub fn format_live_watch_snapshot(&self, limit: usize, json: bool) -> Result<String, Error> {
+        let root = self.current_root();
+        let storage = self.session_storage_root();
+        let now_epoch = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let benchmarks = self.load_fleet_benchmarks();
+        let notes: Vec<String> = match self.steering_inbox.lock() {
+            Ok(guard) => guard.iter().cloned().collect(),
+            Err(poisoned) => poisoned.into_inner().iter().cloned().collect(),
+        };
+        let board_path = storage.join("board-state.json");
+        let board_val = fs::read_to_string(&board_path)
+            .ok()
+            .and_then(|raw| crate::json::parse(&Text::from(raw.as_str())).ok());
+        let ledger_path = storage.join("autonomy-ledger.jsonl");
+        let ledger_lines: Vec<Value> = fs::read_to_string(&ledger_path)
+            .ok()
+            .map(|raw| {
+                let mut rows: Vec<Value> = raw
+                    .lines()
+                    .filter(|l| !l.trim().is_empty())
+                    .filter_map(|l| crate::json::parse(&Text::from(l)).ok())
+                    .collect();
+                if rows.len() > limit {
+                    rows = rows.split_off(rows.len() - limit);
+                }
+                rows
+            })
+            .unwrap_or_default();
+        let active_sched = self.schedules.iter().filter(|j| j.enabled).count();
+        let due_sched = self
+            .schedules
+            .iter()
+            .filter(|j| j.enabled && format_schedule_eta(j, now_epoch) == "due now")
+            .count();
+
+        if json {
+            let bench_arr: Vec<Value> = benchmarks
+                .values()
+                .map(|b| {
+                    Value::object(vec![
+                        ("profile_id", Value::string(&b.profile_id)),
+                        ("model", Value::string(&b.model)),
+                        ("tok_per_sec", Value::Number(b.tok_per_sec)),
+                        ("latency_ms", Value::Number(b.latency_ms as f64)),
+                        ("status", Value::string(&b.status)),
+                    ])
+                })
+                .collect();
+            let obj = Value::object(vec![
+                ("verbosity", Value::string(self.verbosity.as_str())),
+                ("root", Value::string(&root.display().to_string())),
+                ("timestamp_epoch", Value::Number(now_epoch as f64)),
+                ("queued_asks", Value::Number(self.ask_queue.len() as f64)),
+                ("pending_steer", Value::Number(notes.len() as f64)),
+                ("schedules_active", Value::Number(active_sched as f64)),
+                ("schedules_due", Value::Number(due_sched as f64)),
+                ("benchmarks", Value::Array(bench_arr)),
+                ("board_state", board_val.unwrap_or(Value::Null)),
+                ("autonomy_ledger", Value::Array(ledger_lines)),
+            ]);
+            return Ok(format!("{}\n", obj.pretty()));
+        }
+
+        if self.verbosity == Verbosity::Quiet {
+            return Ok(format!(
+                "watch[quiet] queue={} steer={} schedules={}/{} (due={}) ledger_cycles={} benchmarks={}\n",
+                self.ask_queue.len(),
+                notes.len(),
+                active_sched,
+                self.schedules.len(),
+                due_sched,
+                ledger_lines.len(),
+                benchmarks.len()
+            ));
+        }
+
+        let mut out = format!(
+            "=== Roster Live Orchestration Watch [verbosity={}] ===\n",
+            self.verbosity.as_str()
+        );
+        out.push_str(&format!(
+            "Repo: {} | Queue: {} ask(s) | Steer: {} note(s) | Schedules: {}/{} active ({} due)\n",
+            root.display(),
+            self.ask_queue.len(),
+            notes.len(),
+            active_sched,
+            self.schedules.len(),
+            due_sched
+        ));
+        if !benchmarks.is_empty() {
+            out.push_str("\nBenchmarked 1-to-N Fleet Telemetry (.roster/fleet-benchmarks.json):\n");
+            for b in benchmarks.values() {
+                out.push_str(&format!(
+                    "  - {:<18} {:<36} {:>5.1} tok/s  {:>4}ms  [{}]\n",
+                    b.profile_id, b.model, b.tok_per_sec, b.latency_ms, b.status
+                ));
+            }
+        }
+        if !self.ask_queue.is_empty() {
+            out.push_str("\nQueued Asks (.roster/queue.json):\n");
+            for (idx, ask) in self.ask_queue.iter().take(limit).enumerate() {
+                let preview: String = ask.chars().take(96).collect();
+                out.push_str(&format!("  {}. {preview}\n", idx + 1));
+            }
+        }
+        if !self.schedules.is_empty() {
+            out.push_str("\nCron / Autonomy Schedules (.roster/schedules.json):\n");
+            for (idx, job) in self.schedules.iter().take(limit).enumerate() {
+                let state = if job.enabled { "active" } else { "paused" };
+                let eta = format_schedule_eta(job, now_epoch);
+                out.push_str(&format!(
+                    "  {}. [{state} | {} | {eta}] {}\n",
+                    idx + 1,
+                    job.interval,
+                    job.ask
+                ));
+            }
+        }
+        if matches!(self.verbosity, Verbosity::Verbose | Verbosity::Trace) && !notes.is_empty() {
+            out.push_str("\nPending Steering Notes (.roster/steer.json):\n");
+            for (idx, note) in notes.iter().take(limit).enumerate() {
+                out.push_str(&format!("  {}. {note}\n", idx + 1));
+            }
+        }
+        if let Some(ref bval) = board_val {
+            out.push_str("\nBoard State (.roster/board-state.json):\n");
+            if let Some(tasks) = bval.get("tasks").and_then(domain::items) {
+                for task in tasks.iter().take(limit) {
+                    let tid = task
+                        .get("id")
+                        .and_then(Value::as_string)
+                        .and_then(|t| t.to_utf8().ok())
+                        .unwrap_or_default();
+                    let col = task
+                        .get("column")
+                        .and_then(Value::as_string)
+                        .and_then(|t| t.to_utf8().ok())
+                        .unwrap_or_default();
+                    let prof = task
+                        .get("profile_id")
+                        .and_then(Value::as_string)
+                        .and_then(|t| t.to_utf8().ok())
+                        .unwrap_or_default();
+                    out.push_str(&format!(
+                        "  - {:<16} column={:<11} profile={prof}\n",
+                        tid, col
+                    ));
+                }
+            }
+        }
+        if !ledger_lines.is_empty() {
+            out.push_str("\nRecent Autonomy Ledger Cycles (.roster/autonomy-ledger.jsonl):\n");
+            for row in &ledger_lines {
+                let mode = row
+                    .get("mode")
+                    .and_then(Value::as_string)
+                    .and_then(|t| t.to_utf8().ok())
+                    .unwrap_or_else(|| "cycle".to_owned());
+                let verified = domain::safe_integer(row.get("verified")).unwrap_or(0);
+                let total = domain::safe_integer(row.get("total")).unwrap_or(0);
+                let speedup = row.get("speedup").and_then(Value::as_number).unwrap_or(1.0);
+                out.push_str(&format!(
+                    "  - mode={mode:<12} verified={verified}/{total} speedup={speedup:.2}x\n"
+                ));
+                if self.verbosity == Verbosity::Trace {
+                    out.push_str(&format!("    raw={}\n", row.json()));
+                }
+            }
+        }
+        Ok(out)
+    }
+
     pub fn enqueue_due_scheduled_jobs(&mut self, now_epoch: u64) -> Vec<String> {
         let mut enqueued = Vec::new();
         for job in &mut self.schedules {
@@ -6132,6 +6431,7 @@ impl ShellSession {
         }
         if !enqueued.is_empty() {
             let _ = self.save_schedules();
+            let _ = self.save_queue();
         }
         enqueued
     }
@@ -6302,6 +6602,7 @@ impl ShellSession {
                 }
                 let ask = self.schedules[idx - 1].ask.clone();
                 self.ask_queue.push(ask.clone());
+                let _ = self.save_queue();
                 return Ok(format!(
                     "Enqueued scheduled job #{idx} into Ask queue (#{}): {ask}\n",
                     self.ask_queue.len()
@@ -20856,6 +21157,25 @@ mod tests {
         assert!(
             matches!(tick2, ShellAction::Continue(ref s) if s.contains("no scheduled jobs due"))
         );
+
+        let _ = session
+            .dispatch_line("/steer Prioritize zero-copy parsing")
+            .await?;
+        let reloaded = ShellSession::new(&root, &root, &env, false)?;
+        assert!(!reloaded.ask_queue.is_empty());
+        assert!(
+            reloaded
+                .steer_json()
+                .contains("Prioritize zero-copy parsing")
+        );
+        let watch_norm = reloaded.format_live_watch_snapshot(5, false)?;
+        assert!(watch_norm.contains("Roster Live Orchestration Watch"));
+        let watch_json = reloaded.format_live_watch_snapshot(5, true)?;
+        assert!(watch_json.contains("\"schedules_active\""));
+        let mut quiet_session = reloaded;
+        quiet_session.verbosity = Verbosity::Quiet;
+        let watch_quiet = quiet_session.format_live_watch_snapshot(5, false)?;
+        assert!(watch_quiet.starts_with("watch[quiet] "));
 
         let sample_fleet = crate::fleet::validate(&Value::object(vec![(
             "profiles",
