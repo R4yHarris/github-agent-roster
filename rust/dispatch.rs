@@ -440,8 +440,18 @@ pub async fn publish_verified_worktree(
     Ok(pr_url)
 }
 
-fn load_benchmarks_for_root(root: &Path) -> BTreeMap<String, FleetBenchmarkEntry> {
-    let path = root.join(".roster").join("fleet-benchmarks.json");
+fn load_benchmarks_for_root(
+    root: &Path,
+    environment: Option<&Value>,
+) -> BTreeMap<String, FleetBenchmarkEntry> {
+    let repo_path = root.join(".roster").join("fleet-benchmarks.json");
+    let path = if repo_path.is_file() {
+        repo_path
+    } else if let Ok(Some(machine)) = config::machine_config_root(environment) {
+        machine.join(".roster").join("fleet-benchmarks.json")
+    } else {
+        repo_path
+    };
     let Ok(raw) = fs::read_to_string(&path) else {
         return BTreeMap::new();
     };
@@ -497,7 +507,7 @@ pub async fn probe_live_fleet(
     environment: &Value,
 ) -> Result<(Vec<LiveProfile>, Vec<String>), Error> {
     let fl = fleet::load_with_env(root, Some(installation), Some(environment))?;
-    let benchmarks = load_benchmarks_for_root(root);
+    let benchmarks = load_benchmarks_for_root(root, Some(environment));
     let mut healthy = Vec::new();
     let mut excluded = Vec::new();
     for p in fl.profiles() {

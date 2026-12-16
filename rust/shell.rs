@@ -6248,11 +6248,20 @@ impl ShellSession {
             Ok(guard) => guard.iter().cloned().collect(),
             Err(poisoned) => poisoned.into_inner().iter().cloned().collect(),
         };
-        let board_path = storage.join("board-state.json");
+        let repo_roster = root.join(".roster");
+        let board_path = if repo_roster.join("board-state.json").is_file() {
+            repo_roster.join("board-state.json")
+        } else {
+            storage.join("board-state.json")
+        };
         let board_val = fs::read_to_string(&board_path)
             .ok()
             .and_then(|raw| crate::json::parse(&Text::from(raw.as_str())).ok());
-        let ledger_path = storage.join("autonomy-ledger.jsonl");
+        let ledger_path = if repo_roster.join("autonomy-ledger.jsonl").is_file() {
+            repo_roster.join("autonomy-ledger.jsonl")
+        } else {
+            storage.join("autonomy-ledger.jsonl")
+        };
         let ledger_lines: Vec<Value> = fs::read_to_string(&ledger_path)
             .ok()
             .map(|raw| {
