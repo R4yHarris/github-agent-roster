@@ -20636,6 +20636,8 @@ pub async fn start_repl(
     let mut current_prompt = String::from("roster> ");
     #[cfg(not(unix))]
     let win_stdin = WindowsPersistentStdin::spawn();
+    #[cfg(not(unix))]
+    let mut tray_start_y: Option<i16> = None;
     loop {
         if session.autonomy_enabled {
             let now_epoch = std::time::SystemTime::now()
@@ -20654,7 +20656,8 @@ pub async fn start_repl(
                 session.tray_visible = false;
             }
         }
-        let cols = terminal_columns();
+        #[allow(unused_mut)]
+        let mut cols = terminal_columns();
         let draw_tray = |session: &mut ShellSession,
                          stdout: &mut std::io::Stdout,
                          current_prompt: &mut String,
@@ -20696,19 +20699,98 @@ pub async fn start_repl(
                 .map_err(|e| Error::new("Error", e.to_string()))
         };
         if !session.tray_visible {
+            #[cfg(not(unix))]
+            {
+                let h = winapi_util::HandleRef::stdout();
+                tray_start_y = winapi_util::console::screen_buffer_info(&h)
+                    .ok()
+                    .map(|info| info.cursor_position().1);
+            }
             draw_tray(&mut session, &mut stdout, &mut current_prompt, cols)?;
         }
 
         #[cfg(not(unix))]
         let Some(trimmed_line) = ({
-            let res = match win_stdin.rx.lock() {
-                Ok(g) => g.recv(),
-                Err(p) => p.into_inner().recv(),
-            };
-            match res {
-                Ok(Some(line)) => Some(line),
-                _ => None,
+            let mut received = None;
+            let mut pending_cols: Option<usize> = None;
+            let mut pending_since = std::time::Instant::now();
+            loop {
+                let res = match win_stdin.rx.lock() {
+                    Ok(g) => g.recv_timeout(std::time::Duration::from_millis(60)),
+                    Err(p) => p
+                        .into_inner()
+                        .recv_timeout(std::time::Duration::from_millis(60)),
+                };
+                match res {
+                    Ok(Some(line)) => {
+                        received = Some(line);
+                        break;
+                    }
+                    Ok(None) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        let cur_cols = terminal_columns();
+                        if cur_cols != cols {
+                            if pending_cols != Some(cur_cols) {
+                                pending_cols = Some(cur_cols);
+                                pending_since = std::time::Instant::now();
+                            } else if pending_since.elapsed()
+                                >= std::time::Duration::from_millis(160)
+                                && session.tray_visible
+                            {
+                                pending_cols = None;
+                                if session.turn_count == 0 {
+                                    let refreshed = collect_banner_facts(
+                                        cwd,
+                                        installation,
+                                        environment,
+                                        &session.config,
+                                    );
+                                    let b = format_banner(&refreshed, color);
+                                    let _ = stdout
+                                        .write_all(format!("\x1b[H\x1b[J{b}").as_bytes())
+                                        .and_then(|()| stdout.flush());
+                                } else {
+                                    let h = winapi_util::HandleRef::stdout();
+                                    let clear_seq = if let Ok(info) =
+                                        winapi_util::console::screen_buffer_info(&h)
+                                    {
+                                        let cur_y = info.cursor_position().1;
+                                        let vp_top = info.window_rect().top;
+                                        if let Some(sy) = tray_start_y
+                                            && cur_cols >= cols
+                                            && sy >= vp_top
+                                        {
+                                            let row = (sy - vp_top + 1).max(1);
+                                            format!("\x1b[{row};1H\x1b[J")
+                                        } else if let Some(sy) = tray_start_y
+                                            && cur_y > sy
+                                        {
+                                            format!("\x1b[{}A\r\x1b[J", cur_y - sy)
+                                        } else {
+                                            format!("\x1b[{}A\r\x1b[J", session.bar_lines.max(3))
+                                        }
+                                    } else {
+                                        format!("\x1b[{}A\r\x1b[J", session.bar_lines.max(3))
+                                    };
+                                    let _ = stdout
+                                        .write_all(clear_seq.as_bytes())
+                                        .and_then(|()| stdout.flush());
+                                }
+                                cols = cur_cols;
+                                session.tray_visible = false;
+                                let h = winapi_util::HandleRef::stdout();
+                                tray_start_y = winapi_util::console::screen_buffer_info(&h)
+                                    .ok()
+                                    .map(|info| info.cursor_position().1);
+                                draw_tray(&mut session, &mut stdout, &mut current_prompt, cols)?;
+                            }
+                        } else {
+                            pending_cols = None;
+                        }
+                    }
+                }
             }
+            received
         }) else {
             break;
         };
