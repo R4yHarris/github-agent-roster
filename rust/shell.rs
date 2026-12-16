@@ -972,6 +972,60 @@ pub struct TurnTelemetry {
     pub status: String,
 }
 
+fn stdout_draw_lock() -> &'static std::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| std::sync::Mutex::new(()))
+}
+
+pub fn format_spinner_clear_seq(prev_written_chars: usize, cur_cols: usize) -> String {
+    let wrapped_rows = if prev_written_chars == 0 || cur_cols == 0 {
+        1
+    } else {
+        prev_written_chars.div_ceil(cur_cols)
+    };
+    if wrapped_rows > 1 {
+        format!("\x1b[{}A\r\x1b[J", wrapped_rows - 1)
+    } else {
+        "\r\x1b[2K".to_owned()
+    }
+}
+
+pub fn format_spinner_line(
+    frame: &str,
+    cur_state: &str,
+    turn_s: &str,
+    sess_s: &str,
+    model: &str,
+    cols: usize,
+    color: bool,
+) -> (String, usize) {
+    let clean_state = cur_state
+        .replace(&format!(" ({model})"), "")
+        .replace(&format!(" with {model}"), "");
+    let plain = if cols >= 104 {
+        format!(
+            "{frame} Working [{clean_state}] · {turn_s} (sess {sess_s}) · {model} · type /steer or /queue"
+        )
+    } else if cols >= 72 {
+        format!("{frame} [{clean_state}] · {turn_s} · {model} · /steer | /queue")
+    } else {
+        format!("{frame} [{clean_state}] · {turn_s} · /steer")
+    };
+    let max_chars = cols.saturating_sub(2).max(16);
+    let clipped: String = plain.chars().take(max_chars).collect();
+    let vis_len = clipped.chars().count();
+    let rendered = if color {
+        if let Some(rest) = clipped.strip_prefix(frame) {
+            format!("\x1b[36m{frame}\x1b[0m{rest}")
+        } else {
+            clipped
+        }
+    } else {
+        clipped
+    };
+    (rendered, vis_len)
+}
+
 struct LiveActivityIndicator {
     live_output: bool,
     verbosity: Verbosity,
@@ -981,6 +1035,7 @@ struct LiveActivityIndicator {
     turn_started: std::time::Instant,
     session_started: std::time::Instant,
     state: std::sync::Arc<std::sync::Mutex<String>>,
+    prev_len: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
@@ -997,15 +1052,21 @@ impl LiveActivityIndicator {
     ) -> Self {
         let turn_started = std::time::Instant::now();
         let state = std::sync::Arc::new(std::sync::Mutex::new(initial_state.to_owned()));
+        let prev_len = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let handle = if live_output && verbosity != Verbosity::Quiet {
             let st_c = std::sync::Arc::clone(&state);
+            let prev_c = std::sync::Arc::clone(&prev_len);
             let stop_c = std::sync::Arc::clone(&stop);
             let model_c = model.clone();
-            let v_label = verbosity.as_str();
             Some(std::thread::spawn(move || {
                 const FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
                 let mut tick = 0_usize;
+                if color {
+                    let _guard = stdout_draw_lock().lock();
+                    let mut out = std::io::stdout();
+                    let _ = out.write_all(b"\x1b[?25l").and_then(|()| out.flush());
+                }
                 while !stop_c.load(std::sync::atomic::Ordering::Relaxed) {
                     let frame = FRAMES[tick % FRAMES.len()];
                     let cur_state = match st_c.lock() {
@@ -1015,23 +1076,18 @@ impl LiveActivityIndicator {
                     let turn_s = format_elapsed_compact(turn_started.elapsed().as_secs_f64());
                     let sess_s = format_elapsed_compact(session_started.elapsed().as_secs_f64());
                     let cols = terminal_columns();
-                    let plain = format!(
-                        "{frame} Working [{cur_state}] · turn {turn_s} · session {sess_s} · {model_c} ({v_label})"
+                    let (rendered, vis_len) = format_spinner_line(
+                        frame, &cur_state, &turn_s, &sess_s, &model_c, cols, color,
                     );
-                    let max_chars = cols.saturating_sub(2).max(20);
-                    let clipped: String = plain.chars().take(max_chars).collect();
-                    let line = if color {
-                        if let Some(rest) = clipped.strip_prefix(frame) {
-                            format!("\r\x1b[2K\x1b[36m{frame}\x1b[0m{rest}")
-                        } else {
-                            format!("\r\x1b[2K{clipped}")
-                        }
-                    } else {
-                        format!("\r{clipped}")
-                    };
-                    let mut out = std::io::stdout();
-                    let _ = out.write_all(line.as_bytes());
-                    let _ = out.flush();
+                    {
+                        let _guard = stdout_draw_lock().lock();
+                        let old_len = prev_c.swap(vis_len, std::sync::atomic::Ordering::Relaxed);
+                        let clear = format_spinner_clear_seq(old_len, cols);
+                        let mut out = std::io::stdout();
+                        let _ = out
+                            .write_all(format!("{clear}{rendered}").as_bytes())
+                            .and_then(|()| out.flush());
+                    }
                     tick = tick.wrapping_add(1);
                     std::thread::sleep(std::time::Duration::from_millis(120));
                 }
@@ -1048,6 +1104,7 @@ impl LiveActivityIndicator {
             turn_started,
             session_started,
             state,
+            prev_len,
             stop,
             handle,
         }
@@ -1065,26 +1122,35 @@ impl LiveActivityIndicator {
             return;
         }
         let elapsed = format_elapsed_compact(self.turn_started.elapsed().as_secs_f64());
+        let cols = terminal_columns();
         let clean: String = detail.chars().take(240).collect();
+        let _guard = stdout_draw_lock().lock();
+        let old_len = self.prev_len.swap(0, std::sync::atomic::Ordering::Relaxed);
+        let clear = format_spinner_clear_seq(old_len, cols);
         let line = if self.color {
             format!(
-                "\r\x1b[2K  \x1b[36m●\x1b[0m \x1b[90m[{elapsed}]\x1b[0m \x1b[1m{tag}\x1b[0m: {clean}\n"
+                "{clear}  \x1b[36m●\x1b[0m \x1b[90m[{elapsed}]\x1b[0m \x1b[1m{tag}\x1b[0m: {clean}\n"
             )
         } else {
-            format!("\r  * [{elapsed}] {tag}: {clean}\n")
+            format!("{clear}  * [{elapsed}] {tag}: {clean}\n")
         };
         let mut out = std::io::stdout();
-        let _ = out.write_all(line.as_bytes());
-        let _ = out.flush();
+        let _ = out.write_all(line.as_bytes()).and_then(|()| out.flush());
     }
 
     fn stop_spinner(&mut self) {
         self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
         if let Some(h) = self.handle.take() {
             let _ = h.join();
+            let cols = terminal_columns();
+            let _guard = stdout_draw_lock().lock();
+            let old_len = self.prev_len.swap(0, std::sync::atomic::Ordering::Relaxed);
+            let clear = format_spinner_clear_seq(old_len, cols);
+            let restore = if self.color { "\x1b[?25h" } else { "" };
             let mut out = std::io::stdout();
-            let _ = out.write_all(b"\r\x1b[2K");
-            let _ = out.flush();
+            let _ = out
+                .write_all(format!("{clear}{restore}").as_bytes())
+                .and_then(|()| out.flush());
         }
     }
 
@@ -20250,21 +20316,99 @@ impl Drop for LiveRunInputGuard {
 }
 
 #[cfg(not(unix))]
-struct LiveRunInputGuard;
+struct WindowsPersistentStdin {
+    rx: std::sync::Arc<std::sync::Mutex<std::sync::mpsc::Receiver<Option<String>>>>,
+}
+
+#[cfg(not(unix))]
+impl WindowsPersistentStdin {
+    fn spawn() -> Self {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            use std::io::BufRead;
+            let stdin = std::io::stdin();
+            let mut lock = stdin.lock();
+            loop {
+                let mut line = String::new();
+                match lock.read_line(&mut line) {
+                    Ok(0) => {
+                        let _ = tx.send(None);
+                        break;
+                    }
+                    Ok(_) => {
+                        let clean = line.trim_end_matches(['\r', '\n']).to_owned();
+                        if tx.send(Some(clean)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        let _ = tx.send(None);
+                        break;
+                    }
+                }
+            }
+        });
+        Self {
+            rx: std::sync::Arc::new(std::sync::Mutex::new(rx)),
+        }
+    }
+}
+
+#[cfg(not(unix))]
+struct LiveRunInputGuard {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
 
 #[cfg(not(unix))]
 impl LiveRunInputGuard {
-    fn enter(
-        _steering_inbox: crate::seats::coder::SteeringInbox,
-        _live_queue: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    fn enter_with_rx(
+        rx: std::sync::Arc<std::sync::Mutex<std::sync::mpsc::Receiver<Option<String>>>>,
+        steering_inbox: crate::seats::coder::SteeringInbox,
+        live_queue: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     ) -> Option<Self> {
-        None
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_c = std::sync::Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            while !stop_c.load(std::sync::atomic::Ordering::Relaxed) {
+                let recv = match rx.lock() {
+                    Ok(g) => g.recv_timeout(std::time::Duration::from_millis(80)),
+                    Err(p) => p
+                        .into_inner()
+                        .recv_timeout(std::time::Duration::from_millis(80)),
+                };
+                match recv {
+                    Ok(Some(submitted)) => {
+                        if let Some(msg) =
+                            route_live_run_line(&submitted, &steering_inbox, &live_queue)
+                        {
+                            let _guard = stdout_draw_lock().lock();
+                            let mut out = std::io::stdout();
+                            let _ = out
+                                .write_all(format!("\r\x1b[2K  ● {msg}").as_bytes())
+                                .and_then(|()| out.flush());
+                        }
+                    }
+                    Ok(None) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                }
+            }
+        });
+        Some(Self {
+            stop,
+            handle: Some(handle),
+        })
     }
 }
 
 #[cfg(not(unix))]
 impl Drop for LiveRunInputGuard {
-    fn drop(&mut self) {}
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
 }
 
 fn format_multiline_editor_repaint(
@@ -20494,6 +20638,8 @@ pub async fn start_repl(
         .map_err(|e| Error::new("Error", e.to_string()))?;
 
     let mut current_prompt = String::from("roster> ");
+    #[cfg(not(unix))]
+    let win_stdin = WindowsPersistentStdin::spawn();
     loop {
         if session.autonomy_enabled {
             let now_epoch = std::time::SystemTime::now()
@@ -20512,8 +20658,13 @@ pub async fn start_repl(
                 session.tray_visible = false;
             }
         }
-        let cols = terminal_columns();
-        if !session.tray_visible {
+        #[allow(unused_mut)]
+        let mut cols = terminal_columns();
+        let draw_tray = |session: &mut ShellSession,
+                         stdout: &mut std::io::Stdout,
+                         current_prompt: &mut String,
+                         width: usize|
+         -> Result<(), Error> {
             let now_ms = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0.0, |d| d.as_secs_f64() * 1000.0);
@@ -20522,7 +20673,7 @@ pub async fn start_repl(
                 &session.ask_queue,
                 session.statusbar,
                 session.debug.enabled(),
-                cols,
+                width,
                 color,
                 now_ms,
             );
@@ -20537,7 +20688,7 @@ pub async fn start_repl(
                 session.queue_paused,
                 color,
             );
-            current_prompt = prompt.clone();
+            *current_prompt = prompt.clone();
             session.bar_lines = bar_lines + usize::from(badge_line.is_some());
             session.tray_visible = true;
             let prefix = match badge_line {
@@ -20547,20 +20698,71 @@ pub async fn start_repl(
             stdout
                 .write_all(prefix.as_bytes())
                 .and_then(|()| stdout.flush())
-                .map_err(|e| Error::new("Error", e.to_string()))?;
+                .map_err(|e| Error::new("Error", e.to_string()))
+        };
+        if !session.tray_visible {
+            draw_tray(&mut session, &mut stdout, &mut current_prompt, cols)?;
         }
 
-        let pastes_dir = session.session_storage_root().join("pastes");
-        let Some(trimmed_line) = read_interactive_line(
-            &mut stdout,
-            &current_prompt,
-            session.history.lines(),
-            session.pending_secret.is_some(),
-            cols,
-            &session.cwd,
-            Some(&pastes_dir),
-        )?
-        else {
+        #[cfg(not(unix))]
+        let Some(trimmed_line) = ({
+            let mut received = None;
+            loop {
+                let res = match win_stdin.rx.lock() {
+                    Ok(g) => g.recv_timeout(std::time::Duration::from_millis(120)),
+                    Err(p) => p
+                        .into_inner()
+                        .recv_timeout(std::time::Duration::from_millis(120)),
+                };
+                match res {
+                    Ok(Some(line)) => {
+                        received = Some(line);
+                        break;
+                    }
+                    Ok(None) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        let cur_cols = terminal_columns();
+                        if cur_cols != cols && session.tray_visible {
+                            let old_cols = cols;
+                            let mut visual_rows = 0_usize;
+                            if session.bar_lines > 0 {
+                                let rule_rows = old_cols.div_ceil(cur_cols.max(1));
+                                visual_rows = rule_rows
+                                    .saturating_mul(2)
+                                    .saturating_add(session.bar_lines.saturating_sub(2));
+                            }
+                            if visual_rows > 0 {
+                                let _ = stdout
+                                    .write_all(format!("\x1b[{}A\r\x1b[J", visual_rows).as_bytes())
+                                    .and_then(|()| stdout.flush());
+                            } else {
+                                let _ =
+                                    stdout.write_all(b"\r\x1b[2K").and_then(|()| stdout.flush());
+                            }
+                            cols = cur_cols;
+                            session.tray_visible = false;
+                            draw_tray(&mut session, &mut stdout, &mut current_prompt, cols)?;
+                        }
+                    }
+                }
+            }
+            received
+        }) else {
+            break;
+        };
+        #[cfg(unix)]
+        let Some(trimmed_line) = ({
+            let pastes_dir = session.session_storage_root().join("pastes");
+            read_interactive_line(
+                &mut stdout,
+                &current_prompt,
+                session.history.lines(),
+                session.pending_secret.is_some(),
+                cols,
+                &session.cwd,
+                Some(&pastes_dir),
+            )?
+        }) else {
             break;
         };
         session.tray_visible = false;
@@ -20569,7 +20771,14 @@ pub async fn start_repl(
             let _ = stdout.flush();
         }
         let live_queue = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        #[cfg(unix)]
         let _exec_guard = LiveRunInputGuard::enter(
+            std::sync::Arc::clone(&session.steering_inbox),
+            std::sync::Arc::clone(&live_queue),
+        );
+        #[cfg(not(unix))]
+        let _exec_guard = LiveRunInputGuard::enter_with_rx(
+            std::sync::Arc::clone(&win_stdin.rx),
             std::sync::Arc::clone(&session.steering_inbox),
             std::sync::Arc::clone(&live_queue),
         );
@@ -20685,7 +20894,14 @@ pub async fn start_repl(
             let _ = stdout.write_all(banner.as_bytes());
             let _ = stdout.flush();
             let next_live_q = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            #[cfg(unix)]
             let _q_guard = LiveRunInputGuard::enter(
+                std::sync::Arc::clone(&session.steering_inbox),
+                std::sync::Arc::clone(&next_live_q),
+            );
+            #[cfg(not(unix))]
+            let _q_guard = LiveRunInputGuard::enter_with_rx(
+                std::sync::Arc::clone(&win_stdin.rx),
                 std::sync::Arc::clone(&session.steering_inbox),
                 std::sync::Arc::clone(&next_live_q),
             );
@@ -22331,6 +22547,26 @@ mod tests {
         assert!(
             matches!(turns_out, ShellAction::Continue(ref s) if s.contains("inspect repository layout"))
         );
+        assert_eq!(format_spinner_clear_seq(60, 100), "\r\x1b[2K");
+        assert_eq!(format_spinner_clear_seq(102, 70), "\x1b[1A\r\x1b[J");
+        assert_eq!(format_spinner_clear_seq(102, 40), "\x1b[2A\r\x1b[J");
+        for cols in [50_usize, 80, 120, 180] {
+            let (rendered, vis_len) = format_spinner_line(
+                "⠋",
+                "thinking · synthesizing (qwen4-35b-a3b)",
+                "12.4s",
+                "1m14s",
+                "qwen4-35b-a3b",
+                cols,
+                false,
+            );
+            assert!(vis_len <= cols.saturating_sub(2));
+            assert!(rendered.contains("/steer"));
+            assert_eq!(
+                rendered.matches("qwen4-35b-a3b").count(),
+                usize::from(cols >= 72)
+            );
+        }
 
         let sample_fleet = crate::fleet::validate(&Value::object(vec![(
             "profiles",
