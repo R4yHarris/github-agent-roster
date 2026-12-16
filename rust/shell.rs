@@ -137,10 +137,13 @@ pub fn shell_name(env: Option<&Value>) -> String {
     if let Some(shell) = env_str("SHELL") {
         return base_lower(&shell);
     }
-    if env_str("PSModulePath").is_some() {
+    if env_str("PSModulePath").is_some()
+        || env_str("PSMODULEPATH").is_some()
+        || std::env::var_os("PSModulePath").is_some()
+    {
         return "powershell".to_owned();
     }
-    if let Some(comspec) = env_str("ComSpec") {
+    if let Some(comspec) = env_str("ComSpec").or_else(|| env_str("COMSPEC")) {
         return base_lower(&comspec);
     }
     "-".to_owned()
@@ -4389,10 +4392,16 @@ impl ShellSession {
             let reqs = crate::planning::intake::requirements(&Value::string(text), true)?;
             let target_root = self.resolve_target_repo_root(text);
             let target_has_git = target_root.join(".git").exists();
+            let wants_eval_or_explore = regex_lite::Regex::new(
+                r"(?i)\b(?:evaluate|architecture|frameworks?|what\s+shape|print\s+it\s+out|overview|summarize|analy[sz]e|audit|move\s+into|switch\s+to|inspect)\b",
+            )
+            .is_ok_and(|re| re.is_match(text));
             if !reqs.explicit
                 && reqs.output_directory.is_none()
                 && self.has_configured_endpoint()
-                && (!target_has_git || extract_referenced_project_number(text).is_some())
+                && (!target_has_git
+                    || wants_eval_or_explore
+                    || extract_referenced_project_number(text).is_some())
             {
                 if let Some(agent_out) = self.run_agentic_nlp_turn(text).await? {
                     return Ok(ShellAction::Continue(agent_out));
@@ -12308,45 +12317,31 @@ impl ShellSession {
 
         let mut translation_banner = String::new();
         if ask_kind == "clarify" || !has_git {
-            if self.live_output {
-                let now_ms = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0.0, |d| d.as_secs_f64() * 1000.0);
-                let _ = domain::put(&mut self.display, "state", Value::string("planning"));
-                let _ = domain::put(&mut self.display, "startedAt", Value::Number(now_ms));
-                let mut obs = ShellLiveObserver::new(
-                    &mut self.display,
-                    &mut self.last_measured_seat,
-                    &mut self.last_finish_reason,
-                    &self.ask_queue,
-                    self.statusbar,
-                    self.debug.enabled(),
-                    self.color,
-                    self.live_output,
-                    &mut self.tray_visible,
-                    &mut self.bar_lines,
-                    self.last_issue,
-                );
-                obs.write_live(
-                    &format!(
-                        "{}\n",
-                        ansi_paint(
-                            &format!(
-                                "local translating natural-language ask via LLM (target: {})",
-                                root.display()
-                            ),
-                            "dim",
-                            self.color
-                        )
-                    ),
-                    false,
-                    Some("nlp-translate"),
-                );
-            }
-            if let Some(translated) = self
+            let model_label = self.active_model_label();
+            let next_turn = self.turn_count + 1;
+            let mut trans_indicator = LiveActivityIndicator::start(
+                self.live_output,
+                self.verbosity,
+                self.color,
+                model_label.clone(),
+                self.session_started_at,
+                next_turn,
+                "translating ask via LLM",
+            );
+            trans_indicator.log_event(
+                Verbosity::Normal,
+                "Planning",
+                &format!(
+                    "Translating natural-language ask via {model_label} (target: {})",
+                    root.display()
+                ),
+            );
+            let translated_opt = self
                 .translate_natural_language_with_llm(&cleaned, &root)
-                .await
-            {
+                .await;
+            trans_indicator.stop_spinner();
+            drop(trans_indicator);
+            if let Some(translated) = translated_opt {
                 match translated {
                     NaturalLanguageTranslation::ShellCommand { command, .. } => {
                         if let ShellAction::Continue(out) =
@@ -12892,6 +12887,20 @@ impl ShellSession {
         let credentials = crate::delivery::native_invocation_credentials(&env_with_tools, &loaded)?;
         let mut transport =
             crate::llm::http::HttpTransport::new().map_err(|failure| *failure.error)?;
+        let mut delivery_indicator = LiveActivityIndicator::start(
+            self.live_output,
+            self.verbosity,
+            self.color,
+            self.active_model_label(),
+            self.session_started_at,
+            self.turn_count + 1,
+            "running planner -> coder -> reviewer",
+        );
+        delivery_indicator.log_event(
+            Verbosity::Normal,
+            "Delivery",
+            &format!("Running local multi-seat delivery in {}", root.display()),
+        );
         let mut observer = ShellLiveObserver::new(
             &mut self.display,
             &mut self.last_measured_seat,
@@ -12900,12 +12909,13 @@ impl ShellSession {
             self.statusbar,
             self.debug.enabled(),
             self.color,
-            self.live_output,
+            false,
             &mut self.tray_visible,
             &mut self.bar_lines,
             self.last_issue,
         )
-        .with_verbosity(self.verbosity);
+        .with_verbosity(self.verbosity)
+        .with_activity_state(std::sync::Arc::clone(&delivery_indicator.state));
         let admission = crate::llm::admission::Admission::default();
         let mut driver = crate::delivery::Driver {
             transport: &mut transport,
@@ -12934,6 +12944,7 @@ impl ShellSession {
                 &mut ownership,
             )
             .await;
+        delivery_indicator.stop_spinner();
         match result {
             Ok(outcome) => {
                 let os_src_dir = outcome.worktree.join(".roster").join("openshell");
@@ -14709,6 +14720,7 @@ struct ShellLiveObserver<'a> {
     last_key: Option<String>,
     last_rows: usize,
     stream_acc: String,
+    activity_state: Option<std::sync::Arc<std::sync::Mutex<String>>>,
 }
 
 impl<'a> ShellLiveObserver<'a> {
@@ -14747,6 +14759,21 @@ impl<'a> ShellLiveObserver<'a> {
             last_key: None,
             last_rows: 0,
             stream_acc: String::new(),
+            activity_state: None,
+        }
+    }
+
+    fn with_activity_state(mut self, state: std::sync::Arc<std::sync::Mutex<String>>) -> Self {
+        self.activity_state = Some(state);
+        self
+    }
+
+    fn set_activity(&self, label: &str) {
+        if let Some(ref st) = self.activity_state {
+            match st.lock() {
+                Ok(mut g) => *g = label.to_owned(),
+                Err(p) => *p.into_inner() = label.to_owned(),
+            }
         }
     }
 
@@ -14856,6 +14883,7 @@ impl crate::llm::control::Observer for ShellLiveObserver<'_> {
                     "reviewer" => "reviewing",
                     _ => "planning",
                 };
+                self.set_activity(&format!("{seat} · {state}"));
                 let _ = domain::put(self.display, "state", Value::string(state));
                 let _ = domain::put(self.display, "startedAt", Value::Number(now_ms));
                 let _ = domain::put(self.display, "contextUsed", Value::Null);
@@ -14866,6 +14894,7 @@ impl crate::llm::control::Observer for ShellLiveObserver<'_> {
                 let seat = clean_display(event.get("seat"), "");
                 let status = clean_display(event.get("status"), "");
                 if (seat == "coder" && status == "finalizing") || seat == "reviewer" {
+                    self.set_activity(&format!("{seat} · reviewing"));
                     let _ = domain::put(self.display, "state", Value::string("reviewing"));
                 }
             }
@@ -14879,13 +14908,34 @@ impl crate::llm::control::Observer for ShellLiveObserver<'_> {
                 let count = domain::safe_integer(self.display.get("toolCount")).unwrap_or(0) + 1;
                 let _ = domain::put(self.display, "toolCount", Value::Number(count as f64));
                 let tool_name = clean_display(event.get("name"), "");
+                let target = clean_display(event.get("path"), "");
+                let tool_label = if target.is_empty() || target == "-" {
+                    tool_name.clone()
+                } else {
+                    format!("{tool_name}({target})")
+                };
+                self.set_activity(&format!("{seat} · calling {tool_label}"));
+                if self.activity_state.is_some() && self.verbosity >= Verbosity::Normal {
+                    let mut out = std::io::stdout();
+                    let line = if self.color {
+                        format!(
+                            "\r\x1b[2K  \x1b[36m●\x1b[0m \x1b[1m{seat}\x1b[0m tool #{count}: {tool_label}\n"
+                        )
+                    } else {
+                        format!("\r  * {seat} tool #{count}: {tool_label}\n")
+                    };
+                    let _ = out.write_all(line.as_bytes()).and_then(|()| out.flush());
+                }
                 if tool_name == "run_test" {
+                    self.set_activity(&format!("{seat} · verifying tests"));
                     let _ = domain::put(self.display, "state", Value::string("testing"));
                     let _ = domain::put(self.display, "lastTestName", Value::string("run_test"));
                 }
             }
             "http" => {
                 if clean_display(event.get("phase"), "") == "start" {
+                    let seat = clean_display(event.get("seat"), "agent");
+                    self.set_activity(&format!("{seat} · thinking"));
                     if let Some(th) = event.get("thinking").cloned() {
                         let _ = domain::put(self.display, "thinking", th);
                     }
@@ -15565,6 +15615,9 @@ pub fn discover_repositories(cwd: &Path, env: &Value) -> Vec<RepoEntry> {
         for letter in b'C'..=b'Z' {
             let root = PathBuf::from(format!("{}:\\", letter as char));
             if root.is_dir() {
+                if letter != b'C' {
+                    push_root(root.clone());
+                }
                 push_root(root.join("oss"));
                 push_root(root.join("repos"));
                 push_root(root.join("dev"));
