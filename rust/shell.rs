@@ -1007,7 +1007,7 @@ pub fn format_spinner_line(
     } else {
         format!("{frame} [{clean_state}] · {turn_s} · /steer")
     };
-    let max_chars = cols.saturating_sub(2).clamp(16, 78);
+    let max_chars = cols.saturating_sub(2).clamp(16, 92);
     let clipped: String = plain.chars().take(max_chars).collect();
     let vis_len = clipped.chars().count();
     let rendered = if color {
@@ -19041,20 +19041,15 @@ fn enable_windows_vt_mode() {
     }
 }
 
-fn terminal_columns() -> usize {
+fn terminal_dimensions() -> (usize, usize) {
     #[cfg(windows)]
     {
         let h = winapi_util::HandleRef::stdout();
         if let Ok(info) = winapi_util::console::screen_buffer_info(&h) {
             let rect = info.window_rect();
-            let width = i32::from(rect.right) - i32::from(rect.left) + 1;
-            if width >= 20 {
-                return width as usize;
-            }
-            let buf_w = info.size().0;
-            if buf_w >= 20 {
-                return buf_w as usize;
-            }
+            let width = (i32::from(rect.right) - i32::from(rect.left) + 1).max(20) as usize;
+            let height = (i32::from(rect.bottom) - i32::from(rect.top) + 1).max(10) as usize;
+            return (width, height);
         }
     }
     #[cfg(unix)]
@@ -19068,18 +19063,379 @@ fn terminal_columns() -> usize {
             .output()
             && out.status.success()
             && let Ok(txt) = String::from_utf8(out.stdout)
-            && let Some(cols_str) = txt.split_whitespace().nth(1)
-            && let Ok(c) = cols_str.parse::<usize>()
-            && c >= 20
         {
-            return c;
+            let mut parts = txt.split_whitespace();
+            if let (Some(r), Some(c)) = (parts.next(), parts.next())
+                && let (Ok(rows), Ok(cols)) = (r.parse::<usize>(), c.parse::<usize>())
+                && cols >= 20
+                && rows >= 10
+            {
+                return (cols, rows);
+            }
         }
     }
-    std::env::var("COLUMNS")
+    let cols = std::env::var("COLUMNS")
         .ok()
         .and_then(|s| s.parse::<usize>().ok())
         .filter(|&c| c >= 20)
-        .unwrap_or(80)
+        .unwrap_or(80);
+    let rows = std::env::var("LINES")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|&r| r >= 10)
+        .unwrap_or(24);
+    (cols, rows)
+}
+
+fn terminal_columns() -> usize {
+    terminal_dimensions().0
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PopupItem {
+    pub insert: String,
+    pub label: String,
+    pub description: String,
+    pub has_subcommands: bool,
+}
+
+fn subcommand_popup_items(cmd: &str, fleet_items: &[(String, String)]) -> Vec<PopupItem> {
+    let make = |sub: &str, desc: &str| PopupItem {
+        insert: format!("{cmd} {sub}"),
+        label: sub.to_owned(),
+        description: desc.to_owned(),
+        has_subcommands: false,
+    };
+    match cmd {
+        "/model" => {
+            let mut items: Vec<PopupItem> = fleet_items
+                .iter()
+                .enumerate()
+                .map(|(i, (pid, desc))| PopupItem {
+                    insert: format!("/model {pid}"),
+                    label: format!("{} ({})", i + 1, pid),
+                    description: desc.clone(),
+                    has_subcommands: false,
+                })
+                .collect();
+            items.push(make(
+                "auto",
+                "Smart 1-to-N routing by task difficulty & file scope",
+            ));
+            items.push(make("clear", "Unset pinned model and revert to default"));
+            items
+        }
+        "/verbosity" | "/v" | "/loglevel" => vec![
+            make("quiet", "Final verdicts & answers only (minimal output)"),
+            make(
+                "normal",
+                "Animated spinner, phase transitions & completion summary",
+            ),
+            make(
+                "verbose",
+                "Add tool args, ms latency, tokens & discovered files",
+            ),
+            make(
+                "trace",
+                "Full raw tool outputs & structured JSONL telemetry",
+            ),
+        ],
+        "/insight" | "/i" => vec![
+            make(
+                "--probe",
+                "Live 2s health & RTT probe across all fleet endpoints",
+            ),
+            make(
+                "--bench",
+                "Live tok/s & TTFT micro-benchmark saved to fleet-benchmarks.json",
+            ),
+            make(
+                "--plan",
+                "1-to-N parallel LPT fleet velocity schedule for Ask queue",
+            ),
+            make(
+                "--route",
+                "Recommend optimal fleet endpoint for <DIFF 1-5> <FILES>",
+            ),
+            make(
+                "--json",
+                "Machine-readable orchestration & fleet JSON telemetry",
+            ),
+            make("--events", "Show recent orchestration event ring buffer"),
+        ],
+        "/queue" | "/q" => vec![
+            make("list", "List all durable queued Asks (.roster/queue.json)"),
+            make("add", "Append a new Ask to the durable queue"),
+            make("next", "Promote Ask #N to run next"),
+            make("pop", "Remove the last queued Ask"),
+            make("pause", "Pause automatic queue draining"),
+            make("resume", "Resume automatic queue draining"),
+            make("clear", "Clear all queued Asks"),
+        ],
+        "/schedule" | "/cron" => vec![
+            make(
+                "list",
+                "List all recurring cron/autonomy jobs with next ETA",
+            ),
+            make(
+                "add",
+                "Add recurring Ask (<hourly|daily|5-field-cron> <ASK>)",
+            ),
+            make("pause", "Pause scheduled job #N"),
+            make("resume", "Resume scheduled job #N"),
+            make("run", "Enqueue scheduled job #N immediately"),
+            make("drop", "Delete scheduled job #N"),
+            make("clear", "Clear all scheduled jobs"),
+        ],
+        "/steer" => vec![
+            make("list", "List pending mid-run steering directives"),
+            make("pop", "Remove the last pending steering note"),
+            make("clear", "Clear all pending steering notes"),
+        ],
+        "/autonomy" | "/auto" => vec![
+            make(
+                "status",
+                "Show continuous autonomy state, schedules & queue",
+            ),
+            make("on", "Enable automatic cron ticking between idle prompts"),
+            make("off", "Pause automatic cron ticking"),
+            make("tick", "Enqueue all due scheduled jobs immediately"),
+        ],
+        "/dispatch" => vec![
+            make(
+                "--bench",
+                "Refresh live tok/s fleet benchmarks before dispatching",
+            ),
+            make(
+                "--dry-run",
+                "Preview wave routing & parallel slots without running",
+            ),
+            make(
+                "--max-parallel",
+                "Limit concurrent 1-to-N worker slots (1..=16)",
+            ),
+            make(
+                "--max-retries",
+                "Enable cross-profile automatic failover retries (0..=3)",
+            ),
+            make("--plan", "Dispatch a specific validated DAG JSON plan file"),
+        ],
+        "/effort" => vec![
+            make("low", "Fastest response with minimal reasoning budget"),
+            make("medium", "Balanced reasoning speed and thoroughness"),
+            make("high", "Deep reasoning for complex multi-file architecture"),
+            make(
+                "max",
+                "Maximum reasoning depth for hardest engineering tasks",
+            ),
+        ],
+        "/watch" | "/w" => vec![make("--json", "Emit structured JSON watch snapshot")],
+        "/diff" => vec![make("--stat", "Show compact file-level git diffstat")],
+        "/decompose" => vec![make(
+            "--llm",
+            "Auto-decompose a free-form Epic prompt into a DAG",
+        )],
+        "/attach" | "/paste" => vec![
+            make("list", "List currently attached files and clipboard pastes"),
+            make("drop", "Remove attachment #N"),
+            make("clear", "Clear all active session attachments"),
+        ],
+        _ => Vec::new(),
+    }
+}
+
+pub fn compute_slash_popup(input: &str, fleet_items: &[(String, String)]) -> Vec<PopupItem> {
+    let trimmed_start = input.trim_start();
+    if !trimmed_start.starts_with('/') {
+        return Vec::new();
+    }
+    if let Some((cmd_raw, rest)) = trimmed_start.split_once(' ') {
+        let cmd = cmd_raw.to_ascii_lowercase();
+        if rest.contains(' ') {
+            return Vec::new();
+        }
+        let needle = rest.to_ascii_lowercase();
+        return subcommand_popup_items(&cmd, fleet_items)
+            .into_iter()
+            .filter(|item| needle.is_empty() || item.label.to_ascii_lowercase().contains(&needle))
+            .take(8)
+            .collect();
+    }
+    let needle = trimmed_start[1..].to_ascii_lowercase();
+    const FEATURED: [&str; 18] = [
+        "model",
+        "insight",
+        "watch",
+        "verbosity",
+        "steer",
+        "queue",
+        "schedule",
+        "autonomy",
+        "decompose",
+        "dispatch",
+        "usage",
+        "turns",
+        "diff",
+        "effort",
+        "attach",
+        "shortcuts",
+        "help",
+        "quit",
+    ];
+    let rank_of = |name: &str| -> usize {
+        FEATURED
+            .iter()
+            .position(|&f| f == name)
+            .unwrap_or(FEATURED.len() + 1)
+    };
+    let mut matched: Vec<(usize, PopupItem)> = commands()
+        .iter()
+        .filter(|c| {
+            needle.is_empty()
+                || c.name.starts_with(&needle)
+                || c.name.contains(&needle)
+                || c.aliases.iter().any(|a| a.starts_with(&needle))
+        })
+        .map(|c| {
+            let cmd_str = format!("/{}", c.name);
+            let has_sub = !subcommand_popup_items(&cmd_str, fleet_items).is_empty();
+            let prefix_bonus = if !needle.is_empty() && c.name.starts_with(&needle) {
+                0
+            } else {
+                100
+            };
+            (
+                prefix_bonus + rank_of(c.name),
+                PopupItem {
+                    insert: cmd_str.clone(),
+                    label: cmd_str,
+                    description: c.description.to_owned(),
+                    has_subcommands: has_sub,
+                },
+            )
+        })
+        .collect();
+    matched.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.label.cmp(&b.1.label)));
+    matched.into_iter().take(8).map(|(_, item)| item).collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_bottom_dock_and_popup(
+    cols: usize,
+    rows: usize,
+    status_line: &str,
+    prompt_plain: &str,
+    input_text: &str,
+    cursor_idx: usize,
+    popup_items: &[PopupItem],
+    popup_sel: usize,
+    prev_popup_rows: usize,
+    color: bool,
+) -> (String, usize) {
+    let w = cols.max(24);
+    let h = rows.max(8);
+    let dock_top = h.saturating_sub(3);
+    let rule = RULE_CHAR.repeat(w.saturating_sub(1));
+    let mut out = String::new();
+    out.push_str("\x1b[?25l");
+
+    let max_popup = h.saturating_sub(8).min(8);
+    let shown: &[PopupItem] = if popup_items.len() > max_popup {
+        &popup_items[..max_popup]
+    } else {
+        popup_items
+    };
+    let cur_popup_rows = if shown.is_empty() { 0 } else { shown.len() + 2 };
+    if prev_popup_rows > cur_popup_rows {
+        let clear_start = dock_top.saturating_sub(prev_popup_rows);
+        let clear_end = dock_top.saturating_sub(cur_popup_rows);
+        for r in clear_start..clear_end {
+            out.push_str(&format!("\x1b[{r};1H\x1b[2K"));
+        }
+    }
+
+    if !shown.is_empty() {
+        let box_w = w.saturating_sub(2).clamp(32, 96);
+        let inner_w = box_w.saturating_sub(2);
+        let popup_start = dock_top.saturating_sub(cur_popup_rows);
+        let hdr = " Commands (↑/↓ select · Tab fill · Enter run · Esc close) ";
+        let hdr_clipped: String = hdr.chars().take(inner_w.saturating_sub(2)).collect();
+        let dashes = inner_w.saturating_sub(hdr_clipped.chars().count() + 1);
+        let top_border = format!("┌─{hdr_clipped}{}┐", "─".repeat(dashes));
+        out.push_str(&format!(
+            "\x1b[{popup_start};1H\x1b[2K{}",
+            ansi_paint(&top_border, "label", color)
+        ));
+        let label_col = shown
+            .iter()
+            .map(|i| i.label.chars().count())
+            .max()
+            .unwrap_or(10)
+            .clamp(10, 22);
+        for (idx, item) in shown.iter().enumerate() {
+            let r = popup_start + 1 + idx;
+            let selected = idx == popup_sel.min(shown.len().saturating_sub(1));
+            let marker = if selected { "▸" } else { " " };
+            let lbl: String = item.label.chars().take(label_col).collect();
+            let pad = label_col.saturating_sub(lbl.chars().count());
+            let desc_max = inner_w.saturating_sub(label_col + 5);
+            let desc: String = item.description.chars().take(desc_max).collect();
+            let body = format!(" {marker} {lbl}{}  {desc}", " ".repeat(pad));
+            let body_pad = inner_w.saturating_sub(body.chars().count());
+            let row_str = if selected && color {
+                format!(
+                    "{}\x1b[7;36m{body}{}\x1b[0m{}",
+                    ansi_paint("│", "label", color),
+                    " ".repeat(body_pad),
+                    ansi_paint("│", "label", color)
+                )
+            } else {
+                format!(
+                    "{}{body}{}{}",
+                    ansi_paint("│", "label", color),
+                    " ".repeat(body_pad),
+                    ansi_paint("│", "label", color)
+                )
+            };
+            out.push_str(&format!("\x1b[{r};1H\x1b[2K{row_str}"));
+        }
+        let bot_r = popup_start + 1 + shown.len();
+        let bot_border = format!("└{}┘", "─".repeat(inner_w));
+        out.push_str(&format!(
+            "\x1b[{bot_r};1H\x1b[2K{}",
+            ansi_paint(&bot_border, "label", color)
+        ));
+    }
+
+    let prompt_len = prompt_plain.chars().count();
+    let max_input = w.saturating_sub(prompt_len + 2).max(8);
+    let chars: Vec<char> = input_text.chars().collect();
+    let scroll_off = cursor_idx.saturating_sub(max_input.saturating_sub(1));
+    let visible_input: String = chars.iter().skip(scroll_off).take(max_input).collect();
+    let cursor_col = prompt_len + cursor_idx.saturating_sub(scroll_off) + 1;
+
+    let status_clipped: String = status_line.chars().take(w.saturating_sub(1)).collect();
+    out.push_str(&format!(
+        "\x1b[{dock_top};1H\x1b[2K{}",
+        ansi_paint(&rule, "label", color)
+    ));
+    out.push_str(&format!(
+        "\x1b[{};1H\x1b[2K{}{visible_input}",
+        dock_top + 1,
+        ansi_paint(prompt_plain, "label", color)
+    ));
+    out.push_str(&format!(
+        "\x1b[{};1H\x1b[2K{}",
+        dock_top + 2,
+        ansi_paint(&rule, "label", color)
+    ));
+    out.push_str(&format!(
+        "\x1b[{};1H\x1b[2K{}",
+        dock_top + 3,
+        ansi_paint(&status_clipped, "white", color)
+    ));
+    out.push_str(&format!("\x1b[{};{cursor_col}H\x1b[?25h", dock_top + 1));
+    (out, cur_popup_rows)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -19311,6 +19667,13 @@ impl LineEditor {
             }
         }
         false
+    }
+
+    pub fn set_text(&mut self, text: &str) {
+        self.push_undo();
+        self.chars = text.chars().collect();
+        self.cursor = self.chars.len();
+        self.history_index = None;
     }
 
     pub fn text(&self) -> String {
@@ -20313,39 +20676,71 @@ impl Drop for LiveRunInputGuard {
 
 #[cfg(not(unix))]
 struct WindowsPersistentStdin {
-    rx: std::sync::Arc<std::sync::Mutex<std::sync::mpsc::Receiver<Option<String>>>>,
+    rx: std::sync::Arc<std::sync::Mutex<std::sync::mpsc::Receiver<Option<Vec<u8>>>>>,
+    _raw_guard: Option<RawTerminalGuard>,
 }
 
 #[cfg(not(unix))]
 impl WindowsPersistentStdin {
     fn spawn() -> Self {
         let (tx, rx) = std::sync::mpsc::channel();
+        let raw_guard = RawTerminalGuard::enter();
+        let is_raw = raw_guard.is_some();
         std::thread::spawn(move || {
-            use std::io::BufRead;
-            let stdin = std::io::stdin();
-            let mut lock = stdin.lock();
-            loop {
-                let mut line = String::new();
-                match lock.read_line(&mut line) {
-                    Ok(0) => {
-                        let _ = tx.send(None);
-                        break;
-                    }
-                    Ok(_) => {
-                        let clean = line.trim_end_matches(['\r', '\n']).to_owned();
-                        if tx.send(Some(clean)).is_err() {
+            if is_raw {
+                use winsafe::{self as w, co, prelude::*};
+                let Ok(mut in_g) = w::HSTD::GetStdHandle(co::STD_HANDLE::INPUT) else {
+                    let _ = tx.send(None);
+                    return;
+                };
+                let in_handle = in_g.leak();
+                loop {
+                    let mut wbuf = w::WString::new_alloc_buf(64);
+                    match in_handle.ReadConsole(&mut wbuf, None) {
+                        Ok(0) => {
+                            let _ = tx.send(None);
+                            break;
+                        }
+                        Ok(n) => {
+                            let slice = &wbuf.as_slice()[..n as usize];
+                            let bytes = String::from_utf16_lossy(slice).into_bytes();
+                            if tx.send(Some(bytes)).is_err() {
+                                break;
+                            }
+                        }
+                        Err(_) => {
+                            let _ = tx.send(None);
                             break;
                         }
                     }
-                    Err(_) => {
-                        let _ = tx.send(None);
-                        break;
+                }
+            } else {
+                use std::io::BufRead;
+                let stdin = std::io::stdin();
+                let mut lock = stdin.lock();
+                loop {
+                    let mut line = String::new();
+                    match lock.read_line(&mut line) {
+                        Ok(0) => {
+                            let _ = tx.send(None);
+                            break;
+                        }
+                        Ok(_) => {
+                            if tx.send(Some(line.into_bytes())).is_err() {
+                                break;
+                            }
+                        }
+                        Err(_) => {
+                            let _ = tx.send(None);
+                            break;
+                        }
                     }
                 }
             }
         });
         Self {
             rx: std::sync::Arc::new(std::sync::Mutex::new(rx)),
+            _raw_guard: raw_guard,
         }
     }
 }
@@ -20359,30 +20754,48 @@ struct LiveRunInputGuard {
 #[cfg(not(unix))]
 impl LiveRunInputGuard {
     fn enter_with_rx(
-        rx: std::sync::Arc<std::sync::Mutex<std::sync::mpsc::Receiver<Option<String>>>>,
+        rx: std::sync::Arc<std::sync::Mutex<std::sync::mpsc::Receiver<Option<Vec<u8>>>>>,
         steering_inbox: crate::seats::coder::SteeringInbox,
         live_queue: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     ) -> Option<Self> {
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop_c = std::sync::Arc::clone(&stop);
         let handle = std::thread::spawn(move || {
+            let mut line_buf = String::new();
             while !stop_c.load(std::sync::atomic::Ordering::Relaxed) {
                 let recv = match rx.lock() {
-                    Ok(g) => g.recv_timeout(std::time::Duration::from_millis(80)),
+                    Ok(g) => g.recv_timeout(std::time::Duration::from_millis(60)),
                     Err(p) => p
                         .into_inner()
-                        .recv_timeout(std::time::Duration::from_millis(80)),
+                        .recv_timeout(std::time::Duration::from_millis(60)),
                 };
                 match recv {
-                    Ok(Some(submitted)) => {
-                        if let Some(msg) =
-                            route_live_run_line(&submitted, &steering_inbox, &live_queue)
-                        {
-                            let _guard = stdout_draw_lock().lock();
-                            let mut out = std::io::stdout();
-                            let _ = out
-                                .write_all(format!("\r\x1b[2K  ● {msg}").as_bytes())
-                                .and_then(|()| out.flush());
+                    Ok(Some(bytes)) => {
+                        let text = String::from_utf8_lossy(&bytes);
+                        for ch in text.chars() {
+                            match ch {
+                                '\r' | '\n' => {
+                                    let submitted = std::mem::take(&mut line_buf);
+                                    if let Some(msg) = route_live_run_line(
+                                        &submitted,
+                                        &steering_inbox,
+                                        &live_queue,
+                                    ) {
+                                        let _guard = stdout_draw_lock().lock();
+                                        let mut out = std::io::stdout();
+                                        let _ = out
+                                            .write_all(format!("\r\x1b[2K  ● {msg}").as_bytes())
+                                            .and_then(|()| out.flush());
+                                    }
+                                }
+                                '\x08' | '\x7f' => {
+                                    line_buf.pop();
+                                }
+                                c if !c.is_control() => {
+                                    line_buf.push(c);
+                                }
+                                _ => {}
+                            }
                         }
                     }
                     Ok(None) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
@@ -20633,11 +21046,12 @@ pub async fn start_repl(
         .and_then(|()| stdout.flush())
         .map_err(|e| Error::new("Error", e.to_string()))?;
 
+    #[cfg(unix)]
     let mut current_prompt = String::from("roster> ");
     #[cfg(not(unix))]
     let win_stdin = WindowsPersistentStdin::spawn();
     #[cfg(not(unix))]
-    let mut tray_start_y: Option<i16> = None;
+    let mut output_cursor_row: usize = 8;
     loop {
         if session.autonomy_enabled {
             let now_epoch = std::time::SystemTime::now()
@@ -20656,13 +21070,10 @@ pub async fn start_repl(
                 session.tray_visible = false;
             }
         }
-        #[allow(unused_mut)]
-        let mut cols = terminal_columns();
-        let draw_tray = |session: &mut ShellSession,
-                         stdout: &mut std::io::Stdout,
-                         current_prompt: &mut String,
-                         width: usize|
-         -> Result<(), Error> {
+        #[cfg(unix)]
+        let cols = terminal_columns();
+        #[cfg(unix)]
+        if !session.tray_visible {
             let now_ms = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0.0, |d| d.as_secs_f64() * 1000.0);
@@ -20671,7 +21082,7 @@ pub async fn start_repl(
                 &session.ask_queue,
                 session.statusbar,
                 session.debug.enabled(),
-                width,
+                cols,
                 color,
                 now_ms,
             );
@@ -20686,7 +21097,7 @@ pub async fn start_repl(
                 session.queue_paused,
                 color,
             );
-            *current_prompt = prompt.clone();
+            current_prompt = prompt.clone();
             session.bar_lines = bar_lines + usize::from(badge_line.is_some());
             session.tray_visible = true;
             let prefix = match badge_line {
@@ -20696,24 +21107,133 @@ pub async fn start_repl(
             stdout
                 .write_all(prefix.as_bytes())
                 .and_then(|()| stdout.flush())
-                .map_err(|e| Error::new("Error", e.to_string()))
-        };
-        if !session.tray_visible {
-            #[cfg(not(unix))]
-            {
-                let h = winapi_util::HandleRef::stdout();
-                tray_start_y = winapi_util::console::screen_buffer_info(&h)
-                    .ok()
-                    .map(|info| info.cursor_position().1);
-            }
-            draw_tray(&mut session, &mut stdout, &mut current_prompt, cols)?;
+                .map_err(|e| Error::new("Error", e.to_string()))?;
         }
 
         #[cfg(not(unix))]
         let Some(trimmed_line) = ({
-            let mut received = None;
-            let mut pending_cols: Option<usize> = None;
+            let (mut cols, mut rows) = terminal_dimensions();
+            let h = winapi_util::HandleRef::stdout();
+            if let Ok(info) = winapi_util::console::screen_buffer_info(&h) {
+                let rel =
+                    i32::from(info.cursor_position().1) - i32::from(info.window_rect().top) + 1;
+                if rel >= 1 {
+                    output_cursor_row = (rel as usize).min(rows.saturating_sub(4).max(1));
+                }
+            }
+            let fleet_popup_items: Vec<(String, String)> = {
+                let root = session.current_root();
+                let benchmarks = session.load_fleet_benchmarks();
+                crate::fleet::load_with_env(
+                    &root,
+                    Some(&session.installation),
+                    Some(&session.environment),
+                )
+                .map(|fl| {
+                    fl.profiles()
+                        .iter()
+                        .map(|p| {
+                            let pv = p.as_value();
+                            let pid = clean_display(pv.get("id"), "-");
+                            let pmodel = clean_display(pv.get("model"), "-");
+                            let hw = clean_display(pv.get("hardware"), "-");
+                            let ctx = domain::safe_integer(pv.get("context_max"))
+                                .map(format_context_compact)
+                                .unwrap_or_else(|| "-".to_owned());
+                            let tps = benchmarks
+                                .get(&pid)
+                                .filter(|b| b.tok_per_sec > 0.1)
+                                .map(|b| format!("{:.1} tok/s", b.tok_per_sec))
+                                .unwrap_or_default();
+                            let desc = if tps.is_empty() {
+                                format!("{pmodel} · {hw} · {ctx}")
+                            } else {
+                                format!("{pmodel} · {hw} · {ctx} · {tps}")
+                            };
+                            (pid, desc)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+            };
+            let build_status = |session: &ShellSession, fleet_cnt: usize| -> String {
+                let model = session.active_model_label();
+                let effort = session
+                    .config
+                    .get("llm")
+                    .and_then(|l| l.get("effort"))
+                    .and_then(Value::as_string)
+                    .and_then(|t| t.to_utf8().ok())
+                    .unwrap_or_else(|| "m".to_owned());
+                let ctx_max = domain::safe_integer(
+                    session.config.get("llm").and_then(|l| l.get("context_max")),
+                )
+                .map(format_context_compact)
+                .unwrap_or_else(|| "-".to_owned());
+                let ctx_used = domain::safe_integer(session.display.get("contextUsed"))
+                    .map(format_context_compact)
+                    .unwrap_or_else(|| "-".to_owned());
+                let steer_n = match session.steering_inbox.lock() {
+                    Ok(g) => g.len(),
+                    Err(p) => p.into_inner().len(),
+                };
+                let sess_s =
+                    format_elapsed_compact(session.session_started_at.elapsed().as_secs_f64());
+                let mut parts = vec![
+                    format!("idle │ {model} ({effort})"),
+                    format!("{ctx_used} / {ctx_max}"),
+                    session.verbosity.as_str().to_owned(),
+                    format!("sess {sess_s}"),
+                ];
+                if fleet_cnt > 0 {
+                    parts.push(format!("{fleet_cnt} fleet"));
+                }
+                if steer_n > 0 {
+                    parts.push(format!("S:{steer_n}"));
+                }
+                if !session.ask_queue.is_empty() {
+                    parts.push(format!("Q:{}", session.ask_queue.len()));
+                }
+                parts.push("/ commands · Tab".to_owned());
+                parts.join(" │ ")
+            };
+
+            let pastes_dir = session.session_storage_root().join("pastes");
+            let mut editor = LineEditor::new(
+                session.history.lines().to_vec(),
+                session.pending_secret.is_some(),
+            )
+            .with_cwd(&session.cwd)
+            .with_pastes_dir(&pastes_dir);
+            let mut pending_bytes = Vec::new();
+            let mut popup_sel = 0_usize;
+            let mut popup_dismissed = false;
+            let mut pending_dims: Option<(usize, usize)> = None;
             let mut pending_since = std::time::Instant::now();
+            let prompt_plain = if session.pending_secret.is_some() {
+                "Secret: "
+            } else {
+                "roster> "
+            };
+            let status_line = build_status(&session, fleet_popup_items.len());
+            let (dock_seq, mut prev_popup_rows) = render_bottom_dock_and_popup(
+                cols,
+                rows,
+                &status_line,
+                prompt_plain,
+                "",
+                0,
+                &[],
+                0,
+                0,
+                color,
+            );
+            let _ = stdout
+                .write_all(dock_seq.as_bytes())
+                .and_then(|()| stdout.flush());
+            session.tray_visible = true;
+
+            let mut received: Option<String> = None;
             loop {
                 let res = match win_stdin.rx.lock() {
                     Ok(g) => g.recv_timeout(std::time::Duration::from_millis(60)),
@@ -20722,22 +21242,200 @@ pub async fn start_repl(
                         .recv_timeout(std::time::Duration::from_millis(60)),
                 };
                 match res {
-                    Ok(Some(line)) => {
-                        received = Some(line);
-                        break;
+                    Ok(Some(chunk)) => {
+                        let cur_popup = if popup_dismissed || session.pending_secret.is_some() {
+                            Vec::new()
+                        } else {
+                            compute_slash_popup(&editor.text(), &fleet_popup_items)
+                        };
+                        let mut handled_popup_key = false;
+                        if !cur_popup.is_empty() {
+                            if chunk == b"\x1b[A" {
+                                popup_sel = if popup_sel == 0 {
+                                    cur_popup.len() - 1
+                                } else {
+                                    popup_sel - 1
+                                };
+                                handled_popup_key = true;
+                            } else if chunk == b"\x1b[B" {
+                                popup_sel = (popup_sel + 1) % cur_popup.len();
+                                handled_popup_key = true;
+                            } else if chunk == b"\x1b" {
+                                popup_dismissed = true;
+                                handled_popup_key = true;
+                            } else if chunk == b"\t" {
+                                let chosen = &cur_popup[popup_sel.min(cur_popup.len() - 1)];
+                                let next_txt = if chosen.has_subcommands {
+                                    format!("{} ", chosen.insert)
+                                } else {
+                                    chosen.insert.clone()
+                                };
+                                editor.set_text(&next_txt);
+                                popup_sel = 0;
+                                popup_dismissed = false;
+                                handled_popup_key = true;
+                            }
+                        }
+                        if handled_popup_key {
+                            let next_popup = if popup_dismissed || session.pending_secret.is_some()
+                            {
+                                Vec::new()
+                            } else {
+                                compute_slash_popup(&editor.text(), &fleet_popup_items)
+                            };
+                            if !next_popup.is_empty() {
+                                popup_sel = popup_sel.min(next_popup.len() - 1);
+                            } else {
+                                popup_sel = 0;
+                            }
+                            let st = build_status(&session, fleet_popup_items.len());
+                            let (seq, pr) = render_bottom_dock_and_popup(
+                                cols,
+                                rows,
+                                &st,
+                                prompt_plain,
+                                &editor.text(),
+                                editor.cursor(),
+                                &next_popup,
+                                popup_sel,
+                                prev_popup_rows,
+                                color,
+                            );
+                            prev_popup_rows = pr;
+                            let _ = stdout
+                                .write_all(seq.as_bytes())
+                                .and_then(|()| stdout.flush());
+                            continue;
+                        }
+                        match editor.feed_bytes(&mut pending_bytes, &chunk) {
+                            EditorStep::Continue { .. } => {
+                                popup_dismissed = false;
+                                let next_popup = if session.pending_secret.is_some() {
+                                    Vec::new()
+                                } else {
+                                    compute_slash_popup(&editor.text(), &fleet_popup_items)
+                                };
+                                popup_sel = 0;
+                                let st = build_status(&session, fleet_popup_items.len());
+                                let (seq, pr) = render_bottom_dock_and_popup(
+                                    cols,
+                                    rows,
+                                    &st,
+                                    prompt_plain,
+                                    &editor.text(),
+                                    editor.cursor(),
+                                    &next_popup,
+                                    popup_sel,
+                                    prev_popup_rows,
+                                    color,
+                                );
+                                prev_popup_rows = pr;
+                                let _ = stdout
+                                    .write_all(seq.as_bytes())
+                                    .and_then(|()| stdout.flush());
+                            }
+                            EditorStep::CancelLine => {
+                                popup_dismissed = false;
+                                popup_sel = 0;
+                                let st = build_status(&session, fleet_popup_items.len());
+                                let (seq, pr) = render_bottom_dock_and_popup(
+                                    cols,
+                                    rows,
+                                    &st,
+                                    prompt_plain,
+                                    "",
+                                    0,
+                                    &[],
+                                    0,
+                                    prev_popup_rows,
+                                    color,
+                                );
+                                prev_popup_rows = pr;
+                                let _ = stdout
+                                    .write_all(seq.as_bytes())
+                                    .and_then(|()| stdout.flush());
+                            }
+                            EditorStep::PasteClipboard => {
+                                received = Some("/paste".to_owned());
+                                break;
+                            }
+                            EditorStep::ClearScreen => {
+                                let refreshed = collect_banner_facts(
+                                    cwd,
+                                    installation,
+                                    environment,
+                                    &session.config,
+                                );
+                                let b = format_banner(&refreshed, color);
+                                let _ = stdout
+                                    .write_all(format!("\x1b[3J\x1b[H\x1b[J{b}").as_bytes())
+                                    .and_then(|()| stdout.flush());
+                                let st = build_status(&session, fleet_popup_items.len());
+                                let (seq, pr) = render_bottom_dock_and_popup(
+                                    cols,
+                                    rows,
+                                    &st,
+                                    prompt_plain,
+                                    &editor.text(),
+                                    editor.cursor(),
+                                    &[],
+                                    0,
+                                    0,
+                                    color,
+                                );
+                                prev_popup_rows = pr;
+                                let _ = stdout
+                                    .write_all(seq.as_bytes())
+                                    .and_then(|()| stdout.flush());
+                            }
+                            EditorStep::Submit(mut line) => {
+                                if !cur_popup.is_empty()
+                                    && line.starts_with('/')
+                                    && !line.contains(' ')
+                                    && line != "/"
+                                    && !cur_popup.iter().any(|p| p.insert == line)
+                                {
+                                    line = cur_popup[popup_sel.min(cur_popup.len() - 1)]
+                                        .insert
+                                        .clone();
+                                }
+                                let dock_top = rows.saturating_sub(3);
+                                let clear_top = dock_top.saturating_sub(prev_popup_rows);
+                                let mut clear_seq = String::from("\x1b[?25l");
+                                for r in clear_top..=rows {
+                                    clear_seq.push_str(&format!("\x1b[{r};1H\x1b[2K"));
+                                }
+                                let echo_row = output_cursor_row.min(rows.saturating_sub(4).max(1));
+                                let echo_line = if session.pending_secret.is_some() {
+                                    "Secret: ********".to_owned()
+                                } else {
+                                    format!("{}{line}", ansi_paint("roster> ", "label", color))
+                                };
+                                clear_seq.push_str(&format!(
+                                    "\x1b[{echo_row};1H\x1b[2K{echo_line}\r\n\x1b[?25h"
+                                ));
+                                let _ = stdout
+                                    .write_all(clear_seq.as_bytes())
+                                    .and_then(|()| stdout.flush());
+                                received = Some(line);
+                                break;
+                            }
+                            EditorStep::Eof => break,
+                        }
                     }
                     Ok(None) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                        let cur_cols = terminal_columns();
-                        if cur_cols != cols {
-                            if pending_cols != Some(cur_cols) {
-                                pending_cols = Some(cur_cols);
+                        let cur_dims = terminal_dimensions();
+                        if cur_dims != (cols, rows) {
+                            if pending_dims != Some(cur_dims) {
+                                pending_dims = Some(cur_dims);
                                 pending_since = std::time::Instant::now();
                             } else if pending_since.elapsed()
-                                >= std::time::Duration::from_millis(160)
-                                && session.tray_visible
+                                >= std::time::Duration::from_millis(140)
                             {
-                                pending_cols = None;
+                                pending_dims = None;
+                                cols = cur_dims.0;
+                                rows = cur_dims.1;
                                 if session.turn_count == 0 {
                                     let refreshed = collect_banner_facts(
                                         cwd,
@@ -20750,42 +21448,41 @@ pub async fn start_repl(
                                         .write_all(format!("\x1b[3J\x1b[H\x1b[J{b}").as_bytes())
                                         .and_then(|()| stdout.flush());
                                 } else {
-                                    let h = winapi_util::HandleRef::stdout();
-                                    let clear_seq = if let Ok(info) =
-                                        winapi_util::console::screen_buffer_info(&h)
-                                    {
-                                        let cur_y = info.cursor_position().1;
-                                        let vp_top = info.window_rect().top;
-                                        if let Some(sy) = tray_start_y
-                                            && cur_cols >= cols
-                                            && sy >= vp_top
-                                        {
-                                            let row = (sy - vp_top + 1).max(1);
-                                            format!("\x1b[{row};1H\x1b[J")
-                                        } else if let Some(sy) = tray_start_y
-                                            && cur_y > sy
-                                        {
-                                            format!("\x1b[{}A\r\x1b[J", cur_y - sy)
-                                        } else {
-                                            format!("\x1b[{}A\r\x1b[J", session.bar_lines.max(3))
-                                        }
-                                    } else {
-                                        format!("\x1b[{}A\r\x1b[J", session.bar_lines.max(3))
-                                    };
+                                    let mut clr = String::new();
+                                    let old_clear_top = rows.saturating_sub(3 + prev_popup_rows);
+                                    for r in old_clear_top..=rows {
+                                        clr.push_str(&format!("\x1b[{r};1H\x1b[2K"));
+                                    }
                                     let _ = stdout
-                                        .write_all(clear_seq.as_bytes())
+                                        .write_all(clr.as_bytes())
                                         .and_then(|()| stdout.flush());
                                 }
-                                cols = cur_cols;
-                                session.tray_visible = false;
-                                let h = winapi_util::HandleRef::stdout();
-                                tray_start_y = winapi_util::console::screen_buffer_info(&h)
-                                    .ok()
-                                    .map(|info| info.cursor_position().1);
-                                draw_tray(&mut session, &mut stdout, &mut current_prompt, cols)?;
+                                let next_popup =
+                                    if popup_dismissed || session.pending_secret.is_some() {
+                                        Vec::new()
+                                    } else {
+                                        compute_slash_popup(&editor.text(), &fleet_popup_items)
+                                    };
+                                let st = build_status(&session, fleet_popup_items.len());
+                                let (seq, pr) = render_bottom_dock_and_popup(
+                                    cols,
+                                    rows,
+                                    &st,
+                                    prompt_plain,
+                                    &editor.text(),
+                                    editor.cursor(),
+                                    &next_popup,
+                                    popup_sel,
+                                    0,
+                                    color,
+                                );
+                                prev_popup_rows = pr;
+                                let _ = stdout
+                                    .write_all(seq.as_bytes())
+                                    .and_then(|()| stdout.flush());
                             }
                         } else {
-                            pending_cols = None;
+                            pending_dims = None;
                         }
                     }
                 }
@@ -20893,7 +21590,7 @@ pub async fn start_repl(
                     &prompt_str,
                     &[],
                     true,
-                    cols,
+                    terminal_columns(),
                     &session.cwd,
                     None,
                 )?
@@ -22611,6 +23308,48 @@ mod tests {
                 usize::from(cols >= 78)
             );
         }
+
+        let fleet_sample = vec![
+            (
+                "rtx-3090-qwen4".to_owned(),
+                "qwen4-35b-a3b · rtx-3090-24gb · 65k · 30.6 tok/s".to_owned(),
+            ),
+            (
+                "spark-dsv41".to_owned(),
+                "DeepSeek-V4.1-Flash-1214 · dgx-spark-4n · 1.0m · 25.1 tok/s".to_owned(),
+            ),
+        ];
+        let root_pop = compute_slash_popup("/", &fleet_sample);
+        assert_eq!(root_pop.len(), 8);
+        assert_eq!(root_pop[0].label, "/model");
+        assert!(root_pop[0].has_subcommands);
+        let model_sub = compute_slash_popup("/model ", &fleet_sample);
+        assert!(
+            model_sub
+                .iter()
+                .any(|i| i.insert == "/model rtx-3090-qwen4")
+        );
+        assert!(model_sub.iter().any(|i| i.insert == "/model spark-dsv41"));
+        assert!(model_sub.iter().any(|i| i.insert == "/model auto"));
+        let verb_sub = compute_slash_popup("/verbosity v", &fleet_sample);
+        assert_eq!(verb_sub.len(), 1);
+        assert_eq!(verb_sub[0].insert, "/verbosity verbose");
+        let (dock, pr) = render_bottom_dock_and_popup(
+            120,
+            30,
+            "idle │ qwen4-35b-a3b (m) │ - / 65.5k │ normal",
+            "roster> ",
+            "/",
+            1,
+            &root_pop,
+            0,
+            0,
+            false,
+        );
+        assert_eq!(pr, root_pop.len() + 2);
+        assert!(dock.contains("\x1b[27;1H"));
+        assert!(dock.contains("\x1b[30;1H"));
+        assert!(dock.contains("▸ /model"));
 
         let sample_fleet = crate::fleet::validate(&Value::object(vec![(
             "profiles",
