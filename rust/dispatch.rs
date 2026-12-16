@@ -20,6 +20,8 @@ pub struct DispatchOptions {
     pub plan_path: Option<PathBuf>,
     pub issues: Vec<u64>,
     pub max_parallel: usize,
+    pub max_retries: usize,
+    pub board_state_path: Option<PathBuf>,
     pub publish: bool,
     pub dry_run: bool,
     pub json: bool,
@@ -35,6 +37,8 @@ impl Default for DispatchOptions {
             plan_path: None,
             issues: Vec::new(),
             max_parallel: 4,
+            max_retries: 1,
+            board_state_path: None,
             publish: false,
             dry_run: false,
             json: false,
@@ -78,8 +82,10 @@ pub struct TaskOutcome {
     pub pr_url: Option<String>,
     pub ai_run: Option<String>,
     pub error: Option<String>,
+    pub attempts: u8,
     pub failover_used: bool,
     pub board_column: BoardColumn,
+    pub board_transitions: Vec<String>,
 }
 
 impl TaskOutcome {
@@ -119,8 +125,18 @@ impl TaskOutcome {
                 "error",
                 self.error.as_deref().map_or(Value::Null, Value::string),
             ),
+            ("attempts", Value::Number(f64::from(self.attempts))),
             ("failover_used", Value::Boolean(self.failover_used)),
             ("board_column", Value::string(self.board_column.as_str())),
+            (
+                "board_transitions",
+                Value::Array(
+                    self.board_transitions
+                        .iter()
+                        .map(|s| Value::string(s))
+                        .collect(),
+                ),
+            ),
         ])
     }
 }
@@ -791,8 +807,12 @@ pub async fn run_dispatch(
                         error: Some(format!(
                             "Blocked because prerequisite '{dep}' did not verify"
                         )),
+                        attempts: 0,
                         failover_used: false,
                         board_column: BoardColumn::Blocked,
+                        board_transitions: vec![format!(
+                            "0.0s: Blocked (prerequisite '{dep}' failed)"
+                        )],
                     });
                 }
             }
@@ -853,8 +873,10 @@ pub async fn run_dispatch(
                     pr_url: None,
                     ai_run: None,
                     error: None,
+                    attempts: 0,
                     failover_used: false,
                     board_column: BoardColumn::Ready,
+                    board_transitions: vec!["0.0s: Ready (dry-run)".to_owned()],
                 });
                 continue;
             }
@@ -883,8 +905,18 @@ pub async fn run_dispatch(
                 let mut failover_used = false;
                 let mut last_outcome: Option<TaskOutcome> = None;
                 let mut tried_profiles = BTreeSet::new();
+                let mut transitions = Vec::new();
+                if !task.depends_on.is_empty() {
+                    transitions.push("0.0s: Blocked".to_owned());
+                }
+                transitions.push(format!(
+                    "{:.1}s: Ready (unblocked)",
+                    wall_start.elapsed().as_secs_f64()
+                ));
+                let max_attempts = opts.max_retries.min(3) + 1;
+                let mut attempts_run = 0_u8;
 
-                for attempt_idx in 0..2 {
+                for attempt_idx in 0..max_attempts {
                     if attempt_idx > 0 {
                         failover_used = true;
                     }
@@ -915,11 +947,29 @@ pub async fn run_dispatch(
                             }
                         }
                     }
+                    if picked.is_none()
+                        && let Some(cand) = candidates.first()
+                        && let Some(psem) = sems.get(&cand.id)
+                    {
+                        let permit = Arc::clone(psem)
+                            .acquire_owned()
+                            .await
+                            .map_err(|_| Error::new("Error", "Profile semaphore closed"))?;
+                        picked = Some((cand.clone(), permit));
+                    }
                     let Some((prof, _prof_permit)) = picked else {
                         break;
                     };
+                    attempts_run = attempts_run.saturating_add(1);
                     tried_profiles.insert(prof.id.clone());
                     let started_offset_ms = wall_start.elapsed().as_millis() as u64;
+                    transitions.push(format!(
+                        "{:.1}s: In Progress (attempt {} on {} [{}])",
+                        started_offset_ms as f64 / 1000.0,
+                        attempts_run,
+                        prof.id,
+                        prof.model
+                    ));
                     let started = Instant::now();
                     let mut exit_code = 1_i32;
                     let mut combined = String::new();
@@ -1045,8 +1095,25 @@ pub async fn run_dispatch(
                             Err(e) => err_msg = Some(e.message),
                         }
                     }
-                    let endpoint_failed = combined.contains("The LLM request failed")
-                        || combined.contains("connection refused");
+                    let final_col = if verified {
+                        if opts.publish || opts.integrate_origin {
+                            BoardColumn::InReview
+                        } else {
+                            BoardColumn::Done
+                        }
+                    } else {
+                        BoardColumn::InProgress
+                    };
+                    transitions.push(format!(
+                        "{:.1}s: {} ({})",
+                        finished_offset_ms as f64 / 1000.0,
+                        final_col.as_str(),
+                        if verified {
+                            "verified".to_owned()
+                        } else {
+                            format!("attempt {attempts_run} failed, reviewer={reviewer}")
+                        }
+                    ));
                     let outcome = TaskOutcome {
                         id: task.id.clone(),
                         title: task.title.clone(),
@@ -1068,19 +1135,13 @@ pub async fn run_dispatch(
                         pr_url,
                         ai_run,
                         error: err_msg,
+                        attempts: attempts_run,
                         failover_used,
-                        board_column: if verified {
-                            if opts.publish || opts.integrate_origin {
-                                BoardColumn::InReview
-                            } else {
-                                BoardColumn::Done
-                            }
-                        } else {
-                            BoardColumn::InProgress
-                        },
+                        board_column: final_col,
+                        board_transitions: transitions.clone(),
                     };
                     last_outcome = Some(outcome.clone());
-                    if verified || !endpoint_failed {
+                    if verified {
                         break;
                     }
                 }
@@ -1118,7 +1179,7 @@ pub async fn run_dispatch(
         .count();
     let failed = outcomes.iter().filter(|o| o.status == "failed").count();
 
-    Ok(DispatchReport {
+    let report = DispatchReport {
         epic_title: plan.epic_title.clone(),
         total: plan.tasks.len(),
         verified,
@@ -1129,7 +1190,11 @@ pub async fn run_dispatch(
         healthy_profiles: healthy_names,
         excluded_down_profiles: excluded_down,
         outcomes,
-    })
+    };
+    if let Some(ref board_path) = options.board_state_path {
+        let _ = fs::write(board_path, format!("{}\n", report.to_value().pretty()));
+    }
+    Ok(report)
 }
 
 #[cfg(test)]

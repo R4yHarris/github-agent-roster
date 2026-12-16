@@ -2992,18 +2992,28 @@ pub fn build_parallel_fleet_plan(
     for (idx, ask, heavy, est_tokens) in indexed_work {
         let best_slot = (0..slots.len())
             .min_by(|&a, &b| {
-                let pen_a = if heavy && slots[a].2 < 200_000 {
-                    120.0
+                let ctx_pen_a = if heavy && slots[a].2 < 200_000 {
+                    180.0
                 } else {
                     0.0
                 };
-                let pen_b = if heavy && slots[b].2 < 200_000 {
-                    120.0
+                let ctx_pen_b = if heavy && slots[b].2 < 200_000 {
+                    180.0
                 } else {
                     0.0
                 };
-                let finish_a = slot_loads[a] + (est_tokens / slots[a].3) + pen_a;
-                let finish_b = slot_loads[b] + (est_tokens / slots[b].3) + pen_b;
+                let qual_pen_a = if slots[a].1.to_ascii_lowercase().contains("nemotron") {
+                    300.0
+                } else {
+                    0.0
+                };
+                let qual_pen_b = if slots[b].1.to_ascii_lowercase().contains("nemotron") {
+                    300.0
+                } else {
+                    0.0
+                };
+                let finish_a = slot_loads[a] + (est_tokens / slots[a].3) + ctx_pen_a + qual_pen_a;
+                let finish_b = slot_loads[b] + (est_tokens / slots[b].3) + ctx_pen_b + qual_pen_b;
                 finish_a.total_cmp(&finish_b)
             })
             .unwrap_or(0);

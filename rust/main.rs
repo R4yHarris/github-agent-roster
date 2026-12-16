@@ -845,6 +845,22 @@ fn run(args: &[String]) -> Result<Output, Error> {
                         })?;
                         i += 2;
                     }
+                    "--max-retries" => {
+                        let Some(val) = flags.get(i + 1) else {
+                            return Err(Error::type_error("Use --max-retries N (0..=3)"));
+                        };
+                        opts.max_retries = val.parse::<usize>().map_err(|_| {
+                            Error::type_error("--max-retries must be an integer 0..=3")
+                        })?;
+                        i += 2;
+                    }
+                    "--board-state" => {
+                        let Some(val) = flags.get(i + 1) else {
+                            return Err(Error::type_error("Use --board-state PATH"));
+                        };
+                        opts.board_state_path = Some(PathBuf::from(val));
+                        i += 2;
+                    }
                     "--base" => {
                         let Some(val) = flags.get(i + 1) else {
                             return Err(Error::type_error("Use --base REF"));

@@ -38,7 +38,7 @@ pub const HELP: &str = "Usage:
   roster bench
   roster insight [--probe|--bench|--plan [--probe]|--json|--route DIFF FILES]
   roster decompose --epic-file PATH|--ask \"TEXT\" [--llm] [--epic-issue N] [--repo OWNER/REPO] [--project OWNER/N] [--sync-github] [--out PATH] [--json]
-  roster dispatch --plan PATH [--max-parallel N] [--base REF] [--no-fetch] [--integrate-origin] [--publish] [--dry-run] [--json]
+  roster dispatch --plan PATH [--max-parallel N] [--max-retries N] [--board-state PATH] [--base REF] [--no-fetch] [--integrate-origin] [--publish] [--dry-run] [--json]
   roster status --issue N [--offline] [--json]
   roster stats [--delivery] [--json] [--ref REVISION_OR_RANGE] [--evals PATH]
   roster learn --recurring
@@ -357,7 +357,7 @@ pub fn subcommand_help(name: &str) -> Option<&'static str> {
             "Usage:\n  roster decompose --epic-file PATH|--ask \"TEXT\" [--llm] [--epic-issue N] [--repo OWNER/REPO] [--project OWNER/N] [--sync-github] [--out PATH] [--json]\n\nDecomposes a structured or free-form (--llm) Epic specification into a validated acyclic DAG of disjoint sub-tasks and optionally syncs child issues to a GitHub Projects v2 board.\n",
         ),
         "dispatch" => Some(
-            "Usage:\n  roster dispatch --plan PATH [--max-parallel N] [--base REF] [--no-fetch] [--integrate-origin] [--publish] [--dry-run] [--json]\n\nExecutes a validated sub-task DAG across 1-to-N live healthy hardware/LLM fleet endpoints in parallel isolated worktrees with dependency gating, failover, and optional verified PR publication.\n",
+            "Usage:\n  roster dispatch --plan PATH [--max-parallel N] [--max-retries N] [--board-state PATH] [--base REF] [--no-fetch] [--integrate-origin] [--publish] [--dry-run] [--json]\n\nExecutes a validated sub-task DAG across 1-to-N live healthy hardware/LLM fleet endpoints in parallel isolated worktrees with dependency gating, cross-profile auto-retry, board lifecycle tracking, and optional verified PR publication.\n",
         ),
         "clean" => Some(
             "Usage:\n  roster clean [--target issue|repo|machine-history|curated-memory] [--issue N] [--store DIR] [--scope SCOPE] [--state-root PATH] [--exclude NAME]... [--execute --yes]\n\nDry-runs cleanup by default; pass --execute --yes to delete selected state.\n",
