@@ -1014,14 +1014,20 @@ impl LiveActivityIndicator {
                     };
                     let turn_s = format_elapsed_compact(turn_started.elapsed().as_secs_f64());
                     let sess_s = format_elapsed_compact(session_started.elapsed().as_secs_f64());
+                    let cols = terminal_columns();
+                    let plain = format!(
+                        "{frame} Working [{cur_state}] · turn {turn_s} · session {sess_s} · {model_c} ({v_label})"
+                    );
+                    let max_chars = cols.saturating_sub(2).max(20);
+                    let clipped: String = plain.chars().take(max_chars).collect();
                     let line = if color {
-                        format!(
-                            "\r\x1b[2K\x1b[36m{frame}\x1b[0m \x1b[1mWorking\x1b[0m [\x1b[33m{cur_state}\x1b[0m] · turn {turn_s} · session {sess_s} · \x1b[90m{model_c} ({v_label})\x1b[0m"
-                        )
+                        if let Some(rest) = clipped.strip_prefix(frame) {
+                            format!("\r\x1b[2K\x1b[36m{frame}\x1b[0m{rest}")
+                        } else {
+                            format!("\r\x1b[2K{clipped}")
+                        }
                     } else {
-                        format!(
-                            "\rWorking [{cur_state}] · turn {turn_s} · session {sess_s} · {model_c} ({v_label})"
-                        )
+                        format!("\r{clipped}")
                     };
                     let mut out = std::io::stdout();
                     let _ = out.write_all(line.as_bytes());
@@ -9044,22 +9050,65 @@ impl ShellSession {
         let _ = domain::put(&mut self.display, "startedAt", Value::Number(now_ms));
         self.last_ask_text = Some(text.to_owned());
 
+        let model_label = self.active_model_label();
+        let next_turn = self.turn_count + 1;
+        let mut indicator = LiveActivityIndicator::start(
+            self.live_output,
+            self.verbosity,
+            self.color,
+            model_label.clone(),
+            self.session_started_at,
+            next_turn,
+            "scanning drives & repositories",
+        );
+        indicator.log_event(
+            Verbosity::Normal,
+            "Workspace",
+            "Discovering drives and repositories across workspace",
+        );
+
         let drives = discover_drives(&self.cwd, &self.environment);
         let repos = discover_repositories(&self.cwd, &self.environment);
         let matched = match_target_repositories(text, &repos, &self.cwd);
+        indicator.log_event(
+            Verbosity::Verbose,
+            "Discovered",
+            &format!(
+                "{} drive(s), {} repository(s), {} matched",
+                drives.len(),
+                repos.len(),
+                matched.len()
+            ),
+        );
         let is_deep_audit = regex_lite::Regex::new(
-            r"(?i)\b(?:complian\w*|audit|security|sdlc|quality|analysis|analy[sz]e|gaps?|assess\w*|dig\s+into)\b",
+            r"(?i)\b(?:complian\w*|audit|security|sdlc|quality|analysis|analy[sz]e|gaps?|assess\w*|dig\s+into|architecture|frameworks?|evaluate)\b",
         )
         .map_err(|e| Error::new("Error", e.to_string()))?
         .is_match(text);
 
-        let wants_file = regex_lite::Regex::new(
-            r"(?i)\b(?:markdown|\.md\b|file|report|place\s+it|save\s+it|write\s+it|make\s+me\s+a)\b",
+        let wants_chat_output_only = regex_lite::Regex::new(
+            r"(?i)\b(?:output(?:ted)?\s+(?:it\s+)?here|print\s+(?:it\s+)?out\s+here|in\s+the\s+chat|here\s+in\s+(?:the\s+)?chat|in\s+the\s+terminal)\b",
         )
         .map_err(|e| Error::new("Error", e.to_string()))?
         .is_match(text);
+        let wants_explicit_save = regex_lite::Regex::new(
+            r"(?i)\b(?:\.md\b|\.html\b|place\s+it|save\s+it|write\s+it|make\s+me\s+a\s+.*file|create\s+a\s+.*file)\b",
+        )
+        .map_err(|e| Error::new("Error", e.to_string()))?
+        .is_match(text);
+        let wants_file = if wants_chat_output_only && !wants_explicit_save {
+            false
+        } else {
+            regex_lite::Regex::new(
+                r"(?i)\b(?:markdown|\.md\b|file|report|place\s+it|save\s+it|write\s+it|make\s+me\s+a)\b",
+            )
+            .map_err(|e| Error::new("Error", e.to_string()))?
+            .is_match(text)
+        };
 
         if (!matched.is_empty() || is_deep_audit) && wants_file {
+            indicator.stop_spinner();
+            drop(indicator);
             let default_report_name = if let Some(first) = matched.first() {
                 let stem = first
                     .name
@@ -9077,6 +9126,12 @@ impl ShellSession {
         }
 
         if wants_file {
+            indicator.set_state(&format!("thinking · summarizing with {model_label}"));
+            indicator.log_event(
+                Verbosity::Normal,
+                "Thinking",
+                &format!("Generating markdown summary with {model_label}"),
+            );
             let llm_summary = self
                 .try_summarize_inventory_with_llm(text, &drives, &repos)
                 .await;
@@ -9093,6 +9148,18 @@ impl ShellSession {
             }
             fs::write(&target_path, report_md.as_bytes())
                 .map_err(|e| Error::new("Error", format!("{}: {e}", target_path.display())))?;
+            let elapsed_ms = indicator.turn_started.elapsed().as_millis() as u64;
+            self.record_turn_telemetry(TurnTelemetry {
+                turn_no: 0,
+                prompt: text.to_owned(),
+                model: model_label.clone(),
+                duration_ms: elapsed_ms,
+                tool_calls: 2,
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                status: "finished".to_owned(),
+            });
+            let footer = indicator.finish_footer(2, 0, 0);
             let mut out = format!(
                 "Wrote markdown report: {}\nDrives discovered: {} | Git repositories/worktrees discovered: {}\n\n{}",
                 target_path.display(),
@@ -9103,11 +9170,150 @@ impl ShellSession {
             if !out.ends_with('\n') {
                 out.push('\n');
             }
-            let _ = domain::put(&mut self.display, "state", Value::string("passed"));
+            out.push_str(&footer);
+            let _ = domain::put(&mut self.display, "state", Value::string("idle"));
             let _ = domain::put(&mut self.display, "review", Value::string("pass"));
             return self.redact_text(&out);
         }
 
+        if !matched.is_empty() && is_deep_audit {
+            let names = matched
+                .iter()
+                .take(4)
+                .map(|r| r.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            indicator.set_state(&format!("auditing {names}"));
+            indicator.log_event(
+                Verbosity::Normal,
+                "Audit",
+                &format!("Inspecting {names} manifests, source tree, and CI workflows"),
+            );
+            let deep_evidence = deep_inspect_repositories(
+                &matched,
+                &self.environment,
+                self.api_key_env().as_deref(),
+            );
+            indicator.set_state(&format!("thinking · synthesizing analysis ({model_label})"));
+            indicator.log_event(
+                Verbosity::Normal,
+                "Thinking",
+                &format!("Synthesizing architecture & framework analysis with {model_label}"),
+            );
+            let mut llm_answer = None;
+            if let Some(llm) = self.config.get("llm")
+                && llm.get("base_url").is_some_and(domain::truthy)
+                && llm.get("model").is_some_and(domain::truthy)
+            {
+                let mut chat_cfg = self.config.clone();
+                let mut chat_llm = llm.clone();
+                let _ = domain::put(&mut chat_llm, "max_tokens", Value::Number(4096.0));
+                let _ = domain::put(&mut chat_llm, "effort", Value::string("none"));
+                let _ = domain::put(&mut chat_llm, "thinking", Value::Boolean(false));
+                let _ = domain::put(&mut chat_cfg, "llm", chat_llm);
+                let admission = crate::llm::admission::Admission::default();
+                if let Ok(Some(mut chat)) = crate::llm::builtin::BuiltinChat::new(
+                    &chat_cfg,
+                    &admission,
+                    crate::llm::builtin::Options {
+                        retry_length: true,
+                        stream: false,
+                    },
+                ) && let Ok(mut transport) = crate::llm::http::HttpTransport::new()
+                {
+                    let creds = self.llm_credentials();
+                    let mut obs = crate::llm::control::NoObserver;
+                    let req = Value::object(vec![(
+                        "messages",
+                        Value::Array(vec![
+                            Value::object(vec![
+                                ("role", Value::string("system")),
+                                (
+                                    "content",
+                                    Value::string(
+                                        "You are a principal software architect. Produce a clear, factual Markdown analysis grounded strictly in the provided repository inspection evidence.",
+                                    ),
+                                ),
+                            ]),
+                            Value::object(vec![
+                                ("role", Value::string("user")),
+                                (
+                                    "content",
+                                    Value::string(&format!(
+                                        "User request: {text}\n\nRepository inspection evidence:\n{deep_evidence}"
+                                    )),
+                                ),
+                            ]),
+                        ]),
+                    )]);
+                    if let Ok(Ok(res)) = tokio::time::timeout(
+                        std::time::Duration::from_secs(180),
+                        chat.complete(
+                            &req,
+                            &mut transport,
+                            &mut obs,
+                            &creds,
+                            crate::llm::openai::CallOptions {
+                                signal: None,
+                                parent: None,
+                                retry_command: None,
+                            },
+                        ),
+                    )
+                    .await
+                    {
+                        if let Some(usage) = res.usage {
+                            if let Some(pt) = domain::safe_integer(usage.get("prompt_tokens")) {
+                                let _ = domain::put(
+                                    &mut self.display,
+                                    "contextUsed",
+                                    Value::Number(pt as f64),
+                                );
+                            }
+                            if let Some(ct) = domain::safe_integer(usage.get("completion_tokens")) {
+                                let _ = domain::put(
+                                    &mut self.display,
+                                    "outputTokens",
+                                    Value::Number(ct as f64),
+                                );
+                            }
+                        }
+                        llm_answer = res
+                            .message
+                            .get("content")
+                            .and_then(Value::as_string)
+                            .and_then(|t| t.to_utf8().ok())
+                            .map(|s| s.trim().to_owned())
+                            .filter(|s| !s.is_empty());
+                    }
+                }
+            }
+            let elapsed_ms = indicator.turn_started.elapsed().as_millis() as u64;
+            let in_tok = domain::safe_integer(self.display.get("contextUsed")).unwrap_or(0);
+            let out_tok = domain::safe_integer(self.display.get("outputTokens")).unwrap_or(0);
+            self.record_turn_telemetry(TurnTelemetry {
+                turn_no: 0,
+                prompt: text.to_owned(),
+                model: model_label.clone(),
+                duration_ms: elapsed_ms,
+                tool_calls: 2,
+                prompt_tokens: in_tok,
+                completion_tokens: out_tok,
+                status: "finished".to_owned(),
+            });
+            let footer = indicator.finish_footer(2, in_tok, out_tok);
+            let body = llm_answer.unwrap_or(deep_evidence);
+            let _ = domain::put(&mut self.display, "state", Value::string("idle"));
+            let _ = domain::put(&mut self.display, "review", Value::string("pass"));
+            return self.redact_text(&format!("{body}\n{footer}"));
+        }
+
+        indicator.set_state(&format!("thinking · answering with {model_label}"));
+        indicator.log_event(
+            Verbosity::Normal,
+            "Thinking",
+            &format!("Answering workspace query with {model_label}"),
+        );
         let answer = match self
             .answer_workspace_query_with_llm(text, &drives, &repos)
             .await
@@ -9115,11 +9321,24 @@ impl ShellSession {
             Some(llm_ans) => llm_ans,
             None => render_targeted_workspace_answer(text, &self.cwd, &drives, &repos),
         };
+        let elapsed_ms = indicator.turn_started.elapsed().as_millis() as u64;
+        self.record_turn_telemetry(TurnTelemetry {
+            turn_no: 0,
+            prompt: text.to_owned(),
+            model: model_label.clone(),
+            duration_ms: elapsed_ms,
+            tool_calls: 1,
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            status: "finished".to_owned(),
+        });
+        let footer = indicator.finish_footer(1, 0, 0);
         let mut out = answer;
         if !out.ends_with('\n') {
             out.push('\n');
         }
-        let _ = domain::put(&mut self.display, "state", Value::string("passed"));
+        out.push_str(&footer);
+        let _ = domain::put(&mut self.display, "state", Value::string("idle"));
         let _ = domain::put(&mut self.display, "review", Value::string("pass"));
         self.redact_text(&out)
     }
@@ -11973,6 +12192,22 @@ impl ShellSession {
         let _ = domain::put(&mut self.display, "state", Value::string("drafting"));
         let _ = domain::put(&mut self.display, "startedAt", Value::Number(now_ms));
 
+        let model_label = self.active_model_label();
+        let mut file_indicator = LiveActivityIndicator::start(
+            self.live_output,
+            self.verbosity,
+            self.color,
+            model_label.clone(),
+            self.session_started_at,
+            self.turn_count + 1,
+            "inspecting workspace & repositories",
+        );
+        file_indicator.log_event(
+            Verbosity::Normal,
+            "Workspace",
+            "Discovering repositories and collecting evidence for report",
+        );
+
         let mut target_path = resolve_inventory_target_path(text, &self.cwd, &self.environment);
         if let Some(sf) = suggested_file.filter(|s| !s.is_empty() && !s.contains("..")) {
             if target_path.file_name().and_then(|n| n.to_str())
@@ -12035,6 +12270,18 @@ impl ShellSession {
             }
         }
         let deep_evidence = if !matched_repos.is_empty() {
+            let names = matched_repos
+                .iter()
+                .take(4)
+                .map(|r| r.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            file_indicator.set_state(&format!("auditing {names}"));
+            file_indicator.log_event(
+                Verbosity::Normal,
+                "Audit",
+                &format!("Deep-inspecting {names} manifests, code, and workflows"),
+            );
             deep_inspect_repositories(
                 &matched_repos,
                 &self.environment,
@@ -12049,6 +12296,12 @@ impl ShellSession {
             if llm.get("base_url").is_some_and(domain::truthy)
                 && llm.get("model").is_some_and(domain::truthy)
             {
+                file_indicator.set_state(&format!("thinking · generating report ({model_label})"));
+                file_indicator.log_event(
+                    Verbosity::Normal,
+                    "Thinking",
+                    &format!("Synthesizing report with {model_label}"),
+                );
                 let mut chat_cfg = self.config.clone();
                 let mut chat_llm = llm.clone();
                 let _ = domain::put(&mut chat_llm, "max_tokens", Value::Number(8192.0));
@@ -12274,8 +12527,23 @@ impl ShellSession {
         }
         fs::write(&target_path, final_content.as_bytes())
             .map_err(|e| Error::new("Error", format!("{}: {e}", target_path.display())))?;
-        let _ = domain::put(&mut self.display, "state", Value::string("passed"));
+        let elapsed_ms = file_indicator.turn_started.elapsed().as_millis() as u64;
+        let in_tok = domain::safe_integer(self.display.get("contextUsed")).unwrap_or(0);
+        let out_tok = domain::safe_integer(self.display.get("outputTokens")).unwrap_or(0);
+        self.record_turn_telemetry(TurnTelemetry {
+            turn_no: 0,
+            prompt: text.to_owned(),
+            model: model_label,
+            duration_ms: elapsed_ms,
+            tool_calls: 2,
+            prompt_tokens: in_tok,
+            completion_tokens: out_tok,
+            status: "finished".to_owned(),
+        });
+        let footer = file_indicator.finish_footer(2, in_tok, out_tok);
+        let _ = domain::put(&mut self.display, "state", Value::string("idle"));
         let _ = domain::put(&mut self.display, "review", Value::string("pass"));
+        let _ = footer;
         self.redact_text(&format!(
             "Translated natural language -> Direct workspace file delivery\nWrote file: {}\n\n{}",
             target_path.display(),
@@ -18701,7 +18969,50 @@ fn auto_discover_question_files(root: &Path, question: &str) -> Vec<String> {
     selected
 }
 
+fn enable_windows_vt_mode() {
+    #[cfg(windows)]
+    {
+        let h = winapi_util::HandleRef::stdout();
+        if let Ok(mode) = winapi_util::console::mode(&h) {
+            let _ = winapi_util::console::set_mode(&h, mode | 0x0004);
+        }
+    }
+}
+
 fn terminal_columns() -> usize {
+    #[cfg(windows)]
+    {
+        let h = winapi_util::HandleRef::stdout();
+        if let Ok(info) = winapi_util::console::screen_buffer_info(&h) {
+            let rect = info.window_rect();
+            let width = i32::from(rect.right) - i32::from(rect.left) + 1;
+            if width >= 20 {
+                return width as usize;
+            }
+            let buf_w = info.size().0;
+            if buf_w >= 20 {
+                return buf_w as usize;
+            }
+        }
+    }
+    #[cfg(unix)]
+    {
+        if let Ok(out) = StdCommand::new("stty")
+            .arg("size")
+            .stdin(
+                std::fs::File::open("/dev/tty")
+                    .map_or_else(|_| std::process::Stdio::null(), std::process::Stdio::from),
+            )
+            .output()
+            && out.status.success()
+            && let Ok(txt) = String::from_utf8(out.stdout)
+            && let Some(cols_str) = txt.split_whitespace().nth(1)
+            && let Ok(c) = cols_str.parse::<usize>()
+            && c >= 20
+        {
+            return c;
+        }
+    }
     std::env::var("COLUMNS")
         .ok()
         .and_then(|s| s.parse::<usize>().ok())
@@ -20169,6 +20480,7 @@ pub async fn start_repl(
     environment: &Value,
     debug_enabled: bool,
 ) -> Result<u8, Error> {
+    enable_windows_vt_mode();
     let mut session = ShellSession::new(cwd, installation, environment, debug_enabled)?;
     let color = std::env::var_os("NO_COLOR").is_none();
     session.live_output = true;
