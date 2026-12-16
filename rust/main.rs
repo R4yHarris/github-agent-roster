@@ -1047,8 +1047,14 @@ fn run(args: &[String]) -> Result<Output, Error> {
                             executed += 1;
                             verified += 1;
                         } else {
-                            let ask_dir = cwd.join(".roster").join("asks");
-                            let _ = std::fs::create_dir_all(&ask_dir);
+                            let roster_dir = cwd.join(".roster");
+                            let _ = github_agent_roster::state::files::create_private_directories(
+                                &roster_dir,
+                            );
+                            let ask_dir = roster_dir.join("asks");
+                            let _ = github_agent_roster::state::files::create_private_directories(
+                                &ask_dir,
+                            );
                             let ask_path =
                                 ask_dir.join(format!("autonomy-c{cycle}-q{}.md", idx + 1));
                             let _ = std::fs::write(&ask_path, format!("{ask}\n"));

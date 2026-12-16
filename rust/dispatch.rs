@@ -575,13 +575,10 @@ fn write_dispatch_ask_file(
     task: &SubTask,
     epic_issue: Option<u64>,
 ) -> Result<PathBuf, Error> {
-    let asks_dir = root.join(".roster").join("asks");
-    fs::create_dir_all(&asks_dir).map_err(|e| {
-        Error::new(
-            "Error",
-            format!("Cannot create {}: {e}", asks_dir.display()),
-        )
-    })?;
+    let roster_dir = root.join(".roster");
+    crate::state::files::create_private_directories(&roster_dir)?;
+    let asks_dir = roster_dir.join("asks");
+    crate::state::files::create_private_directories(&asks_dir)?;
     let path = asks_dir.join(format!("dispatch-{}.md", task.id));
     let mut body = format!("# {}\n\n{}\n\n", task.title, task.ask);
     if let Some(epic) = epic_issue {
@@ -1242,7 +1239,13 @@ pub async fn run_dispatch(
         outcomes,
     };
     if let Some(ref board_path) = options.board_state_path {
-        let _ = fs::write(board_path, format!("{}\n", report.to_value().pretty()));
+        if let Some(parent) = board_path.parent() {
+            let _ = crate::state::files::create_private_directories(parent);
+        }
+        let _ = crate::state::files::atomic_write_file(
+            board_path,
+            &Text::from(format!("{}\n", report.to_value().pretty()).as_str()),
+        );
     }
     Ok(report)
 }
