@@ -20640,6 +20640,8 @@ pub async fn start_repl(
     let mut current_prompt = String::from("roster> ");
     #[cfg(not(unix))]
     let win_stdin = WindowsPersistentStdin::spawn();
+    #[cfg(not(unix))]
+    let mut tray_start_y: Option<i16> = None;
     loop {
         if session.autonomy_enabled {
             let now_epoch = std::time::SystemTime::now()
@@ -20701,18 +20703,27 @@ pub async fn start_repl(
                 .map_err(|e| Error::new("Error", e.to_string()))
         };
         if !session.tray_visible {
+            #[cfg(not(unix))]
+            {
+                let h = winapi_util::HandleRef::stdout();
+                tray_start_y = winapi_util::console::screen_buffer_info(&h)
+                    .ok()
+                    .map(|info| info.cursor_position().1);
+            }
             draw_tray(&mut session, &mut stdout, &mut current_prompt, cols)?;
         }
 
         #[cfg(not(unix))]
         let Some(trimmed_line) = ({
             let mut received = None;
+            let mut pending_cols: Option<usize> = None;
+            let mut pending_since = std::time::Instant::now();
             loop {
                 let res = match win_stdin.rx.lock() {
-                    Ok(g) => g.recv_timeout(std::time::Duration::from_millis(120)),
+                    Ok(g) => g.recv_timeout(std::time::Duration::from_millis(80)),
                     Err(p) => p
                         .into_inner()
-                        .recv_timeout(std::time::Duration::from_millis(120)),
+                        .recv_timeout(std::time::Duration::from_millis(80)),
                 };
                 match res {
                     Ok(Some(line)) => {
@@ -20722,26 +20733,49 @@ pub async fn start_repl(
                     Ok(None) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                         let cur_cols = terminal_columns();
-                        if cur_cols != cols && session.tray_visible {
-                            let old_cols = cols;
-                            let mut visual_rows = 0_usize;
-                            if session.bar_lines > 0 {
-                                let rule_rows = old_cols.div_ceil(cur_cols.max(1));
-                                visual_rows = rule_rows
-                                    .saturating_mul(2)
-                                    .saturating_add(session.bar_lines.saturating_sub(2));
+                        if cur_cols != cols {
+                            if pending_cols != Some(cur_cols) {
+                                pending_cols = Some(cur_cols);
+                                pending_since = std::time::Instant::now();
+                            } else if pending_since.elapsed()
+                                >= std::time::Duration::from_millis(220)
+                                && session.tray_visible
+                            {
+                                pending_cols = None;
+                                if session.turn_count == 0 {
+                                    let refreshed = collect_banner_facts(
+                                        cwd,
+                                        installation,
+                                        environment,
+                                        &session.config,
+                                    );
+                                    let b = format_banner(&refreshed, color);
+                                    let _ = stdout
+                                        .write_all(format!("\x1b[2J\x1b[H{b}").as_bytes())
+                                        .and_then(|()| stdout.flush());
+                                } else {
+                                    let h = winapi_util::HandleRef::stdout();
+                                    let cur_y = winapi_util::console::screen_buffer_info(&h)
+                                        .ok()
+                                        .map(|info| info.cursor_position().1);
+                                    let up_rows = match (tray_start_y, cur_y) {
+                                        (Some(sy), Some(cy)) if cy > sy => (cy - sy) as usize,
+                                        _ => session.bar_lines.max(3),
+                                    };
+                                    let _ = stdout
+                                        .write_all(format!("\x1b[{up_rows}A\r\x1b[J").as_bytes())
+                                        .and_then(|()| stdout.flush());
+                                }
+                                cols = cur_cols;
+                                session.tray_visible = false;
+                                let h = winapi_util::HandleRef::stdout();
+                                tray_start_y = winapi_util::console::screen_buffer_info(&h)
+                                    .ok()
+                                    .map(|info| info.cursor_position().1);
+                                draw_tray(&mut session, &mut stdout, &mut current_prompt, cols)?;
                             }
-                            if visual_rows > 0 {
-                                let _ = stdout
-                                    .write_all(format!("\x1b[{}A\r\x1b[J", visual_rows).as_bytes())
-                                    .and_then(|()| stdout.flush());
-                            } else {
-                                let _ =
-                                    stdout.write_all(b"\r\x1b[2K").and_then(|()| stdout.flush());
-                            }
-                            cols = cur_cols;
-                            session.tray_visible = false;
-                            draw_tray(&mut session, &mut stdout, &mut current_prompt, cols)?;
+                        } else {
+                            pending_cols = None;
                         }
                     }
                 }
