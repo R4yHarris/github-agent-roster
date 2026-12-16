@@ -448,6 +448,15 @@ pub fn commands() -> &'static [CommandPage] {
             aliases: &["keys"],
         },
         CommandPage {
+            name: "turns",
+            group: "Session",
+            usage: "/turns [N]",
+            description: "Display the live session turn timeline with per-turn durations, tool call counts, token counts, and active models.",
+            example: "/turns 10",
+            flags: &[],
+            aliases: &["timeline"],
+        },
+        CommandPage {
             name: "paste",
             group: "Session",
             usage: "/paste [list|clear|drop N|PATH ...]",
@@ -889,7 +898,7 @@ pub fn format_command_palette() -> String {
         ),
         (
             "Live Insight",
-            "/watch [--json] · /verbosity [quiet|normal|verbose|trace] · /status · /doctor · /shortcuts",
+            "/watch [--json] · /usage · /history · /diff [--stat] · /verbosity [quiet|normal|verbose|trace] · /shortcuts",
         ),
         (
             "Steer & Queue",
@@ -901,7 +910,7 @@ pub fn format_command_palette() -> String {
         ),
         (
             "Session",
-            "/help [cmd] · /compact · /clear · /checkpoints · /quit",
+            "/help [cmd] · /export [PATH] · /compact · /clear · /checkpoints · /quit",
         ),
     ] {
         out.push_str(&format!("  {cat:<15} {entries}\n"));
@@ -931,6 +940,176 @@ fn format_context_compact(tokens: u64) -> String {
         format!("{}k", tokens / 1_000)
     } else {
         tokens.to_string()
+    }
+}
+
+pub fn format_elapsed_compact(secs: f64) -> String {
+    if secs < 60.0 {
+        format!("{secs:.1}s")
+    } else if secs < 3600.0 {
+        let mins = (secs / 60.0).floor() as u64;
+        let rem = (secs % 60.0).floor() as u64;
+        format!("{mins}m{rem:02}s")
+    } else {
+        let hrs = (secs / 3600.0).floor() as u64;
+        let mins = ((secs % 3600.0) / 60.0).floor() as u64;
+        format!("{hrs}h{mins:02}m")
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct TurnTelemetry {
+    pub turn_no: usize,
+    pub prompt: String,
+    pub model: String,
+    pub duration_ms: u64,
+    pub tool_calls: usize,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub status: String,
+}
+
+struct LiveActivityIndicator {
+    live_output: bool,
+    verbosity: Verbosity,
+    color: bool,
+    model: String,
+    turn_no: usize,
+    turn_started: std::time::Instant,
+    session_started: std::time::Instant,
+    state: std::sync::Arc<std::sync::Mutex<String>>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl LiveActivityIndicator {
+    fn start(
+        live_output: bool,
+        verbosity: Verbosity,
+        color: bool,
+        model: String,
+        session_started: std::time::Instant,
+        turn_no: usize,
+        initial_state: &str,
+    ) -> Self {
+        let turn_started = std::time::Instant::now();
+        let state = std::sync::Arc::new(std::sync::Mutex::new(initial_state.to_owned()));
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let handle = if live_output && verbosity != Verbosity::Quiet {
+            let st_c = std::sync::Arc::clone(&state);
+            let stop_c = std::sync::Arc::clone(&stop);
+            let model_c = model.clone();
+            let v_label = verbosity.as_str();
+            Some(std::thread::spawn(move || {
+                const FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+                let mut tick = 0_usize;
+                while !stop_c.load(std::sync::atomic::Ordering::Relaxed) {
+                    let frame = FRAMES[tick % FRAMES.len()];
+                    let cur_state = match st_c.lock() {
+                        Ok(g) => g.clone(),
+                        Err(p) => p.into_inner().clone(),
+                    };
+                    let turn_s = format_elapsed_compact(turn_started.elapsed().as_secs_f64());
+                    let sess_s = format_elapsed_compact(session_started.elapsed().as_secs_f64());
+                    let line = if color {
+                        format!(
+                            "\r\x1b[2K\x1b[36m{frame}\x1b[0m \x1b[1mWorking\x1b[0m [\x1b[33m{cur_state}\x1b[0m] · turn {turn_s} · session {sess_s} · \x1b[90m{model_c} ({v_label})\x1b[0m"
+                        )
+                    } else {
+                        format!(
+                            "\rWorking [{cur_state}] · turn {turn_s} · session {sess_s} · {model_c} ({v_label})"
+                        )
+                    };
+                    let mut out = std::io::stdout();
+                    let _ = out.write_all(line.as_bytes());
+                    let _ = out.flush();
+                    tick = tick.wrapping_add(1);
+                    std::thread::sleep(std::time::Duration::from_millis(120));
+                }
+            }))
+        } else {
+            None
+        };
+        Self {
+            live_output,
+            verbosity,
+            color,
+            model,
+            turn_no,
+            turn_started,
+            session_started,
+            state,
+            stop,
+            handle,
+        }
+    }
+
+    fn set_state(&self, next_state: &str) {
+        match self.state.lock() {
+            Ok(mut g) => *g = next_state.to_owned(),
+            Err(p) => *p.into_inner() = next_state.to_owned(),
+        }
+    }
+
+    fn log_event(&self, min_level: Verbosity, tag: &str, detail: &str) {
+        if !self.live_output || self.verbosity < min_level {
+            return;
+        }
+        let elapsed = format_elapsed_compact(self.turn_started.elapsed().as_secs_f64());
+        let clean: String = detail.chars().take(240).collect();
+        let line = if self.color {
+            format!(
+                "\r\x1b[2K  \x1b[36m●\x1b[0m \x1b[90m[{elapsed}]\x1b[0m \x1b[1m{tag}\x1b[0m: {clean}\n"
+            )
+        } else {
+            format!("\r  * [{elapsed}] {tag}: {clean}\n")
+        };
+        let mut out = std::io::stdout();
+        let _ = out.write_all(line.as_bytes());
+        let _ = out.flush();
+    }
+
+    fn stop_spinner(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+            let mut out = std::io::stdout();
+            let _ = out.write_all(b"\r\x1b[2K");
+            let _ = out.flush();
+        }
+    }
+
+    fn finish_footer(&mut self, tool_calls: usize, in_tok: u64, out_tok: u64) -> String {
+        self.stop_spinner();
+        if self.verbosity == Verbosity::Quiet {
+            return String::new();
+        }
+        let turn_s = format_elapsed_compact(self.turn_started.elapsed().as_secs_f64());
+        let sess_s = format_elapsed_compact(self.session_started.elapsed().as_secs_f64());
+        let tok_part = if in_tok > 0 || out_tok > 0 {
+            format!(
+                " · tokens {} in / {} out",
+                format_context_compact(in_tok),
+                format_context_compact(out_tok)
+            )
+        } else {
+            String::new()
+        };
+        let verb_part = if self.verbosity >= Verbosity::Verbose {
+            format!(" · verbosity={}", self.verbosity.as_str())
+        } else {
+            String::new()
+        };
+        format!(
+            "\n✓ Finished in {turn_s} · turn #{} · session {sess_s} · {tool_calls} tool call(s){tok_part}{verb_part} · {}\n",
+            self.turn_no, self.model
+        )
+    }
+}
+
+impl Drop for LiveActivityIndicator {
+    fn drop(&mut self) {
+        self.stop_spinner();
     }
 }
 
@@ -2977,7 +3156,7 @@ pub struct ConversationTurn {
     pub target_repo: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Verbosity {
     Quiet,
     Normal,
@@ -3380,6 +3559,12 @@ pub struct ShellSession {
     pub schedules: Vec<ScheduledJob>,
     pub autonomy_enabled: bool,
     pub event_log: std::collections::VecDeque<String>,
+    pub session_started_at: std::time::Instant,
+    pub turn_count: usize,
+    pub session_tool_calls: usize,
+    pub session_prompt_tokens: u64,
+    pub session_completion_tokens: u64,
+    pub turn_history: Vec<TurnTelemetry>,
 }
 
 impl ShellSession {
@@ -3574,6 +3759,12 @@ impl ShellSession {
             schedules: Self::load_schedules_from_root(&history_root),
             autonomy_enabled: false,
             event_log: std::collections::VecDeque::with_capacity(200),
+            session_started_at: std::time::Instant::now(),
+            turn_count: 0,
+            session_tool_calls: 0,
+            session_prompt_tokens: 0,
+            session_completion_tokens: 0,
+            turn_history: Vec::new(),
         })
     }
 
@@ -4520,7 +4711,22 @@ impl ShellSession {
                 let now_ms = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(0.0, |d| d.as_secs_f64() * 1000.0);
-                let out = format_usage(&self.display, self.last_measured_seat.as_ref(), now_ms);
+                let mut out = format_usage(&self.display, self.last_measured_seat.as_ref(), now_ms);
+                let sess_s =
+                    format_elapsed_compact(self.session_started_at.elapsed().as_secs_f64());
+                out.push_str(&format!(
+                    "Session Time: {sess_s} | Turns: {} | Tool Calls: {} | Verbosity: {}\n",
+                    self.turn_count,
+                    self.session_tool_calls,
+                    self.verbosity.as_str()
+                ));
+                if self.session_prompt_tokens > 0 || self.session_completion_tokens > 0 {
+                    out.push_str(&format!(
+                        "Session Tokens: {} in / {} out\n",
+                        format_context_compact(self.session_prompt_tokens),
+                        format_context_compact(self.session_completion_tokens)
+                    ));
+                }
                 Ok(ShellAction::Continue(self.redact_text(&out)?))
             }
             "status" => {
@@ -4612,6 +4818,34 @@ impl ShellSession {
                 Ok(ShellAction::Continue(snap.format(false)?))
             }
             "shortcuts" => Ok(ShellAction::Continue(format_shortcuts())),
+            "turns" => {
+                let limit = raw_args.trim().parse::<usize>().unwrap_or(15).clamp(1, 100);
+                if self.turn_history.is_empty() {
+                    return Ok(ShellAction::Continue(
+                        "No completed turns in this session yet.\n".to_owned(),
+                    ));
+                }
+                let mut out = format!(
+                    "Session Turn Timeline ({} total, session {}):\n",
+                    self.turn_history.len(),
+                    format_elapsed_compact(self.session_started_at.elapsed().as_secs_f64())
+                );
+                let start = self.turn_history.len().saturating_sub(limit);
+                for t in &self.turn_history[start..] {
+                    let preview: String = t.prompt.chars().take(72).collect();
+                    out.push_str(&format!(
+                        "  #{} [{}] {} · {} tool(s) · {}/{} tok · {} — {preview}\n",
+                        t.turn_no,
+                        t.status,
+                        format_elapsed_compact(t.duration_ms as f64 / 1000.0),
+                        t.tool_calls,
+                        format_context_compact(t.prompt_tokens),
+                        format_context_compact(t.completion_tokens),
+                        t.model
+                    ));
+                }
+                Ok(ShellAction::Continue(out))
+            }
             "model" => {
                 let root = self.current_root();
                 let loaded_fleet = crate::fleet::load_with_env(
@@ -8687,10 +8921,50 @@ impl ShellSession {
         }
     }
 
+    fn active_model_label(&self) -> String {
+        self.config
+            .get("llm")
+            .and_then(|l| l.get("model"))
+            .and_then(Value::as_string)
+            .and_then(|t| t.to_utf8().ok())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "default".to_owned())
+    }
+
+    fn record_turn_telemetry(&mut self, mut entry: TurnTelemetry) -> usize {
+        self.turn_count = self.turn_count.saturating_add(1);
+        self.session_tool_calls = self.session_tool_calls.saturating_add(entry.tool_calls);
+        self.session_prompt_tokens = self
+            .session_prompt_tokens
+            .saturating_add(entry.prompt_tokens);
+        self.session_completion_tokens = self
+            .session_completion_tokens
+            .saturating_add(entry.completion_tokens);
+        let turn_no = self.turn_count;
+        entry.turn_no = turn_no;
+        self.turn_history.push(entry);
+        if self.turn_history.len() > 64 {
+            let extra = self.turn_history.len() - 64;
+            self.turn_history.drain(0..extra);
+        }
+        turn_no
+    }
+
     async fn run_question_text(&mut self, text: &str) -> Result<String, Error> {
         if is_workspace_inventory_ask(text)? {
             return self.execute_workspace_inventory(text).await;
         }
+        let model_label = self.active_model_label();
+        let next_turn = self.turn_count + 1;
+        let mut indicator = LiveActivityIndicator::start(
+            self.live_output,
+            self.verbosity,
+            self.color,
+            model_label.clone(),
+            self.session_started_at,
+            next_turn,
+            "discovering files",
+        );
         let mut transport =
             crate::llm::http::HttpTransport::new().map_err(|failure| *failure.error)?;
         let source = crate::cancel::CancellationSource::default();
@@ -8700,8 +8974,18 @@ impl ShellSession {
         let effective_text = if !reqs.explicit || reqs.files.is_empty() {
             let discovered = auto_discover_question_files(&root, text);
             if discovered.is_empty() {
+                drop(indicator);
                 return self.execute_workspace_inventory(text).await;
             }
+            indicator.log_event(
+                Verbosity::Verbose,
+                "Context",
+                &format!(
+                    "Read {} file(s): {}",
+                    discovered.len(),
+                    discovered.join(", ")
+                ),
+            );
             let bullets = discovered
                 .iter()
                 .map(|f| format!("- {f}"))
@@ -8711,6 +8995,12 @@ impl ShellSession {
         } else {
             text.to_owned()
         };
+        indicator.set_state("thinking");
+        indicator.log_event(
+            Verbosity::Normal,
+            "Thinking",
+            &format!("Analyzing repository question with {model_label}"),
+        );
         let creds = self.llm_credentials();
         let mut q_opts = crate::ask::QuestionOptions {
             cwd: &root,
@@ -8721,7 +9011,20 @@ impl ShellSession {
             signal: Some(&token),
         };
         let res = crate::ask::answer_repository_question(&effective_text, &mut q_opts).await?;
-        Ok(format!("{}\n", self.redact_text(&res.answer)?))
+        let elapsed_ms = indicator.turn_started.elapsed().as_millis() as u64;
+        self.record_turn_telemetry(TurnTelemetry {
+            turn_no: 0,
+            prompt: text.to_owned(),
+            model: model_label.clone(),
+            duration_ms: elapsed_ms,
+            tool_calls: 1,
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            status: "finished".to_owned(),
+        });
+        let footer = indicator.finish_footer(1, 0, 0);
+        let _ = domain::put(&mut self.display, "state", Value::string("idle"));
+        Ok(format!("{}\n{footer}", self.redact_text(&res.answer)?))
     }
 
     async fn execute_workspace_inventory(&mut self, text: &str) -> Result<String, Error> {
@@ -9402,17 +9705,27 @@ impl ShellSession {
             let _ = self.compact_conversation_history(false);
         }
 
-        let emit_progress = |live: bool, msg: &str| {
-            if live {
-                use std::io::Write;
-                let _ = writeln!(std::io::stdout(), "  -> {msg}");
-                let _ = std::io::stdout().flush();
-            }
-        };
-        emit_progress(
+        let active_nlp_model = llm
+            .get("model")
+            .and_then(Value::as_string)
+            .and_then(|t| t.to_utf8().ok())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| self.active_model_label());
+        let next_turn = self.turn_count + 1;
+        let mut indicator = LiveActivityIndicator::start(
             self.live_output,
+            self.verbosity,
+            self.color,
+            active_nlp_model.clone(),
+            self.session_started_at,
+            next_turn,
+            "inspecting workspace",
+        );
+        indicator.log_event(
+            Verbosity::Normal,
+            "Workspace",
             &format!(
-                "Inspecting workspace & discovering repositories ({})...",
+                "Inspecting workspace & discovering repositories ({})",
                 self.cwd.display()
             ),
         );
@@ -9484,9 +9797,11 @@ impl ShellSession {
                 .map(|r| r.name.as_str())
                 .collect::<Vec<_>>()
                 .join(", ");
-            emit_progress(
-                self.live_output,
-                &format!("Auditing repository structure, docs & governance ({names})..."),
+            indicator.set_state(&format!("auditing repositories ({names})"));
+            indicator.log_event(
+                Verbosity::Normal,
+                "Audit",
+                &format!("Auditing repository structure, docs & governance ({names})"),
             );
             deep_inspect_repositories(
                 &matched_repos,
@@ -9657,9 +9972,11 @@ impl ShellSession {
         };
 
         for _turn_idx in 0..max_turns {
-            emit_progress(
-                self.live_output,
-                &format!("Synthesizing step {} with LLM...", _turn_idx + 1),
+            indicator.set_state(&format!("thinking · step {}", _turn_idx + 1));
+            indicator.log_event(
+                Verbosity::Verbose,
+                "Thinking",
+                &format!("Step {} LLM request ({active_nlp_model})", _turn_idx + 1),
             );
             let _ = compact_nlp_messages(&mut messages, context_max);
             let req = Value::object(vec![
@@ -9812,7 +10129,13 @@ impl ShellSession {
                     } else {
                         format!("{call_name} {label_arg}")
                     };
-                    emit_progress(self.live_output, &format!("Running tool: {status_label}"));
+                    indicator.set_state(&format!("calling tool: {status_label}"));
+                    indicator.log_event(Verbosity::Normal, "Tool", &status_label);
+                    indicator.log_event(
+                        Verbosity::Verbose,
+                        "Tool args",
+                        &format!("{call_name}({})", args_val.json()),
+                    );
                     let _ = domain::put(
                         &mut self.display,
                         "lastTestName",
@@ -9820,6 +10143,7 @@ impl ShellSession {
                     );
                     tool_trace.push(status_label);
 
+                    let tool_t0 = std::time::Instant::now();
                     let tool_out = self
                         .execute_nlp_agent_tool(
                             &call_name,
@@ -9831,6 +10155,20 @@ impl ShellSession {
                             &mut command_outputs,
                         )
                         .await;
+                    let tool_ms = tool_t0.elapsed().as_millis();
+                    indicator.log_event(
+                        Verbosity::Verbose,
+                        "Tool done",
+                        &format!(
+                            "{call_name} completed in {tool_ms}ms ({} chars)",
+                            tool_out.len()
+                        ),
+                    );
+                    indicator.log_event(
+                        Verbosity::Trace,
+                        "Tool output",
+                        &tool_out.replace('\n', " "),
+                    );
                     messages.push(Value::object(vec![
                         ("role", Value::string("tool")),
                         ("tool_call_id", Value::string(&call_id)),
@@ -10281,9 +10619,11 @@ impl ShellSession {
                 || !wrote_files.is_empty()
                 || !deep_initial_evidence.is_empty())
         {
-            emit_progress(
-                self.live_output,
-                "Synthesizing final comprehensive report from collected evidence...",
+            indicator.set_state("synthesizing final answer");
+            indicator.log_event(
+                Verbosity::Normal,
+                "Synthesizing",
+                "Synthesizing final comprehensive report from collected evidence",
             );
             let mut collected_tool_evidence = String::new();
             for msg in &messages {
@@ -10556,10 +10896,25 @@ impl ShellSession {
             self.conversation_turns.drain(0..drain_count);
         }
 
-        let _ = domain::put(&mut self.display, "state", Value::string("passed"));
+        let elapsed_ms = indicator.turn_started.elapsed().as_millis() as u64;
+        self.record_turn_telemetry(TurnTelemetry {
+            turn_no: 0,
+            prompt: user_text.to_owned(),
+            model: active_nlp_model.clone(),
+            duration_ms: elapsed_ms,
+            tool_calls: tool_trace.len(),
+            prompt_tokens: total_prompt_tokens,
+            completion_tokens: total_completion_tokens,
+            status: "finished".to_owned(),
+        });
+        let footer = indicator.finish_footer(
+            tool_trace.len(),
+            total_prompt_tokens,
+            total_completion_tokens,
+        );
+        let _ = domain::put(&mut self.display, "state", Value::string("idle"));
         let _ = domain::put(&mut self.display, "review", Value::string("pass"));
-        let combined = format!("{header}{reply}\n");
-        let _ = total_prompt_tokens;
+        let combined = format!("{header}{reply}\n{footer}");
         Ok(Some(self.redact_text(&combined)?))
     }
 
@@ -18353,6 +18708,7 @@ fn slash_subcommand_candidates(cmd: &str) -> &'static [&'static str] {
         "/model" => &["auto", "clear"],
         "/effort" => &["low", "medium", "high", "max"],
         "/watch" | "/w" => &["--json"],
+        "/diff" => &["--stat"],
         "/queue" | "/q" => &[
             "list", "add", "edit", "next", "move", "pop", "pause", "resume", "run", "drop", "clear",
         ],
@@ -21587,6 +21943,28 @@ mod tests {
         let auto_mode = quiet_session.dispatch_line("/model auto").await?;
         assert!(
             matches!(auto_mode, ShellAction::Continue(ref s) if s.contains("Model routing set to auto"))
+        );
+
+        assert_eq!(format_elapsed_compact(4.25), "4.2s");
+        assert_eq!(format_elapsed_compact(74.0), "1m14s");
+        assert_eq!(format_elapsed_compact(3725.0), "1h02m");
+        quiet_session.record_turn_telemetry(TurnTelemetry {
+            turn_no: 0,
+            prompt: "inspect repository layout".to_owned(),
+            model: "DeepSeek-V4.1-Flash-1214".to_owned(),
+            duration_ms: 2400,
+            tool_calls: 3,
+            prompt_tokens: 1200,
+            completion_tokens: 450,
+            status: "finished".to_owned(),
+        });
+        let usage_out = quiet_session.dispatch_line("/usage").await?;
+        assert!(
+            matches!(usage_out, ShellAction::Continue(ref s) if s.contains("Turns: 1") && s.contains("Tool Calls: 3"))
+        );
+        let turns_out = quiet_session.dispatch_line("/turns").await?;
+        assert!(
+            matches!(turns_out, ShellAction::Continue(ref s) if s.contains("inspect repository layout"))
         );
 
         let sample_fleet = crate::fleet::validate(&Value::object(vec![(
