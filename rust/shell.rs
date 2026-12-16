@@ -399,6 +399,24 @@ pub fn commands() -> &'static [CommandPage] {
             aliases: &["cron"],
         },
         CommandPage {
+            name: "decompose",
+            group: "Ask",
+            usage: "/decompose <EPIC_PATH|--llm TEXT>",
+            description: "Decompose a Markdown/JSON Epic file or free-form prompt (--llm) into a validated acyclic multi-agent DAG saved to .roster/last-plan.json.",
+            example: "/decompose --llm Build rate limiter, CSV exporter, and integrated endpoint with tests",
+            flags: &[],
+            aliases: &[],
+        },
+        CommandPage {
+            name: "dispatch",
+            group: "Ask",
+            usage: "/dispatch [--plan PATH] [--max-parallel N] [--max-retries N] [--dry-run]",
+            description: "Execute a validated multi-agent DAG across all live healthy 1-to-N hardware/LLM fleet slots with critical-path scheduling and cross-profile auto-retry.",
+            example: "/dispatch --max-parallel 4 --max-retries 1 --dry-run",
+            flags: &[],
+            aliases: &[],
+        },
+        CommandPage {
             name: "paste",
             group: "Session",
             usage: "/paste [list|clear|drop N|PATH ...]",
@@ -4941,6 +4959,15 @@ impl ShellSession {
                     let _ = self.save_queue();
                     return Ok(ShellAction::Continue("Ask queue cleared.\n".to_owned()));
                 }
+                if raw_args == "pop" {
+                    return Ok(ShellAction::Continue(match self.ask_queue.pop() {
+                        Some(removed) => {
+                            let _ = self.save_queue();
+                            format!("Removed last queued Ask: {removed}\n")
+                        }
+                        None => "No Asks queued.\n".to_owned(),
+                    }));
+                }
                 if raw_args == "pause" {
                     self.queue_paused = true;
                     return Ok(ShellAction::Continue(format!(
@@ -5469,8 +5496,18 @@ impl ShellSession {
                 let arg = raw_args.trim();
                 if arg.is_empty() {
                     return Err(Error::type_error(
-                        "Use /steer TEXT, /steer list, or /steer clear.",
+                        "Use /steer TEXT, /steer list, /steer pop, or /steer clear.",
                     ));
+                }
+                if arg == "pop" {
+                    let popped = match self.steering_inbox.lock() {
+                        Ok(mut guard) => guard.pop_back(),
+                        Err(poisoned) => poisoned.into_inner().pop_back(),
+                    };
+                    return Ok(ShellAction::Continue(match popped {
+                        Some(note) => format!("Removed last pending steering note: {note}\n"),
+                        None => "No pending steering notes to pop.\n".to_owned(),
+                    }));
                 }
                 if arg == "list" {
                     let notes = match self.steering_inbox.lock() {
@@ -5526,6 +5563,146 @@ impl ShellSession {
                 Ok(ShellAction::Continue(format!(
                     "Queued steering note #{count} (applies on next coder turn; Allowed Files and TASK.md remain unchanged): {preview}\n"
                 )))
+            }
+            "decompose" => {
+                let arg = raw_args.trim();
+                if arg.is_empty() {
+                    return Err(Error::type_error(
+                        "Use /decompose <EPIC_PATH> or /decompose --llm <EPIC_ASK>.",
+                    ));
+                }
+                let root = self.current_root();
+                let plan = if let Some(ask_txt) = arg.strip_prefix("--llm").map(str::trim) {
+                    if ask_txt.is_empty() {
+                        return Err(Error::type_error("Use /decompose --llm <EPIC_ASK>."));
+                    }
+                    let (healthy, _) = crate::dispatch::probe_live_fleet(
+                        &root,
+                        &self.installation,
+                        &self.environment,
+                    )
+                    .await?;
+                    let chosen = crate::dispatch::select_profiles_for_task(&healthy, 4, 6)
+                        .into_iter()
+                        .next()
+                        .ok_or_else(|| {
+                            Error::new(
+                                "FleetUnavailable",
+                                "No healthy LLM endpoint available for /decompose --llm",
+                            )
+                        })?;
+                    let api_key = chosen
+                        .api_key_env
+                        .as_deref()
+                        .and_then(|k| {
+                            config::environment_value(&self.environment, k)
+                                .ok()
+                                .flatten()
+                                .and_then(|t| t.to_utf8().ok())
+                        })
+                        .filter(|v| !v.trim().is_empty());
+                    crate::board::decompose_epic_with_llm(
+                        ask_txt,
+                        &root,
+                        &chosen.base_url,
+                        &chosen.model,
+                        api_key.as_deref(),
+                        None,
+                        None,
+                    )
+                    .await?
+                } else {
+                    let resolved = crate::attachments::resolve_attachment_candidate(
+                        arg,
+                        &self.cwd,
+                        &self.environment,
+                    )
+                    .unwrap_or_else(|| self.cwd.join(arg));
+                    crate::board::load_plan_file(&resolved)?
+                };
+                let storage = self.session_storage_root();
+                let _ = files::create_private_directories(&storage);
+                let plan_dest = storage.join("last-plan.json");
+                let plan_val = plan.to_value()?;
+                let _ = files::atomic_write_file(
+                    &plan_dest,
+                    &Text::from(format!("{}\n", plan_val.pretty()).as_str()),
+                );
+                self.record_event(format!("decompose ({} tasks)", plan.tasks.len()));
+                let summary = crate::board::format_plan_summary(&plan)?;
+                Ok(ShellAction::Continue(format!(
+                    "{summary}\nSaved DAG plan to {}\nRun /dispatch --dry-run or /dispatch --max-parallel 4 to execute.\n",
+                    plan_dest.display()
+                )))
+            }
+            "dispatch" => {
+                let root = self.current_root();
+                let mut opts = crate::dispatch::DispatchOptions {
+                    no_fetch: true,
+                    ..crate::dispatch::DispatchOptions::default()
+                };
+                let tokens: Vec<&str> = raw_args.split_whitespace().collect();
+                let mut i = 0_usize;
+                while i < tokens.len() {
+                    match tokens[i] {
+                        "--plan" => {
+                            let Some(p) = tokens.get(i + 1) else {
+                                return Err(Error::type_error("Use /dispatch --plan PATH"));
+                            };
+                            opts.plan_path = Some(PathBuf::from(p));
+                            i += 2;
+                        }
+                        "--max-parallel" => {
+                            let Some(v) = tokens.get(i + 1) else {
+                                return Err(Error::type_error("Use --max-parallel N"));
+                            };
+                            opts.max_parallel = v.parse::<usize>().map_err(|_| {
+                                Error::type_error("--max-parallel must be an integer 1..=16")
+                            })?;
+                            i += 2;
+                        }
+                        "--max-retries" => {
+                            let Some(v) = tokens.get(i + 1) else {
+                                return Err(Error::type_error("Use --max-retries N"));
+                            };
+                            opts.max_retries = v.parse::<usize>().map_err(|_| {
+                                Error::type_error("--max-retries must be an integer 0..=3")
+                            })?;
+                            i += 2;
+                        }
+                        "--dry-run" => {
+                            opts.dry_run = true;
+                            i += 1;
+                        }
+                        "--integrate-origin" => {
+                            opts.integrate_origin = true;
+                            i += 1;
+                        }
+                        other => {
+                            return Err(Error::type_error(format!(
+                                "Unsupported /dispatch flag '{other}'."
+                            )));
+                        }
+                    }
+                }
+                let plan_path = opts
+                    .plan_path
+                    .clone()
+                    .unwrap_or_else(|| self.session_storage_root().join("last-plan.json"));
+                let plan = crate::board::load_plan_file(&plan_path)?;
+                let report = crate::dispatch::run_dispatch(
+                    &root,
+                    &self.installation,
+                    &self.environment,
+                    &plan,
+                    &opts,
+                )
+                .await?;
+                self.record_event(format!(
+                    "dispatch ({}/{} verified)",
+                    report.verified, report.total
+                ));
+                Ok(ShellAction::Continue(report.format_text()))
             }
             "checkpoints" | "rewind" => {
                 let Some(wt) = &self.last_worktree else {
@@ -17496,6 +17673,8 @@ fn slash_subcommand_candidates(cmd: &str) -> &'static [&'static str] {
         ],
         "/schedule" | "/cron" => &["list", "add", "pause", "resume", "run", "drop", "clear"],
         "/autonomy" | "/auto" => &["status", "on", "off", "tick"],
+        "/decompose" => &["--llm"],
+        "/dispatch" => &["--dry-run", "--max-parallel", "--max-retries", "--plan"],
         "/attach" | "/paste" => &["list", "clear", "drop"],
         _ => &[],
     }
