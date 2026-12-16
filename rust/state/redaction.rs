@@ -399,6 +399,11 @@ fn code_reference(units: &[u16]) -> bool {
         || s.starts_with("Box<")
         || s.starts_with("Arc<")
         || s.starts_with("Result<")
+        || s.starts_with("&[")
+        || s.starts_with("&str")
+        || (s.starts_with('&')
+            && s.len() >= 2
+            && s.as_bytes().get(1).is_some_and(u8::is_ascii_uppercase))
         || s.starts_with("Some(")
         || s.starts_with("serving-key")
         || s.starts_with("wrong-key")
