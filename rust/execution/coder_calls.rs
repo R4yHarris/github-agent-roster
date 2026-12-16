@@ -201,8 +201,10 @@ impl Decoder {
                 .collect::<String>();
             if domain::is_text(call.get("type"), "function")
                 && !offered.contains(&name)
-                && (!KNOWN.contains(&name.as_str()) || DISCOVERY.contains(&name.as_str()))
                 && !offered.is_empty()
+                && (!KNOWN.contains(&name.as_str())
+                    || DISCOVERY.contains(&name.as_str())
+                    || matches!(name.as_str(), "run_test" | "read_file"))
             {
                 return Err(Error::new("UnknownCoderTool", safe_name));
             }

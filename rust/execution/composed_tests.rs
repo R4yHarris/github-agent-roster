@@ -740,6 +740,24 @@ fn coder_withheld_write_is_terminal_but_unknown_tool_gets_one_correction() -> Re
             )
             .is_err()
     );
+    let mut deferred_test = coder_calls::Decoder::default();
+    assert!(
+        deferred_test
+            .decode(
+                &tool("run_test", Value::object(Vec::new()), "one"),
+                &offered
+            )?
+            .correction
+            .is_some()
+    );
+    assert!(
+        deferred_test
+            .decode(
+                &tool("run_test", Value::object(Vec::new()), "two"),
+                &offered
+            )
+            .is_err()
+    );
     Ok(())
 }
 

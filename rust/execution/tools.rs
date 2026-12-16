@@ -5112,8 +5112,50 @@ impl Boundary {
                     relax_args.push("-p:TreatWarningsAsErrors=false".to_owned());
                     relax_args.push("-p:WarningsAsErrors=".to_owned());
                     relax_args.push("-p:RunAnalyzers=false".to_owned());
-                    if final_dotnet.contains("error RA0001:") {
-                        relax_args.push("-p:AnnotatedReferenceAssemblyVersion=10.0.0".to_owned());
+                    if final_dotnet.contains("error RA0001:")
+                        || final_dotnet.contains("error RA0002:")
+                    {
+                        let mut ref_ver = "3.1.0".to_owned();
+                        if let Ok(re) = regex(
+                            r#"PackageDownload[^>]*Include="Microsoft\.NETCore\.App\.Ref"[^>]*Version="\[?([0-9]+\.[0-9]+\.[0-9]+)"#,
+                        ) {
+                            let mut search_dirs = vec![self.root.clone()];
+                            if let Ok(rd) = fs::read_dir(&self.root) {
+                                for ent in rd.flatten() {
+                                    if ent.path().is_dir() {
+                                        search_dirs.push(ent.path());
+                                        if let Ok(sub) = fs::read_dir(ent.path()) {
+                                            for sub_ent in sub.flatten() {
+                                                if sub_ent.path().is_dir() {
+                                                    search_dirs.push(sub_ent.path());
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            'find_ver: for dir in search_dirs {
+                                if let Ok(rd) = fs::read_dir(&dir) {
+                                    for ent in rd.flatten() {
+                                        let p = ent.path();
+                                        let fname =
+                                            p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                                        if (fname.ends_with(".csproj")
+                                            || fname.eq_ignore_ascii_case("Directory.Build.props")
+                                            || fname
+                                                .eq_ignore_ascii_case("Directory.Packages.props"))
+                                            && let Ok(src) = fs::read_to_string(&p)
+                                            && let Some(cap) = re.captures(&src)
+                                            && let Some(m) = cap.get(1)
+                                        {
+                                            ref_ver = m.as_str().to_owned();
+                                            break 'find_ver;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        relax_args.push(format!("-p:AnnotatedReferenceAssemblyVersion={ref_ver}"));
                     }
                     commands.push(format!("dotnet {}", relax_args.join(" ")));
                     output = self
