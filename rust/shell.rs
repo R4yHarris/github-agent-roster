@@ -20747,7 +20747,7 @@ pub async fn start_repl(
                                     );
                                     let b = format_banner(&refreshed, color);
                                     let _ = stdout
-                                        .write_all(format!("\x1b[H\x1b[J{b}").as_bytes())
+                                        .write_all(format!("\x1b[3J\x1b[H\x1b[J{b}").as_bytes())
                                         .and_then(|()| stdout.flush());
                                 } else {
                                     let h = winapi_util::HandleRef::stdout();
