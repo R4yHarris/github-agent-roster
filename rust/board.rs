@@ -821,17 +821,25 @@ pub async fn decompose_epic_with_llm(
     ];
     let mut last_err = Error::new("Error", "LLM decomposition did not produce a valid DAG");
     for _attempt in 0..2 {
-        let payload = Value::object(vec![
+        let mut req_fields = vec![
             ("model", Value::string(model)),
             ("temperature", Value::Number(0.1)),
             ("max_tokens", Value::Number(4096.0)),
             ("messages", Value::Array(messages.clone())),
-        ]);
+        ];
+        if model.to_ascii_lowercase().contains("deepseek") {
+            req_fields.push(("reasoning_effort", Value::string("none")));
+            req_fields.push((
+                "chat_template_kwargs",
+                Value::object(vec![("thinking", Value::Boolean(false))]),
+            ));
+        }
+        let payload = Value::object(req_fields);
         let mut cmd = tokio::process::Command::new("curl");
         cmd.args([
             "-sS",
             "--max-time",
-            "60",
+            "120",
             "-X",
             "POST",
             &endpoint,
