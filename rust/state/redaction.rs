@@ -377,6 +377,13 @@ fn code_reference(units: &[u16]) -> bool {
         "None",
         "String",
         "Option",
+        "Vec",
+        "&[u8]",
+        "&str",
+        "str",
+        "bytes",
+        "Buffer",
+        "Uint8Array",
         "typeof",
         "await",
         "new",
@@ -388,6 +395,10 @@ fn code_reference(units: &[u16]) -> bool {
     ]
     .contains(&s.as_str())
         || s.starts_with("Option<")
+        || s.starts_with("Vec<")
+        || s.starts_with("Box<")
+        || s.starts_with("Arc<")
+        || s.starts_with("Result<")
         || s.starts_with("Some(")
         || s.starts_with("serving-key")
         || s.starts_with("wrong-key")
