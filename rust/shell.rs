@@ -193,6 +193,19 @@ pub fn format_banner(facts: &Value, color: bool) -> String {
             ansi_paint("warnings", "label", color),
         ),
     ];
+    let fleet_summary = clean_display(facts.get("fleet"), "");
+    if !fleet_summary.is_empty() && fleet_summary != "-" {
+        lines.push(format!(
+            "{} {}",
+            ansi_paint("fleet", "label", color),
+            ansi_paint(&fleet_summary, "white", color),
+        ));
+    }
+    lines.push(ansi_paint(
+        "tips: /model switch fleet · /insight --probe · /watch · /shortcuts · /help · drop/paste files",
+        "muted",
+        color,
+    ));
     for warning in warnings {
         lines.push(ansi_paint(&warning, "warn", color));
     }
@@ -415,6 +428,24 @@ pub fn commands() -> &'static [CommandPage] {
             example: "/dispatch --max-parallel 4 --max-retries 1 --dry-run",
             flags: &[],
             aliases: &[],
+        },
+        CommandPage {
+            name: "watch",
+            group: "Session",
+            usage: "/watch [--json] [LIMIT]",
+            description: "Show a live verbosity-filtered orchestration watch snapshot (benchmarked 1-to-N fleet tok/s, board state, autonomy ledger cycles, durable queue, cron ETAs, and steering notes).",
+            example: "/watch",
+            flags: &["--json: emit structured JSON watch snapshot"],
+            aliases: &["w"],
+        },
+        CommandPage {
+            name: "shortcuts",
+            group: "Session",
+            usage: "/shortcuts",
+            description: "Display interactive keyboard shortcuts, drag-and-drop file gestures, and mid-run steering controls.",
+            example: "/shortcuts",
+            flags: &[],
+            aliases: &["keys"],
         },
         CommandPage {
             name: "paste",
@@ -807,6 +838,102 @@ pub fn complete_command(line: &str) -> (Vec<String>, String) {
     (matches, line.to_owned())
 }
 
+fn edit_distance(a: &str, b: &str) -> usize {
+    let ac: Vec<char> = a.chars().collect();
+    let bc: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=bc.len()).collect();
+    let mut curr = vec![0; bc.len() + 1];
+    for (i, ca) in ac.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, cb) in bc.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[bc.len()]
+}
+
+pub fn suggest_commands(input: &str) -> Vec<String> {
+    let needle = input.trim().trim_start_matches('/').to_ascii_lowercase();
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let max_dist = if needle.len() <= 3 { 2 } else { 3 };
+    let mut scored: Vec<(usize, String)> = commands()
+        .iter()
+        .filter_map(|cmd| {
+            let mut best = edit_distance(&needle, cmd.name);
+            if cmd.name.starts_with(&needle) || needle.starts_with(cmd.name) {
+                best = best.min(1);
+            }
+            for alias in cmd.aliases {
+                let d = edit_distance(&needle, alias);
+                best = best.min(d);
+            }
+            (best <= max_dist).then(|| (best, format!("/{}", cmd.name)))
+        })
+        .collect();
+    scored.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    scored.into_iter().take(3).map(|(_, name)| name).collect()
+}
+
+pub fn format_command_palette() -> String {
+    let mut out = String::from(
+        "Quick Command Palette (type /help <cmd> for details, Tab to autocomplete):\n",
+    );
+    for (cat, entries) in [
+        (
+            "Fleet & Models",
+            "/model [#|id|auto] · /insight [--probe|--bench|--plan|--json] · /effort [l|m|h|x] · /route",
+        ),
+        (
+            "Live Insight",
+            "/watch [--json] · /verbosity [quiet|normal|verbose|trace] · /status · /doctor · /shortcuts",
+        ),
+        (
+            "Steer & Queue",
+            "/steer <TEXT|list|pop|clear> · /queue <TEXT|list|next|pop|pause|resume|clear> · /attach <PATH>",
+        ),
+        (
+            "Autonomy & DAG",
+            "/schedule [list|add|pause|resume|run|drop] · /autonomy [on|off|tick] · /decompose · /dispatch",
+        ),
+        (
+            "Session",
+            "/help [cmd] · /compact · /clear · /checkpoints · /quit",
+        ),
+    ] {
+        out.push_str(&format!("  {cat:<15} {entries}\n"));
+    }
+    out
+}
+
+pub fn format_shortcuts() -> String {
+    String::from(
+        "Interactive Keyboard Shortcuts & Gestures:\n\
+         \x20 Tab             Autocomplete slash commands, subcommands, flags, and workspace paths\n\
+         \x20 Ctrl+R          Reverse-incremental history search (press again for older match)\n\
+         \x20 Ctrl+V          Paste clipboard image or text directly as an attachment\n\
+         \x20 Drag & Drop     Drop or paste one or more file paths inline to auto-attach context\n\
+         \x20 Ctrl+Z          Undo last edit in the prompt line editor\n\
+         \x20 Ctrl+A / Ctrl+E Jump to start / end of line (Ctrl+U / Ctrl+K kill line)\n\
+         \x20 Ctrl+L          Clear screen and redraw status bar\n\
+         \x20 Mid-run /steer  Inject live guidance while a coder seat is running\n\
+         \x20 Mid-run /queue  Queue follow-up Asks to run automatically after the current task\n",
+    )
+}
+
+fn format_context_compact(tokens: u64) -> String {
+    if tokens >= 1_000_000 {
+        format!("{:.1}m", tokens as f64 / 1_000_000.0)
+    } else if tokens >= 1_000 {
+        format!("{}k", tokens / 1_000)
+    } else {
+        tokens.to_string()
+    }
+}
+
 pub fn format_help(target: &str) -> Option<String> {
     let trimmed = target.trim();
     let selected = trimmed.strip_prefix('/').unwrap_or(trimmed).to_lowercase();
@@ -1177,13 +1304,22 @@ impl ShellHistory {
         if has_git {
             let git = std::env::var_os("ROSTER_TEST_GIT")
                 .map_or_else(|| PathBuf::from("git"), PathBuf::from);
-            let status = StdCommand::new(git)
-                .current_dir(&self.repo_root)
-                .args(["check-ignore", "--quiet", "--", ".roster/history"])
-                .status()
+            let mut cmd = StdCommand::new(git);
+            cmd.current_dir(&self.repo_root).args([
+                "check-ignore",
+                "--quiet",
+                "--",
+                ".roster/history",
+            ]);
+            if let Some(git_dir) = wsl_worktree_git_dir(&self.repo_root) {
+                cmd.env("GIT_DIR", git_dir)
+                    .env("GIT_WORK_TREE", &self.repo_root);
+            }
+            let out = cmd
+                .output()
                 .map_err(|error| Error::new("Error", error.to_string()))?;
-            if !status.success() {
-                if status.code() == Some(1) {
+            if !out.status.success() {
+                if out.status.code() == Some(1) {
                     return Err(Error::new(
                         "Error",
                         "Shell history must be untracked and gitignored; ignore .roster/history",
@@ -2562,6 +2698,23 @@ pub fn collect_banner_facts(
                 "-".to_owned()
             }
         };
+    let fleet_summary =
+        match crate::fleet::load_with_env(cwd, Some(installation), Some(environment)) {
+            Ok(fl) if !fl.profiles().is_empty() => {
+                let count = fl.profiles().len();
+                let slots: u64 = fl
+                    .profiles()
+                    .iter()
+                    .map(|p| {
+                        domain::safe_integer(p.as_value().get("concurrency"))
+                            .unwrap_or(1)
+                            .clamp(1, 8)
+                    })
+                    .sum();
+                format!("{count} profile(s) · {slots} parallel slot(s) ready")
+            }
+            _ => "-".to_owned(),
+        };
     Value::object(vec![
         ("version", Value::string(&version)),
         ("node", Value::string(&node_ver)),
@@ -2571,6 +2724,7 @@ pub fn collect_banner_facts(
         ("endpoint", Value::string(endpoint)),
         ("model", Value::string(&model)),
         ("host", Value::string(&host)),
+        ("fleet", Value::string(&fleet_summary)),
         ("contracts", Value::string(&contracts)),
         ("update", Value::string("skipped")),
         ("warnings", Value::Array(warnings)),
@@ -3235,13 +3389,73 @@ impl ShellSession {
         environment: &Value,
         debug_enabled: bool,
     ) -> Result<Self, Error> {
-        let cfg = match config::load(installation, cwd, environment) {
+        let mut cfg = match config::load(installation, cwd, environment) {
             Ok(loaded) => loaded.config.as_value().clone(),
             Err(_) => config::defaults()?.as_value().clone(),
         };
         let project_root = paths::resolve_project_root(cwd).unwrap_or_else(|_| cwd.to_path_buf());
         let branch = run_banner_git(&project_root, &["rev-parse", "--abbrev-ref", "HEAD"])
             .unwrap_or_else(|_| "-".to_owned());
+        let mut initial_fleet_profile_id: Option<String> = None;
+        let has_model = cfg
+            .get("llm")
+            .and_then(|l| l.get("model"))
+            .and_then(Value::as_string)
+            .and_then(|t| t.to_utf8().ok())
+            .is_some_and(|s| !s.trim().is_empty());
+        let has_base = cfg
+            .get("llm")
+            .and_then(|l| l.get("base_url"))
+            .and_then(Value::as_string)
+            .and_then(|t| t.to_utf8().ok())
+            .is_some_and(|s| !s.trim().is_empty());
+        if !has_model || !has_base {
+            if let Ok(fl) =
+                crate::fleet::load_with_env(&project_root, Some(installation), Some(environment))
+            {
+                if let Some(first) = fl.profiles().first() {
+                    let pv = first.as_value();
+                    let pid = pv
+                        .get("id")
+                        .and_then(Value::as_string)
+                        .and_then(|t| t.to_utf8().ok())
+                        .unwrap_or_default();
+                    let pmodel = pv
+                        .get("model")
+                        .and_then(Value::as_string)
+                        .and_then(|t| t.to_utf8().ok())
+                        .unwrap_or_default();
+                    let pbase = pv
+                        .get("base_url")
+                        .and_then(Value::as_string)
+                        .and_then(|t| t.to_utf8().ok())
+                        .unwrap_or_default();
+                    let pctx = domain::safe_integer(pv.get("context_max"));
+                    let pkey = pv
+                        .get("api_key_env")
+                        .and_then(Value::as_string)
+                        .and_then(|t| t.to_utf8().ok());
+                    if !pmodel.is_empty() && !pbase.is_empty() {
+                        let mut llm = cfg
+                            .get("llm")
+                            .cloned()
+                            .unwrap_or_else(|| Value::object(Vec::new()));
+                        let _ = domain::put(&mut llm, "model", Value::string(&pmodel));
+                        let _ = domain::put(&mut llm, "base_url", Value::string(&pbase));
+                        if let Some(ctx) = pctx {
+                            let _ = domain::put(&mut llm, "context_max", Value::Number(ctx as f64));
+                        }
+                        if let Some(k) = pkey.filter(|s| !s.trim().is_empty()) {
+                            let _ = domain::put(&mut llm, "api_key_env", Value::string(&k));
+                        }
+                        let _ = domain::put(&mut cfg, "llm", llm);
+                        if !pid.is_empty() {
+                            initial_fleet_profile_id = Some(pid);
+                        }
+                    }
+                }
+            }
+        }
         let llm = cfg.get("llm");
         let model = llm
             .and_then(|l| l.get("model"))
@@ -3319,7 +3533,7 @@ impl ShellSession {
             history,
             ask_queue: Self::load_queue_from_root(&history_root),
             queued_input: Vec::new(),
-            fleet_profile_id: None,
+            fleet_profile_id: initial_fleet_profile_id,
             route_next: false,
             pending_secret: None,
             pending_retry_command: None,
@@ -3840,8 +4054,7 @@ impl ShellSession {
             return Ok(ShellAction::Exit);
         }
         if text == "/" {
-            let help = format_help("").unwrap_or_default();
-            return Ok(ShellAction::Continue(help));
+            return Ok(ShellAction::Continue(format_command_palette()));
         }
         if let Some(shell_cmd) = text.strip_prefix('!') {
             let cmd_trimmed = shell_cmd.trim();
@@ -3998,14 +4211,14 @@ impl ShellSession {
             return Ok(ShellAction::Continue(out));
         }
         let unknown = "Unknown command. /help lists commands.\n";
-        let re = regex_lite::Regex::new(r"(?s)^/([a-z]+)(?:\s+(.*))?$")
+        let re = regex_lite::Regex::new(r"(?s)^/([a-zA-Z0-9_-]+)(?:\s+(.*))?$")
             .map_err(|error| Error::new("Error", error.to_string()))?;
         let Some(caps) = re.captures(text) else {
             return Err(Error::new("Error", unknown.trim()));
         };
-        let input_cmd = caps.get(1).map_or("", |m| m.as_str());
+        let input_cmd = caps.get(1).map_or("", |m| m.as_str()).to_ascii_lowercase();
         let raw_args = caps.get(2).map_or("", |m| m.as_str()).trim();
-        let command = canonical_command(input_cmd);
+        let command = canonical_command(&input_cmd);
         match command {
             "quit" => {
                 if !raw_args.is_empty() {
@@ -4398,7 +4611,16 @@ impl ShellSession {
                 };
                 Ok(ShellAction::Continue(snap.format(false)?))
             }
+            "shortcuts" => Ok(ShellAction::Continue(format_shortcuts())),
             "model" => {
+                let root = self.current_root();
+                let loaded_fleet = crate::fleet::load_with_env(
+                    &root,
+                    Some(&self.installation),
+                    Some(&self.environment),
+                )
+                .ok();
+                let benchmarks = self.load_fleet_benchmarks();
                 if raw_args.is_empty() {
                     let model = self
                         .config
@@ -4408,7 +4630,62 @@ impl ShellSession {
                         .and_then(|t| t.to_utf8().ok())
                         .filter(|s| !s.is_empty())
                         .unwrap_or_else(|| "(unset)".to_owned());
-                    let out = format!("Model: {model}\nHost: {}\n", self.host_str());
+                    let ctx = domain::safe_integer(
+                        self.config.get("llm").and_then(|l| l.get("context_max")),
+                    )
+                    .map(format_context_compact)
+                    .unwrap_or_else(|| "-".to_owned());
+                    let mut out = format!(
+                        "Model: {model}\nHost: {} | Context: {ctx} | Mode: {}\n",
+                        self.host_str(),
+                        self.auto_route_mode
+                    );
+                    if let Some(ref fl) = loaded_fleet
+                        && !fl.profiles().is_empty()
+                    {
+                        out.push_str("\nConfigured 1-to-N Fleet Profiles:\n");
+                        for (idx, p) in fl.profiles().iter().enumerate() {
+                            let pv = p.as_value();
+                            let pid = pv
+                                .get("id")
+                                .and_then(Value::as_string)
+                                .and_then(|t| t.to_utf8().ok())
+                                .unwrap_or_default();
+                            let pmodel = pv
+                                .get("model")
+                                .and_then(Value::as_string)
+                                .and_then(|t| t.to_utf8().ok())
+                                .unwrap_or_default();
+                            let hw = pv
+                                .get("hardware")
+                                .and_then(Value::as_string)
+                                .and_then(|t| t.to_utf8().ok())
+                                .unwrap_or_else(|| "-".to_owned());
+                            let pctx = domain::safe_integer(pv.get("context_max"))
+                                .map(format_context_compact)
+                                .unwrap_or_else(|| "-".to_owned());
+                            let slots = domain::safe_integer(pv.get("concurrency")).unwrap_or(1);
+                            let tps = benchmarks
+                                .get(&pid)
+                                .filter(|b| b.tok_per_sec > 0.1)
+                                .map(|b| format!("{:.1} tok/s", b.tok_per_sec))
+                                .unwrap_or_else(|| "unbenchmarked".to_owned());
+                            let is_active = self.fleet_profile_id.as_deref() == Some(pid.as_str())
+                                || pmodel == model;
+                            let marker = if is_active { " [active]" } else { "" };
+                            out.push_str(&format!(
+                                "  {}. {:<19} {:<34} hw={:<15} ctx={:<5} slots={slots} ({tps}){marker}\n",
+                                idx + 1,
+                                pid,
+                                pmodel,
+                                hw,
+                                pctx
+                            ));
+                        }
+                        out.push_str(
+                            "\nSwitch instantly: /model <1..N | profile_id | model_id | auto> [--save]\n",
+                        );
+                    }
                     return Ok(ShellAction::Continue(self.redact_text(&out)?));
                 }
                 let parts = raw_args.split_whitespace().collect::<Vec<_>>();
@@ -4417,10 +4694,97 @@ impl ShellSession {
                     || parts[0].starts_with('-')
                     || (parts.len() == 2 && parts[1] != "--save")
                 {
-                    return Err(Error::type_error("Use /model [ID|clear] [--save]."));
+                    return Err(Error::type_error(
+                        "Use /model [#|profile_id|model_id|auto|clear] [--save].",
+                    ));
                 }
                 let save = parts.len() == 2;
+                if parts[0].eq_ignore_ascii_case("auto") {
+                    self.auto_route_mode = "auto".to_owned();
+                    self.route_next = true;
+                    return Ok(ShellAction::Continue(
+                        "Model routing set to auto (selects optimal live 1-to-N fleet endpoint per task difficulty & file scope).\n"
+                            .to_owned(),
+                    ));
+                }
+                if let Some(ref fl) = loaded_fleet {
+                    let matched_profile = if let Ok(num) = parts[0].parse::<usize>()
+                        && num >= 1
+                        && num <= fl.profiles().len()
+                    {
+                        Some(&fl.profiles()[num - 1])
+                    } else {
+                        fl.profiles().iter().find(|p| {
+                            p.as_value()
+                                .get("id")
+                                .and_then(Value::as_string)
+                                .and_then(|t| t.to_utf8().ok())
+                                .is_some_and(|id| id.eq_ignore_ascii_case(parts[0]))
+                        })
+                    };
+                    if let Some(profile) = matched_profile {
+                        let pv = profile.as_value();
+                        let pid = pv
+                            .get("id")
+                            .and_then(Value::as_string)
+                            .and_then(|t| t.to_utf8().ok())
+                            .unwrap_or_default();
+                        let pmodel = pv
+                            .get("model")
+                            .and_then(Value::as_string)
+                            .and_then(|t| t.to_utf8().ok())
+                            .unwrap_or_default();
+                        let pbase = pv
+                            .get("base_url")
+                            .and_then(Value::as_string)
+                            .and_then(|t| t.to_utf8().ok())
+                            .unwrap_or_default();
+                        let pctx = domain::safe_integer(pv.get("context_max"));
+                        let pkey = pv
+                            .get("api_key_env")
+                            .and_then(Value::as_string)
+                            .and_then(|t| t.to_utf8().ok());
+                        if save {
+                            let source = crate::cancel::CancellationSource::default();
+                            set_config_value(
+                                &self.installation,
+                                &self.cwd,
+                                "model",
+                                &pmodel,
+                                Some(&source.token()),
+                            )
+                            .await?;
+                        }
+                        let mut llm = self
+                            .config
+                            .get("llm")
+                            .cloned()
+                            .unwrap_or_else(|| Value::object(Vec::new()));
+                        domain::put(&mut llm, "model", Value::string(&pmodel))?;
+                        domain::put(&mut llm, "base_url", Value::string(&pbase))?;
+                        if let Some(ctx) = pctx {
+                            domain::put(&mut llm, "context_max", Value::Number(ctx as f64))?;
+                        }
+                        if let Some(k) = pkey.filter(|s| !s.trim().is_empty()) {
+                            domain::put(&mut llm, "api_key_env", Value::string(&k))?;
+                        }
+                        domain::put(&mut self.config, "llm", llm)?;
+                        self.fleet_profile_id = Some(pid.clone());
+                        self.auto_route_mode = "pinned".to_owned();
+                        self.route_next = false;
+                        self.sync_model_display();
+                        let ctx_str = pctx
+                            .map(format_context_compact)
+                            .unwrap_or_else(|| "-".to_owned());
+                        let out = format!(
+                            "Switched to fleet profile '{pid}':\nModel: {pmodel}\nHost: {} | Context: {ctx_str}\n",
+                            self.host_str()
+                        );
+                        return Ok(ShellAction::Continue(self.redact_text(&out)?));
+                    }
+                }
                 let selected = if parts[0] == "clear" {
+                    self.fleet_profile_id = None;
                     String::new()
                 } else {
                     let resolved = crate::run::resolve_publish_model(
@@ -6017,7 +6381,20 @@ impl ShellSession {
                 let out = self.handle_permissions_command(raw_args)?;
                 Ok(ShellAction::Continue(out))
             }
-            _ => Err(Error::new("Error", unknown.trim())),
+            _ => {
+                let suggestions = suggest_commands(&input_cmd);
+                let msg = if suggestions.is_empty() {
+                    format!(
+                        "Unknown command '/{input_cmd}'. Type / for the command palette or /help for all commands."
+                    )
+                } else {
+                    format!(
+                        "Unknown command '/{input_cmd}'. Did you mean {}? (Type / or /help for all commands.)",
+                        suggestions.join(", ")
+                    )
+                };
+                Err(Error::new("Error", msg))
+            }
         }
     }
 
@@ -17973,6 +18350,9 @@ fn common_prefix(matches: &[String]) -> String {
 
 fn slash_subcommand_candidates(cmd: &str) -> &'static [&'static str] {
     match cmd {
+        "/model" => &["auto", "clear"],
+        "/effort" => &["low", "medium", "high", "max"],
+        "/watch" | "/w" => &["--json"],
         "/queue" | "/q" => &[
             "list", "add", "edit", "next", "move", "pop", "pause", "resume", "run", "drop", "clear",
         ],
@@ -17984,7 +18364,13 @@ fn slash_subcommand_candidates(cmd: &str) -> &'static [&'static str] {
         "/schedule" | "/cron" => &["list", "add", "pause", "resume", "run", "drop", "clear"],
         "/autonomy" | "/auto" => &["status", "on", "off", "tick"],
         "/decompose" => &["--llm"],
-        "/dispatch" => &["--dry-run", "--max-parallel", "--max-retries", "--plan"],
+        "/dispatch" => &[
+            "--bench",
+            "--dry-run",
+            "--max-parallel",
+            "--max-retries",
+            "--plan",
+        ],
         "/attach" | "/paste" => &["list", "clear", "drop"],
         _ => &[],
     }
@@ -21185,6 +21571,23 @@ mod tests {
         quiet_session.verbosity = Verbosity::Quiet;
         let watch_quiet = quiet_session.format_live_watch_snapshot(5, false)?;
         assert!(watch_quiet.starts_with("watch[quiet] "));
+
+        let palette = quiet_session.dispatch_line("/").await?;
+        assert!(
+            matches!(palette, ShellAction::Continue(ref s) if s.contains("Quick Command Palette"))
+        );
+        let shortcuts = quiet_session.dispatch_line("/shortcuts").await?;
+        assert!(matches!(shortcuts, ShellAction::Continue(ref s) if s.contains("Ctrl+R")));
+        let typo_res = quiet_session.dispatch_line("/models").await;
+        assert!(
+            matches!(typo_res, Err(ref e) if e.message.contains("Did you mean") && e.message.contains("/model"))
+        );
+        assert!(suggest_commands("insite").iter().any(|s| s == "/insight"));
+        assert!(suggest_commands("wtach").iter().any(|s| s == "/watch"));
+        let auto_mode = quiet_session.dispatch_line("/model auto").await?;
+        assert!(
+            matches!(auto_mode, ShellAction::Continue(ref s) if s.contains("Model routing set to auto"))
+        );
 
         let sample_fleet = crate::fleet::validate(&Value::object(vec![(
             "profiles",

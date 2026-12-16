@@ -1022,8 +1022,22 @@ pub struct Loaded {
 
 impl Loaded {
     pub fn require_current(&self) -> Result<(), Error> {
+        let target_has_private = if self.target != self.root {
+            match private_config(&self.target) {
+                Ok(v) => v.is_some(),
+                Err(err) => {
+                    if is_wsl_mounted_drive(&self.target) {
+                        false
+                    } else {
+                        return Err(err);
+                    }
+                }
+            }
+        } else {
+            false
+        };
         if private_config(&self.root)? != self.seal
-            || self.target != self.root && private_config(&self.target)?.is_some()
+            || target_has_private
             || self.critic.is_some()
                 && private_settings(&self.fleet_root, settings::Name::Fleet)? != self.critic_seal
         {
@@ -1194,14 +1208,37 @@ pub fn resolve_config_root(installation: &Path, cwd: &Path) -> Result<PathBuf, E
     resolve_config_root_with_env(installation, cwd, None)
 }
 
+fn is_wsl_mounted_drive(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        let s = path.to_string_lossy();
+        let bytes = s.as_bytes();
+        bytes.len() >= 6
+            && &bytes[..5] == b"/mnt/"
+            && bytes[5].is_ascii_alphabetic()
+            && (bytes.len() == 6 || bytes[6] == b'/')
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        false
+    }
+}
+
 pub fn resolve_config_root_with_env(
     installation: &Path,
     cwd: &Path,
     environment: Option<&Value>,
 ) -> Result<PathBuf, Error> {
     let project = shared_config_root(cwd)?;
-    if private_config(&project)?.is_some() {
-        return Ok(project);
+    match private_config(&project) {
+        Ok(Some(_)) => return Ok(project),
+        Ok(None) => {}
+        Err(err) => {
+            if !is_wsl_mounted_drive(&project) {
+                return Err(err);
+            }
+        }
     }
     if let Some(machine) = machine_config_root(environment)? {
         if private_config(&machine)?.is_some() {
@@ -1223,8 +1260,14 @@ pub fn resolve_fleet_root_with_env(
     environment: Option<&Value>,
 ) -> Result<PathBuf, Error> {
     let project = shared_config_root(cwd)?;
-    if private_settings(&project, settings::Name::Fleet)?.is_some() {
-        return Ok(project);
+    match private_settings(&project, settings::Name::Fleet) {
+        Ok(Some(_)) => return Ok(project),
+        Ok(None) => {}
+        Err(err) => {
+            if !is_wsl_mounted_drive(&project) {
+                return Err(err);
+            }
+        }
     }
     if let Some(machine) = machine_config_root(environment)? {
         if private_settings(&machine, settings::Name::Fleet)?.is_some() {
@@ -1394,7 +1437,17 @@ pub fn load(installation: &Path, cwd: &Path, environment: &Value) -> Result<Load
     }
     let target = shared_config_root(cwd)?;
     let machine = machine_config_root(Some(environment))?;
-    let (root, seal) = match private_config(&target)? {
+    let target_cfg = match private_config(&target) {
+        Ok(v) => v,
+        Err(err) => {
+            if is_wsl_mounted_drive(&target) {
+                None
+            } else {
+                return Err(err);
+            }
+        }
+    };
+    let (root, seal) = match target_cfg {
         Some(source) => (target.clone(), Some(source)),
         None => {
             let mut found_machine = None;
