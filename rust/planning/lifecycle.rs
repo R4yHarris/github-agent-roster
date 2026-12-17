@@ -287,9 +287,6 @@ fn inject_explicit_new_files(
     options: &DraftOptions<'_>,
     scope: &intake::Requirements,
 ) -> Text {
-    if !scope.explicit || scope.files.is_empty() {
-        return task.clone();
-    }
     let Some(grounding) = options.grounding else {
         return task.clone();
     };
@@ -297,8 +294,24 @@ fn inject_explicit_new_files(
     if task_str.contains("\n## New files\n") {
         return task.clone();
     }
-    let new_files = scope
-        .files
+    let ask_lower = task_str
+        .split_once("## Ask\n")
+        .map_or("", |(_, tail)| tail)
+        .to_ascii_lowercase();
+    let candidates: Vec<String> = if scope.explicit && !scope.files.is_empty() {
+        scope.files.clone()
+    } else {
+        let parsed = task::files_allowed(&Value::string(&task_str)).unwrap_or_default();
+        parsed
+            .into_iter()
+            .filter(|file| {
+                !file.contains('*')
+                    && !grounding.index.files.contains(file)
+                    && ask_lower.contains(&file.to_ascii_lowercase())
+            })
+            .collect()
+    };
+    let new_files = candidates
         .iter()
         .filter(|file| !file.contains('*') && !grounding.index.files.contains(file))
         .map(|file| format!("- `{file}`"))

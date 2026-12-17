@@ -442,6 +442,15 @@ pub fn commands() -> &'static [CommandPage] {
             aliases: &["w"],
         },
         CommandPage {
+            name: "cd",
+            group: "Session",
+            usage: "/cd <REPO_NAME|PATH>",
+            description: "Switch active target repository or directory (supports discovered repo names like Barberlytics or explicit paths).",
+            example: "/cd Barberlytics",
+            flags: &[],
+            aliases: &["repo"],
+        },
+        CommandPage {
             name: "shortcuts",
             group: "Session",
             usage: "/shortcuts",
@@ -977,6 +986,54 @@ fn stdout_draw_lock() -> &'static std::sync::Mutex<()> {
     LOCK.get_or_init(|| std::sync::Mutex::new(()))
 }
 
+#[derive(Debug, Clone)]
+struct ActiveDockState {
+    typed: String,
+    color: bool,
+    output_row: usize,
+    last_footer: String,
+}
+
+fn active_dock_state() -> &'static std::sync::Mutex<Option<ActiveDockState>> {
+    static DOCK: std::sync::OnceLock<std::sync::Mutex<Option<ActiveDockState>>> =
+        std::sync::OnceLock::new();
+    DOCK.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+fn paint_pinned_thinking_dock_locked(dock: &ActiveDockState, footer_override: Option<&str>) {
+    let (cols, rows) = terminal_dimensions();
+    let w = cols.max(24);
+    let h = rows.max(8);
+    let dock_top = h.saturating_sub(3);
+    let rule = RULE_CHAR.repeat(w.saturating_sub(1));
+    let prompt_plain = "roster> ";
+    let max_input = w.saturating_sub(prompt_plain.len() + 2).max(8);
+    let typed_chars: Vec<char> = dock.typed.chars().collect();
+    let skip = typed_chars.len().saturating_sub(max_input);
+    let vis_typed: String = typed_chars.iter().skip(skip).collect();
+    let input_display = if vis_typed.is_empty() && dock.color {
+        "\x1b[90mtype /steer <note> or /queue <ask> while working...\x1b[0m".to_owned()
+    } else if vis_typed.is_empty() {
+        "type /steer <note> or /queue <ask> while working...".to_owned()
+    } else {
+        vis_typed.clone()
+    };
+    let cursor_col = prompt_plain.len() + vis_typed.chars().count() + 1;
+    let footer = footer_override.unwrap_or(&dock.last_footer);
+    let seq = format!(
+        "\x1b[?25l\x1b[{dock_top};1H\x1b[2K{}\x1b[{};1H\x1b[2K{}{input_display}\x1b[{};1H\x1b[2K{}\x1b[{};1H\x1b[2K{footer}\x1b[{};{cursor_col}H\x1b[?25h",
+        ansi_paint(&rule, "label", dock.color),
+        dock_top + 1,
+        ansi_paint(prompt_plain, "label", dock.color),
+        dock_top + 2,
+        ansi_paint(&rule, "label", dock.color),
+        dock_top + 3,
+        dock_top + 1
+    );
+    let mut out = std::io::stdout();
+    let _ = out.write_all(seq.as_bytes()).and_then(|()| out.flush());
+}
+
 pub fn format_spinner_clear_seq(prev_written_chars: usize, cur_cols: usize) -> String {
     let wrapped_rows = if prev_written_chars == 0 || cur_cols == 0 {
         1
@@ -1077,12 +1134,22 @@ impl LiveActivityIndicator {
                     );
                     {
                         let _guard = stdout_draw_lock().lock();
-                        let old_len = prev_c.swap(vis_len, std::sync::atomic::Ordering::Relaxed);
-                        let clear = format_spinner_clear_seq(old_len, cols);
-                        let mut out = std::io::stdout();
-                        let _ = out
-                            .write_all(format!("{clear}{rendered}").as_bytes())
-                            .and_then(|()| out.flush());
+                        let mut dock_opt = match active_dock_state().lock() {
+                            Ok(g) => g,
+                            Err(p) => p.into_inner(),
+                        };
+                        if let Some(ref mut dock) = *dock_opt {
+                            dock.last_footer = rendered;
+                            paint_pinned_thinking_dock_locked(dock, None);
+                        } else {
+                            let old_len =
+                                prev_c.swap(vis_len, std::sync::atomic::Ordering::Relaxed);
+                            let clear = format_spinner_clear_seq(old_len, cols);
+                            let mut out = std::io::stdout();
+                            let _ = out
+                                .write_all(format!("{clear}{rendered}").as_bytes())
+                                .and_then(|()| out.flush());
+                        }
                     }
                     tick = tick.wrapping_add(1);
                     std::thread::sleep(std::time::Duration::from_millis(120));
@@ -1118,9 +1185,31 @@ impl LiveActivityIndicator {
             return;
         }
         let elapsed = format_elapsed_compact(self.turn_started.elapsed().as_secs_f64());
-        let cols = terminal_columns();
+        let (cols, rows) = terminal_dimensions();
         let clean: String = detail.chars().take(240).collect();
         let _guard = stdout_draw_lock().lock();
+        let mut dock_opt = match active_dock_state().lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if let Some(ref mut dock) = *dock_opt {
+            let max_scroll_row = rows.saturating_sub(4).max(1);
+            let r = dock.output_row.clamp(1, max_scroll_row);
+            let line = if self.color {
+                format!(
+                    "\x1b[?25l\x1b[{r};1H\x1b[2K  \x1b[36m●\x1b[0m \x1b[90m[{elapsed}]\x1b[0m \x1b[1m{tag}\x1b[0m: {clean}\r\n"
+                )
+            } else {
+                format!("\x1b[{r};1H\x1b[2K  * [{elapsed}] {tag}: {clean}\r\n")
+            };
+            let mut out = std::io::stdout();
+            let _ = out.write_all(line.as_bytes()).and_then(|()| out.flush());
+            if dock.output_row < max_scroll_row {
+                dock.output_row += 1;
+            }
+            paint_pinned_thinking_dock_locked(dock, None);
+            return;
+        }
         let old_len = self.prev_len.swap(0, std::sync::atomic::Ordering::Relaxed);
         let clear = format_spinner_clear_seq(old_len, cols);
         let line = if self.color {
@@ -1140,6 +1229,13 @@ impl LiveActivityIndicator {
             let _ = h.join();
             let cols = terminal_columns();
             let _guard = stdout_draw_lock().lock();
+            let is_docked = match active_dock_state().lock() {
+                Ok(g) => g.is_some(),
+                Err(p) => p.into_inner().is_some(),
+            };
+            if is_docked {
+                return;
+            }
             let old_len = self.prev_len.swap(0, std::sync::atomic::Ordering::Relaxed);
             let clear = format_spinner_clear_seq(old_len, cols);
             let restore = if self.color { "\x1b[?25h" } else { "" };
@@ -3636,6 +3732,7 @@ pub struct ShellSession {
     pub session_prompt_tokens: u64,
     pub session_completion_tokens: u64,
     pub turn_history: Vec<TurnTelemetry>,
+    pub active_repo_root: Option<PathBuf>,
 }
 
 impl ShellSession {
@@ -3836,6 +3933,7 @@ impl ShellSession {
             session_prompt_tokens: 0,
             session_completion_tokens: 0,
             turn_history: Vec::new(),
+            active_repo_root: None,
         })
     }
 
@@ -3868,6 +3966,11 @@ impl ShellSession {
             {
                 return PathBuf::from(&git_repo.path);
             }
+        }
+        if let Some(ref active) = self.active_repo_root
+            && active.is_dir()
+        {
+            return active.clone();
         }
         if let Some(ref ask_f) = self.last_ask_file {
             if let Some(anc) = ask_f.ancestors().find(|a| a.join(".git").exists()) {
@@ -4311,7 +4414,9 @@ impl ShellSession {
             }
             return Ok(ShellAction::Continue(String::new()));
         }
-        let _ = self.history.record(text, false);
+        if !text.starts_with('/') && text != "exit" {
+            let _ = self.history.record(text, false);
+        }
         if text == "exit" {
             return Ok(ShellAction::Exit);
         }
@@ -4893,6 +4998,58 @@ impl ShellSession {
                     .await?
                 };
                 Ok(ShellAction::Continue(snap.format(false)?))
+            }
+            "cd" => {
+                let target_arg = raw_args.trim();
+                let repos = discover_repositories(&self.cwd, &self.environment);
+                if target_arg.is_empty() {
+                    let active = self
+                        .active_repo_root
+                        .as_ref()
+                        .unwrap_or(&self.cwd)
+                        .display()
+                        .to_string();
+                    let mut out = format!("Active repository: {active}\n");
+                    if !repos.is_empty() {
+                        out.push_str("\nDiscovered repositories (use /cd <name|path>):\n");
+                        for r in repos.iter().take(15) {
+                            out.push_str(&format!("  - {:<28} {}\n", r.name, r.path));
+                        }
+                    }
+                    return Ok(ShellAction::Continue(out));
+                }
+                let direct_path = paths::resolve(&self.cwd, Path::new(target_arg)).ok();
+                let resolved = if let Some(dp) = direct_path.filter(|p| p.is_dir()) {
+                    dp
+                } else {
+                    let needle = target_arg.to_ascii_lowercase();
+                    repos
+                        .iter()
+                        .find(|r| r.name.eq_ignore_ascii_case(target_arg))
+                        .or_else(|| {
+                            repos
+                                .iter()
+                                .find(|r| r.name.to_ascii_lowercase().contains(&needle))
+                        })
+                        .map(|r| PathBuf::from(&r.path))
+                        .ok_or_else(|| {
+                            Error::new(
+                                "Error",
+                                format!(
+                                    "Directory or repository '{target_arg}' not found. Run /cd with no arguments to list discovered repositories."
+                                ),
+                            )
+                        })?
+                };
+                self.cwd = resolved.clone();
+                self.active_repo_root = Some(resolved.clone());
+                let branch = run_banner_git(&resolved, &["rev-parse", "--abbrev-ref", "HEAD"])
+                    .unwrap_or_else(|_| "-".to_owned());
+                let _ = domain::put(&mut self.display, "branch", Value::string(&branch));
+                Ok(ShellAction::Continue(format!(
+                    "Switched active workspace -> {} (branch: {branch})\n",
+                    resolved.display()
+                )))
             }
             "shortcuts" => Ok(ShellAction::Continue(format_shortcuts())),
             "turns" => {
@@ -9132,6 +9289,12 @@ impl ShellSession {
         let drives = discover_drives(&self.cwd, &self.environment);
         let repos = discover_repositories(&self.cwd, &self.environment);
         let matched = match_target_repositories(text, &repos, &self.cwd);
+        if let Some(first_repo) = matched.first() {
+            let rp = PathBuf::from(&first_repo.path);
+            if rp.is_dir() {
+                self.active_repo_root = Some(rp);
+            }
+        }
         indicator.log_event(
             Verbosity::Verbose,
             "Discovered",
@@ -13430,8 +13593,42 @@ impl ShellSession {
                     "Efficiency: total={total_s:.1}s (prep={prep_s:.1}s, planner={planner_s:.1}s, coder={coder_s:.1}s, reviewer={reviewer_s:.1}s) | tokens_in={total_in} tokens_out={total_out} ({tok_per_s:.1} out_tok/s) | planner={p_in}/{p_out} coder={c_in}/{c_out} reviewer={r_in}/{r_out} | continuations={total_cont} (first_try={})\n",
                     passed && total_cont == 0
                 ));
-                for sp in synced_paths {
-                    formatted.push_str(&format!("Wrote file: {sp}\n"));
+                if passed {
+                    formatted.push_str("\n✓ Delivery VERIFIED\n");
+                    if synced_paths.is_empty() {
+                        formatted.push_str(&format!(
+                            "  Worktree changes live at: {}\n",
+                            outcome.worktree.display()
+                        ));
+                    } else {
+                        for sp in &synced_paths {
+                            let sz = fs::metadata(sp).map(|m| m.len()).unwrap_or(0);
+                            formatted.push_str(&format!("  + Wrote file: {sp} ({sz} bytes)\n"));
+                        }
+                    }
+                } else {
+                    formatted.push_str("\n✗ Delivery UNVERIFIED (no workspace files modified)\n");
+                    if let Ok(task_md) = fs::read_to_string(outcome.worktree.join("TASK.md"))
+                        && let Some((_, notes)) = task_md.split_once("## Critic notes")
+                    {
+                        let snippet: String = notes
+                            .split("\n## ")
+                            .next()
+                            .unwrap_or("")
+                            .trim()
+                            .chars()
+                            .take(400)
+                            .collect();
+                        if !snippet.is_empty() {
+                            formatted.push_str(&format!("  Reason (Critic): {snippet}\n"));
+                        }
+                    }
+                    if let Ok(review_md) = fs::read_to_string(outcome.worktree.join("REVIEW.md")) {
+                        let snippet: String = review_md.trim().chars().take(360).collect();
+                        if !snippet.is_empty() {
+                            formatted.push_str(&format!("  Review: {snippet}\n"));
+                        }
+                    }
                 }
                 Ok(formatted)
             }
@@ -19262,8 +19459,9 @@ pub fn compute_slash_popup(input: &str, fleet_items: &[(String, String)]) -> Vec
             .collect();
     }
     let needle = trimmed_start[1..].to_ascii_lowercase();
-    const FEATURED: [&str; 18] = [
+    const FEATURED: [&str; 19] = [
         "model",
+        "cd",
         "insight",
         "watch",
         "verbosity",
@@ -20772,29 +20970,70 @@ impl LiveRunInputGuard {
                 match recv {
                     Ok(Some(bytes)) => {
                         let text = String::from_utf8_lossy(&bytes);
+                        let mut changed_input = false;
                         for ch in text.chars() {
                             match ch {
                                 '\r' | '\n' => {
                                     let submitted = std::mem::take(&mut line_buf);
-                                    if let Some(msg) = route_live_run_line(
+                                    let routed = route_live_run_line(
                                         &submitted,
                                         &steering_inbox,
                                         &live_queue,
-                                    ) {
-                                        let _guard = stdout_draw_lock().lock();
+                                    );
+                                    let _guard = stdout_draw_lock().lock();
+                                    let mut dock_opt = match active_dock_state().lock() {
+                                        Ok(g) => g,
+                                        Err(p) => p.into_inner(),
+                                    };
+                                    if let Some(ref mut dock) = *dock_opt {
+                                        dock.typed.clear();
+                                        if let Some(ref msg) = routed {
+                                            let (_, rows) = terminal_dimensions();
+                                            let max_r = rows.saturating_sub(4).max(1);
+                                            let r = dock.output_row.clamp(1, max_r);
+                                            let mut out = std::io::stdout();
+                                            let _ = out
+                                                .write_all(
+                                                    format!(
+                                                        "\x1b[?25l\x1b[{r};1H\x1b[2K  ● {msg}\r\n"
+                                                    )
+                                                    .as_bytes(),
+                                                )
+                                                .and_then(|()| out.flush());
+                                            if dock.output_row < max_r {
+                                                dock.output_row += 1;
+                                            }
+                                        }
+                                        paint_pinned_thinking_dock_locked(dock, None);
+                                    } else if let Some(ref msg) = routed {
                                         let mut out = std::io::stdout();
                                         let _ = out
                                             .write_all(format!("\r\x1b[2K  ● {msg}").as_bytes())
                                             .and_then(|()| out.flush());
                                     }
+                                    changed_input = false;
                                 }
                                 '\x08' | '\x7f' => {
-                                    line_buf.pop();
+                                    if line_buf.pop().is_some() {
+                                        changed_input = true;
+                                    }
                                 }
                                 c if !c.is_control() => {
                                     line_buf.push(c);
+                                    changed_input = true;
                                 }
                                 _ => {}
+                            }
+                        }
+                        if changed_input {
+                            let _guard = stdout_draw_lock().lock();
+                            let mut dock_opt = match active_dock_state().lock() {
+                                Ok(g) => g,
+                                Err(p) => p.into_inner(),
+                            };
+                            if let Some(ref mut dock) = *dock_opt {
+                                dock.typed = line_buf.clone();
+                                paint_pinned_thinking_dock_locked(dock, None);
                             }
                         }
                     }
@@ -20816,6 +21055,23 @@ impl Drop for LiveRunInputGuard {
         self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
         if let Some(h) = self.handle.take() {
             let _ = h.join();
+        }
+        let _guard = stdout_draw_lock().lock();
+        let prev = match active_dock_state().lock() {
+            Ok(mut g) => g.take(),
+            Err(p) => p.into_inner().take(),
+        };
+        if let Some(dock) = prev {
+            let (_, rows) = terminal_dimensions();
+            let dock_top = rows.saturating_sub(3);
+            let mut seq = String::from("\x1b[?25l\x1b[r");
+            for r in dock_top..=rows {
+                seq.push_str(&format!("\x1b[{r};1H\x1b[2K"));
+            }
+            let r = dock.output_row.clamp(1, rows.saturating_sub(4).max(1));
+            seq.push_str(&format!("\x1b[{r};1H\x1b[?25h"));
+            let mut out = std::io::stdout();
+            let _ = out.write_all(seq.as_bytes()).and_then(|()| out.flush());
         }
     }
 }
@@ -21177,10 +21433,17 @@ pub async fn start_repl(
                     Ok(g) => g.len(),
                     Err(p) => p.into_inner().len(),
                 };
+                let repo_label = session
+                    .active_repo_root
+                    .as_ref()
+                    .unwrap_or(&session.cwd)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("workspace");
                 let sess_s =
                     format_elapsed_compact(session.session_started_at.elapsed().as_secs_f64());
                 let mut parts = vec![
-                    format!("idle │ {model} ({effort})"),
+                    format!("idle │ {repo_label} │ {model} ({effort})"),
                     format!("{ctx_used} / {ctx_max}"),
                     session.verbosity.as_str().to_owned(),
                     format!("sess {sess_s}"),
@@ -21199,12 +21462,16 @@ pub async fn start_repl(
             };
 
             let pastes_dir = session.session_storage_root().join("pastes");
-            let mut editor = LineEditor::new(
-                session.history.lines().to_vec(),
-                session.pending_secret.is_some(),
-            )
-            .with_cwd(&session.cwd)
-            .with_pastes_dir(&pastes_dir);
+            let prompt_history: Vec<String> = session
+                .history
+                .lines()
+                .iter()
+                .filter(|l| !l.trim_start().starts_with('/'))
+                .cloned()
+                .collect();
+            let mut editor = LineEditor::new(prompt_history, session.pending_secret.is_some())
+                .with_cwd(&session.cwd)
+                .with_pastes_dir(&pastes_dir);
             let mut pending_bytes = Vec::new();
             let mut popup_sel = 0_usize;
             let mut popup_dismissed = false;
@@ -21243,21 +21510,24 @@ pub async fn start_repl(
                 };
                 match res {
                     Ok(Some(chunk)) => {
-                        let cur_popup = if popup_dismissed || session.pending_secret.is_some() {
+                        let cur_popup = if popup_dismissed
+                            || session.pending_secret.is_some()
+                            || editor.history_index.is_some()
+                        {
                             Vec::new()
                         } else {
                             compute_slash_popup(&editor.text(), &fleet_popup_items)
                         };
                         let mut handled_popup_key = false;
                         if !cur_popup.is_empty() {
-                            if chunk == b"\x1b[A" {
+                            if chunk == b"\x1b[A" && cur_popup.len() > 1 {
                                 popup_sel = if popup_sel == 0 {
                                     cur_popup.len() - 1
                                 } else {
                                     popup_sel - 1
                                 };
                                 handled_popup_key = true;
-                            } else if chunk == b"\x1b[B" {
+                            } else if chunk == b"\x1b[B" && cur_popup.len() > 1 {
                                 popup_sel = (popup_sel + 1) % cur_popup.len();
                                 handled_popup_key = true;
                             } else if chunk == b"\x1b" {
@@ -21310,7 +21580,9 @@ pub async fn start_repl(
                         match editor.feed_bytes(&mut pending_bytes, &chunk) {
                             EditorStep::Continue { .. } => {
                                 popup_dismissed = false;
-                                let next_popup = if session.pending_secret.is_some() {
+                                let next_popup = if session.pending_secret.is_some()
+                                    || editor.history_index.is_some()
+                                {
                                     Vec::new()
                                 } else {
                                     compute_slash_popup(&editor.text(), &fleet_popup_items)
@@ -21400,23 +21672,46 @@ pub async fn start_repl(
                                         .clone();
                                 }
                                 let dock_top = rows.saturating_sub(3);
+                                let scroll_bottom = rows.saturating_sub(4).max(1);
                                 let clear_top = dock_top.saturating_sub(prev_popup_rows);
                                 let mut clear_seq = String::from("\x1b[?25l");
-                                for r in clear_top..=rows {
+                                for r in clear_top..dock_top {
                                     clear_seq.push_str(&format!("\x1b[{r};1H\x1b[2K"));
                                 }
-                                let echo_row = output_cursor_row.min(rows.saturating_sub(4).max(1));
+                                let echo_row = output_cursor_row.clamp(1, scroll_bottom);
                                 let echo_line = if session.pending_secret.is_some() {
                                     "Secret: ********".to_owned()
                                 } else {
                                     format!("{}{line}", ansi_paint("roster> ", "label", color))
                                 };
                                 clear_seq.push_str(&format!(
-                                    "\x1b[{echo_row};1H\x1b[2K{echo_line}\r\n\x1b[?25h"
+                                    "\x1b[1;{scroll_bottom}r\x1b[{echo_row};1H\x1b[2K{echo_line}\r\n"
                                 ));
-                                let _ = stdout
-                                    .write_all(clear_seq.as_bytes())
-                                    .and_then(|()| stdout.flush());
+                                {
+                                    let _guard = stdout_draw_lock().lock();
+                                    let _ = stdout
+                                        .write_all(clear_seq.as_bytes())
+                                        .and_then(|()| stdout.flush());
+                                    let next_out_row = (echo_row + 1).min(scroll_bottom);
+                                    let init_dock = ActiveDockState {
+                                        typed: String::new(),
+                                        color,
+                                        output_row: next_out_row,
+                                        last_footer: ansi_paint(
+                                            &format!(
+                                                "Working · {} · type /steer or /queue",
+                                                session.active_model_label()
+                                            ),
+                                            "white",
+                                            color,
+                                        ),
+                                    };
+                                    paint_pinned_thinking_dock_locked(&init_dock, None);
+                                    match active_dock_state().lock() {
+                                        Ok(mut g) => *g = Some(init_dock),
+                                        Err(p) => *p.into_inner() = Some(init_dock),
+                                    }
+                                }
                                 received = Some(line);
                                 break;
                             }
@@ -21494,10 +21789,17 @@ pub async fn start_repl(
         #[cfg(unix)]
         let Some(trimmed_line) = ({
             let pastes_dir = session.session_storage_root().join("pastes");
+            let prompt_history: Vec<String> = session
+                .history
+                .lines()
+                .iter()
+                .filter(|l| !l.trim_start().starts_with('/'))
+                .cloned()
+                .collect();
             read_interactive_line(
                 &mut stdout,
                 &current_prompt,
-                session.history.lines(),
+                &prompt_history,
                 session.pending_secret.is_some(),
                 cols,
                 &session.cwd,
@@ -23350,6 +23652,15 @@ mod tests {
         assert!(dock.contains("\x1b[27;1H"));
         assert!(dock.contains("\x1b[30;1H"));
         assert!(dock.contains("▸ /model"));
+        let _ = quiet_session.dispatch_line("/model").await?;
+        let _ = quiet_session.dispatch_line("/verbosity verbose").await?;
+        assert!(
+            !quiet_session
+                .history
+                .lines()
+                .iter()
+                .any(|l| l.trim_start().starts_with('/'))
+        );
 
         let sample_fleet = crate::fleet::validate(&Value::object(vec![(
             "profiles",
