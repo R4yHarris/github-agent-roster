@@ -21164,9 +21164,7 @@ impl LiveRunInputGuard {
                                     if submitted.trim().is_empty() {
                                         continue;
                                     }
-                                    let routed = if is_tab_queue
-                                        && !submitted.trim_start().starts_with('/')
-                                    {
+                                    let routed = if is_tab_queue {
                                         route_live_run_line(
                                             &format!("/queue {}", submitted.trim()),
                                             &steering_inbox,
