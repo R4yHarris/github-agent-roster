@@ -1143,6 +1143,71 @@ pub struct BackgroundAgentEntry {
 
 pub type BackgroundAgentRegistry = std::sync::Arc<std::sync::Mutex<Vec<BackgroundAgentEntry>>>;
 
+fn display_char_width(ch: char) -> usize {
+    let cp = ch as u32;
+    if cp >= 0x1F300 || (0x2600..=0x27BF).contains(&cp) {
+        2
+    } else {
+        1
+    }
+}
+
+fn truncate_display_width(s: &str, max_cols: usize) -> String {
+    let mut out = String::new();
+    let mut used = 0_usize;
+    for ch in s.chars() {
+        let cw = display_char_width(ch);
+        if used + cw > max_cols {
+            break;
+        }
+        out.push(ch);
+        used += cw;
+    }
+    out
+}
+
+#[cfg(not(unix))]
+fn render_reflowed_transcript_tail(
+    lines: &[String],
+    cols: usize,
+    max_rows: usize,
+) -> (String, usize) {
+    if lines.is_empty() || max_rows == 0 {
+        return (String::new(), 1);
+    }
+    let wrap_w = cols.saturating_sub(1).max(20);
+    let mut visual_lines: Vec<String> = Vec::new();
+    for raw in lines {
+        let clean = strip_vt_only(raw);
+        let trimmed_cr = clean.trim_end_matches('\r');
+        if trimmed_cr.is_empty() {
+            visual_lines.push(String::new());
+            continue;
+        }
+        let mut cur = String::new();
+        let mut cur_w = 0_usize;
+        for ch in trimmed_cr.chars() {
+            let cw = display_char_width(ch);
+            if cur_w + cw > wrap_w && !cur.is_empty() {
+                visual_lines.push(std::mem::take(&mut cur));
+                cur_w = 0;
+            }
+            cur.push(ch);
+            cur_w += cw;
+        }
+        visual_lines.push(cur);
+    }
+    let keep = visual_lines.len().min(max_rows);
+    let start = visual_lines.len().saturating_sub(keep);
+    let mut out = String::new();
+    for (idx, line) in visual_lines[start..].iter().enumerate() {
+        let r = idx + 1;
+        out.push_str(&format!("\x1b[{r};1H\x1b[2K{line}"));
+    }
+    let next_row = (keep + 1).min(max_rows).max(1);
+    (out, next_row)
+}
+
 #[derive(Debug, Clone)]
 struct ActiveDockState {
     typed: String,
@@ -1153,6 +1218,8 @@ struct ActiveDockState {
     pending_steer: Vec<String>,
     pending_queue: Vec<String>,
     prev_tray_rows: usize,
+    last_cols: usize,
+    last_rows: usize,
 }
 
 fn active_dock_state() -> &'static std::sync::Mutex<Option<ActiveDockState>> {
@@ -1194,7 +1261,14 @@ fn paint_pinned_thinking_dock_locked(dock: &mut ActiveDockState, footer_override
     let tray_lines = format_live_tray_lines(&dock.pending_steer, &dock.pending_queue, w);
     let tray_rows = tray_lines.len().min(h.saturating_sub(6));
     let mut seq = String::from("\x1b[?25l");
-    if dock.prev_tray_rows > tray_rows {
+    if (w, h) != (dock.last_cols, dock.last_rows) {
+        let scroll_bottom = dock_top.saturating_sub(tray_rows + 1).max(1);
+        seq.push_str(&format!("\x1b[r\x1b[3J\x1b[H\x1b[J\x1b[1;{scroll_bottom}r"));
+        dock.output_row = 1;
+        dock.prev_tray_rows = tray_rows;
+        dock.last_cols = w;
+        dock.last_rows = h;
+    } else if dock.prev_tray_rows > tray_rows {
         let clr_start = dock_top.saturating_sub(dock.prev_tray_rows);
         let clr_end = dock_top.saturating_sub(tray_rows);
         for r in clr_start..clr_end {
@@ -1244,19 +1318,18 @@ fn paint_pinned_thinking_dock_locked(dock: &mut ActiveDockState, footer_override
         vis_typed
     };
     let cursor_col = prompt_plain.len() + cur_idx.saturating_sub(skip) + 1;
-    let base_footer = footer_override.unwrap_or(&dock.last_footer);
+    let base_footer_plain = strip_vt_only(footer_override.unwrap_or(&dock.last_footer));
     let bg_n = ACTIVE_BG_AGENT_COUNT.load(std::sync::atomic::Ordering::Relaxed);
-    let footer = if bg_n > 0 {
-        let badge = format!(" │ ⚡ {} agents (1 fg + {bg_n} bg) · /agents", bg_n + 1);
-        let styled_badge = if dock.color {
-            format!("\x1b[93m{badge}\x1b[0m")
-        } else {
-            badge
-        };
-        format!("{base_footer}{styled_badge}")
+    let footer_plain = if bg_n > 0 {
+        format!(
+            "{base_footer_plain} │ ⚡ {} agents (1 fg + {bg_n} bg) · /agents",
+            bg_n + 1
+        )
     } else {
-        base_footer.to_owned()
+        base_footer_plain
     };
+    let footer_clipped = truncate_display_width(&footer_plain, w.saturating_sub(2));
+    let footer = ansi_paint(&footer_clipped, "white", dock.color);
     seq.push_str(&format!(
         "\x1b[{dock_top};1H\x1b[2K{}\x1b[{};1H\x1b[2K{}{input_display}\x1b[{};1H\x1b[2K{}\x1b[{};1H\x1b[2K{footer}\x1b[{};{cursor_col}H\x1b[?25h",
         ansi_paint(&rule, "label", dock.color),
@@ -20886,7 +20959,7 @@ pub fn render_bottom_dock_and_popup(
         visible_input
     };
 
-    let status_clipped: String = status_line.chars().take(w.saturating_sub(1)).collect();
+    let status_clipped = truncate_display_width(status_line, w.saturating_sub(2));
     out.push_str(&format!(
         "\x1b[{dock_top};1H\x1b[2K{}",
         ansi_paint(&rule, "label", color)
@@ -22672,6 +22745,8 @@ pub async fn start_repl(
     let win_stdin = WindowsPersistentStdin::spawn();
     #[cfg(not(unix))]
     let mut output_cursor_row: usize = 8;
+    #[cfg(not(unix))]
+    let mut transcript_lines: Vec<String> = Vec::new();
     loop {
         if session.autonomy_enabled {
             let now_epoch = std::time::SystemTime::now()
@@ -23158,7 +23233,16 @@ pub async fn start_repl(
                                         pending_steer: init_steers,
                                         pending_queue: session.ask_queue.clone(),
                                         prev_tray_rows: 0,
+                                        last_cols: cols.max(24),
+                                        last_rows: rows.max(8),
                                     };
+                                    if session.pending_secret.is_none() {
+                                        transcript_lines.push(format!("roster> {line}"));
+                                        if transcript_lines.len() > 240 {
+                                            let drain = transcript_lines.len() - 240;
+                                            transcript_lines.drain(0..drain);
+                                        }
+                                    }
                                     paint_pinned_thinking_dock_locked(&mut init_dock, None);
                                     match active_dock_state().lock() {
                                         Ok(mut g) => *g = Some(init_dock),
@@ -23184,7 +23268,7 @@ pub async fn start_repl(
                                 pending_dims = None;
                                 cols = cur_dims.0;
                                 rows = cur_dims.1;
-                                if session.turn_count == 0 {
+                                if session.turn_count == 0 && transcript_lines.is_empty() {
                                     let refreshed = collect_banner_facts(
                                         cwd,
                                         installation,
@@ -23196,13 +23280,18 @@ pub async fn start_repl(
                                         .write_all(format!("\x1b[3J\x1b[H\x1b[J{b}").as_bytes())
                                         .and_then(|()| stdout.flush());
                                 } else {
-                                    let mut clr = String::new();
-                                    let old_clear_top = rows.saturating_sub(3 + prev_popup_rows);
-                                    for r in old_clear_top..=rows {
-                                        clr.push_str(&format!("\x1b[{r};1H\x1b[2K"));
-                                    }
+                                    let max_body_rows = rows.saturating_sub(4).max(1);
+                                    let (body_seq, next_row) = render_reflowed_transcript_tail(
+                                        &transcript_lines,
+                                        cols,
+                                        max_body_rows,
+                                    );
+                                    output_cursor_row = next_row;
                                     let _ = stdout
-                                        .write_all(clr.as_bytes())
+                                        .write_all(
+                                            format!("\x1b[?25l\x1b[r\x1b[3J\x1b[H\x1b[J{body_seq}")
+                                                .as_bytes(),
+                                        )
                                         .and_then(|()| stdout.flush());
                                 }
                                 let next_popup =
@@ -23362,6 +23451,16 @@ pub async fn start_repl(
                         .write_all(out.as_bytes())
                         .and_then(|()| stdout.flush())
                         .map_err(|e| Error::new("Error", e.to_string()))?;
+                    #[cfg(not(unix))]
+                    {
+                        for line in out.lines() {
+                            transcript_lines.push(line.to_owned());
+                        }
+                        if transcript_lines.len() > 240 {
+                            let drain = transcript_lines.len() - 240;
+                            transcript_lines.drain(0..drain);
+                        }
+                    }
                 }
             }
             Ok(ShellAction::ClearScreen) => {
@@ -23438,7 +23537,7 @@ pub async fn start_repl(
             let _ = stdout.flush();
             #[cfg(not(unix))]
             {
-                let (_, q_rows) = terminal_dimensions();
+                let (q_cols, q_rows) = terminal_dimensions();
                 let scroll_bottom = q_rows.saturating_sub(4).max(1);
                 let mut out_row = scroll_bottom;
                 let h = winapi_util::HandleRef::stdout();
@@ -23473,7 +23572,14 @@ pub async fn start_repl(
                     pending_steer: init_steers,
                     pending_queue: session.ask_queue.clone(),
                     prev_tray_rows: 0,
+                    last_cols: q_cols.max(24),
+                    last_rows: q_rows.max(8),
                 };
+                transcript_lines.push(banner.trim().to_owned());
+                if transcript_lines.len() > 240 {
+                    let drain = transcript_lines.len() - 240;
+                    transcript_lines.drain(0..drain);
+                }
                 paint_pinned_thinking_dock_locked(&mut q_dock, None);
                 match active_dock_state().lock() {
                     Ok(mut g) => *g = Some(q_dock),
