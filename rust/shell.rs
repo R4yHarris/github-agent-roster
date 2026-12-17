@@ -989,6 +989,7 @@ fn stdout_draw_lock() -> &'static std::sync::Mutex<()> {
 #[derive(Debug, Clone)]
 struct ActiveDockState {
     typed: String,
+    cursor_idx: usize,
     color: bool,
     output_row: usize,
     last_footer: String,
@@ -1070,8 +1071,9 @@ fn paint_pinned_thinking_dock_locked(dock: &mut ActiveDockState, footer_override
     let prompt_plain = "roster> ";
     let max_input = w.saturating_sub(prompt_plain.len() + 2).max(8);
     let typed_chars: Vec<char> = dock.typed.chars().collect();
-    let skip = typed_chars.len().saturating_sub(max_input);
-    let vis_typed: String = typed_chars.iter().skip(skip).collect();
+    let cur_idx = dock.cursor_idx.min(typed_chars.len());
+    let skip = cur_idx.saturating_sub(max_input.saturating_sub(1));
+    let vis_typed: String = typed_chars.iter().skip(skip).take(max_input).collect();
     let placeholder: String =
         "Type to steer next thought (Enter=steer · Tab=queue · Ctrl+C=cancel)"
             .chars()
@@ -1082,9 +1084,9 @@ fn paint_pinned_thinking_dock_locked(dock: &mut ActiveDockState, footer_override
     } else if vis_typed.is_empty() {
         placeholder
     } else {
-        vis_typed.clone()
+        vis_typed
     };
-    let cursor_col = prompt_plain.len() + vis_typed.chars().count() + 1;
+    let cursor_col = prompt_plain.len() + cur_idx.saturating_sub(skip) + 1;
     let footer = footer_override.unwrap_or(&dock.last_footer);
     seq.push_str(&format!(
         "\x1b[{dock_top};1H\x1b[2K{}\x1b[{};1H\x1b[2K{}{input_display}\x1b[{};1H\x1b[2K{}\x1b[{};1H\x1b[2K{footer}\x1b[{};{cursor_col}H\x1b[?25h",
@@ -21140,51 +21142,113 @@ impl LiveRunInputGuard {
         rx: std::sync::Arc<std::sync::Mutex<std::sync::mpsc::Receiver<Option<Vec<u8>>>>>,
         steering_inbox: crate::seats::coder::SteeringInbox,
         live_queue: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        prompt_history: Vec<String>,
+        cwd: PathBuf,
     ) -> Option<Self> {
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop_c = std::sync::Arc::clone(&stop);
-        let handle = std::thread::spawn(move || {
-            let mut line_buf = String::new();
-            while !stop_c.load(std::sync::atomic::Ordering::Relaxed) {
-                let recv = match rx.lock() {
-                    Ok(g) => g.recv_timeout(std::time::Duration::from_millis(60)),
-                    Err(p) => p
-                        .into_inner()
-                        .recv_timeout(std::time::Duration::from_millis(60)),
+        let handle =
+            std::thread::spawn(move || {
+                let mut editor = LineEditor::new(prompt_history, false).with_cwd(&cwd);
+                let mut pending = Vec::new();
+                let submit_midrun = |submitted: &str,
+                                 is_tab_queue: bool,
+                                 steering_inbox: &crate::seats::coder::SteeringInbox,
+                                 live_queue: &std::sync::Arc<std::sync::Mutex<Vec<String>>>| {
+                let trimmed = submitted.trim();
+                if trimmed.is_empty() {
+                    return;
+                }
+                let routed = if is_tab_queue {
+                    route_live_run_line(&format!("/queue {trimmed}"), steering_inbox, live_queue)
+                } else {
+                    route_live_run_line(trimmed, steering_inbox, live_queue)
                 };
-                match recv {
-                    Ok(Some(bytes)) => {
-                        let text = String::from_utf8_lossy(&bytes);
-                        let mut changed_input = false;
-                        for ch in text.chars() {
-                            match ch {
-                                '\r' | '\n' | '\t' => {
-                                    let is_tab_queue = ch == '\t';
-                                    let submitted = std::mem::take(&mut line_buf);
-                                    if submitted.trim().is_empty() {
-                                        continue;
+                let cur_steers: Vec<String> = match steering_inbox.lock() {
+                    Ok(g) => g.iter().cloned().collect(),
+                    Err(p) => p.into_inner().iter().cloned().collect(),
+                };
+                let cur_q: Vec<String> = match live_queue.lock() {
+                    Ok(g) => g.clone(),
+                    Err(p) => p.into_inner().clone(),
+                };
+                let _guard = stdout_draw_lock().lock();
+                let mut dock_opt = match active_dock_state().lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                if let Some(ref mut dock) = *dock_opt {
+                    dock.typed.clear();
+                    dock.cursor_idx = 0;
+                    dock.pending_steer = cur_steers;
+                    dock.pending_queue = cur_q;
+                    if let Some(ref msg) = routed {
+                        let (_, rows) = terminal_dimensions();
+                        let max_r = rows.saturating_sub(4 + dock.prev_tray_rows).max(1);
+                        let r = dock.output_row.clamp(1, max_r);
+                        let mut out = std::io::stdout();
+                        let _ = out
+                            .write_all(
+                                format!("\x1b[?25l\x1b[{r};1H\x1b[2K  ● {msg}\r\n").as_bytes(),
+                            )
+                            .and_then(|()| out.flush());
+                        if dock.output_row < max_r {
+                            dock.output_row += 1;
+                        }
+                    }
+                    paint_pinned_thinking_dock_locked(dock, None);
+                } else if let Some(ref msg) = routed {
+                    let mut out = std::io::stdout();
+                    let _ = out
+                        .write_all(format!("\r\x1b[2K  ● {msg}").as_bytes())
+                        .and_then(|()| out.flush());
+                }
+            };
+                while !stop_c.load(std::sync::atomic::Ordering::Relaxed) {
+                    let recv = match rx.lock() {
+                        Ok(g) => g.recv_timeout(std::time::Duration::from_millis(60)),
+                        Err(p) => p
+                            .into_inner()
+                            .recv_timeout(std::time::Duration::from_millis(60)),
+                    };
+                    match recv {
+                        Ok(Some(bytes)) => {
+                            if bytes == b"\t" && !editor.text().trim().is_empty() {
+                                let submitted = editor.text();
+                                editor.set_text("");
+                                submit_midrun(&submitted, true, &steering_inbox, &live_queue);
+                                continue;
+                            }
+                            if bytes.len() > 1 && bytes.ends_with(b"\t") {
+                                let prefix = &bytes[..bytes.len() - 1];
+                                let _ = editor.feed_bytes(&mut pending, prefix);
+                                if !editor.text().trim().is_empty() {
+                                    let submitted = editor.text();
+                                    editor.set_text("");
+                                    submit_midrun(&submitted, true, &steering_inbox, &live_queue);
+                                    continue;
+                                }
+                            }
+                            match editor.feed_bytes(&mut pending, &bytes) {
+                                EditorStep::Continue { changed } => {
+                                    if changed {
+                                        let _guard = stdout_draw_lock().lock();
+                                        let mut dock_opt = match active_dock_state().lock() {
+                                            Ok(g) => g,
+                                            Err(p) => p.into_inner(),
+                                        };
+                                        if let Some(ref mut dock) = *dock_opt {
+                                            dock.typed = editor.text();
+                                            dock.cursor_idx = editor.cursor();
+                                            paint_pinned_thinking_dock_locked(dock, None);
+                                        }
                                     }
-                                    let routed = if is_tab_queue {
-                                        route_live_run_line(
-                                            &format!("/queue {}", submitted.trim()),
-                                            &steering_inbox,
-                                            &live_queue,
-                                        )
-                                    } else {
-                                        route_live_run_line(
-                                            &submitted,
-                                            &steering_inbox,
-                                            &live_queue,
-                                        )
-                                    };
-                                    let cur_steers: Vec<String> = match steering_inbox.lock() {
-                                        Ok(g) => g.iter().cloned().collect(),
-                                        Err(p) => p.into_inner().iter().cloned().collect(),
-                                    };
-                                    let cur_q: Vec<String> = match live_queue.lock() {
-                                        Ok(g) => g.clone(),
-                                        Err(p) => p.into_inner().clone(),
-                                    };
+                                }
+                                EditorStep::Submit(submitted) => {
+                                    editor.set_text("");
+                                    submit_midrun(&submitted, false, &steering_inbox, &live_queue);
+                                }
+                                EditorStep::CancelLine => {
                                     let _guard = stdout_draw_lock().lock();
                                     let mut dock_opt = match active_dock_state().lock() {
                                         Ok(g) => g,
@@ -21192,79 +21256,32 @@ impl LiveRunInputGuard {
                                     };
                                     if let Some(ref mut dock) = *dock_opt {
                                         dock.typed.clear();
-                                        dock.pending_steer = cur_steers;
-                                        dock.pending_queue = cur_q;
-                                        if let Some(ref msg) = routed {
-                                            let (_, rows) = terminal_dimensions();
-                                            let max_r =
-                                                rows.saturating_sub(4 + dock.prev_tray_rows).max(1);
-                                            let r = dock.output_row.clamp(1, max_r);
-                                            let mut out = std::io::stdout();
-                                            let _ = out
-                                                .write_all(
-                                                    format!(
-                                                        "\x1b[?25l\x1b[{r};1H\x1b[2K  ● {msg}\r\n"
-                                                    )
-                                                    .as_bytes(),
-                                                )
-                                                .and_then(|()| out.flush());
-                                            if dock.output_row < max_r {
-                                                dock.output_row += 1;
-                                            }
-                                        }
+                                        dock.cursor_idx = 0;
                                         paint_pinned_thinking_dock_locked(dock, None);
-                                    } else if let Some(ref msg) = routed {
-                                        let mut out = std::io::stdout();
-                                        let _ = out
-                                            .write_all(format!("\r\x1b[2K  ● {msg}").as_bytes())
-                                            .and_then(|()| out.flush());
-                                    }
-                                    changed_input = false;
-                                }
-                                '\x03' => {
-                                    if !line_buf.is_empty() {
-                                        line_buf.clear();
-                                        changed_input = true;
-                                    } else {
-                                        let _ = match active_turn_cancel().lock() {
-                                            Ok(g) => g.as_ref().map(|src| {
-                                                src.cancel(crate::cancel::Reason::Cancelled)
-                                            }),
-                                            Err(p) => p.into_inner().as_ref().map(|src| {
-                                                src.cancel(crate::cancel::Reason::Cancelled)
-                                            }),
-                                        };
                                     }
                                 }
-                                '\x08' | '\x7f' => {
-                                    if line_buf.pop().is_some() {
-                                        changed_input = true;
-                                    }
+                                EditorStep::Eof => {
+                                    let _ = match active_turn_cancel().lock() {
+                                        Ok(g) => g.as_ref().map(|src| {
+                                            src.cancel(crate::cancel::Reason::Cancelled)
+                                        }),
+                                        Err(p) => p.into_inner().as_ref().map(|src| {
+                                            src.cancel(crate::cancel::Reason::Cancelled)
+                                        }),
+                                    };
                                 }
-                                c if !c.is_control() => {
-                                    line_buf.push(c);
-                                    changed_input = true;
-                                }
-                                _ => {}
+                                EditorStep::PasteClipboard | EditorStep::ClearScreen => {}
                             }
                         }
-                        if changed_input {
-                            let _guard = stdout_draw_lock().lock();
-                            let mut dock_opt = match active_dock_state().lock() {
-                                Ok(g) => g,
-                                Err(p) => p.into_inner(),
-                            };
-                            if let Some(ref mut dock) = *dock_opt {
-                                dock.typed = line_buf.clone();
-                                paint_pinned_thinking_dock_locked(dock, None);
+                        Ok(None) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                            if pending == [0x1b] {
+                                pending.clear();
                             }
                         }
                     }
-                    Ok(None) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                 }
-            }
-        });
+            });
         Some(Self {
             stop,
             handle: Some(handle),
@@ -21966,6 +21983,7 @@ pub async fn start_repl(
                                         };
                                     let mut init_dock = ActiveDockState {
                                         typed: String::new(),
+                                        cursor_idx: 0,
                                         color,
                                         output_row: next_out_row,
                                         last_footer: ansi_paint(
@@ -22098,11 +22116,22 @@ pub async fn start_repl(
             std::sync::Arc::clone(&live_queue),
         );
         #[cfg(not(unix))]
-        let _exec_guard = LiveRunInputGuard::enter_with_rx(
-            std::sync::Arc::clone(&win_stdin.rx),
-            std::sync::Arc::clone(&session.steering_inbox),
-            std::sync::Arc::clone(&live_queue),
-        );
+        let _exec_guard = {
+            let live_hist: Vec<String> = session
+                .history
+                .lines()
+                .iter()
+                .filter(|l| !l.trim_start().starts_with('/'))
+                .cloned()
+                .collect();
+            LiveRunInputGuard::enter_with_rx(
+                std::sync::Arc::clone(&win_stdin.rx),
+                std::sync::Arc::clone(&session.steering_inbox),
+                std::sync::Arc::clone(&live_queue),
+                live_hist,
+                session.cwd.clone(),
+            )
+        };
         let dispatch_result = session.dispatch_line(&trimmed_line).await;
         drop(_exec_guard);
         let live_added = match live_queue.lock() {
@@ -22221,11 +22250,22 @@ pub async fn start_repl(
                 std::sync::Arc::clone(&next_live_q),
             );
             #[cfg(not(unix))]
-            let _q_guard = LiveRunInputGuard::enter_with_rx(
-                std::sync::Arc::clone(&win_stdin.rx),
-                std::sync::Arc::clone(&session.steering_inbox),
-                std::sync::Arc::clone(&next_live_q),
-            );
+            let _q_guard = {
+                let live_hist: Vec<String> = session
+                    .history
+                    .lines()
+                    .iter()
+                    .filter(|l| !l.trim_start().starts_with('/'))
+                    .cloned()
+                    .collect();
+                LiveRunInputGuard::enter_with_rx(
+                    std::sync::Arc::clone(&win_stdin.rx),
+                    std::sync::Arc::clone(&session.steering_inbox),
+                    std::sync::Arc::clone(&next_live_q),
+                    live_hist,
+                    session.cwd.clone(),
+                )
+            };
             let q_res = session.dispatch_line(&next_ask).await;
             drop(_q_guard);
             let extra = match next_live_q.lock() {
