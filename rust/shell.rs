@@ -1020,6 +1020,41 @@ pub fn format_command_palette() -> String {
     out
 }
 
+pub fn is_dropped_prompt_file(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        let low = ext.to_ascii_lowercase();
+        if matches!(
+            low.as_str(),
+            "md" | "markdown"
+                | "txt"
+                | "prompt"
+                | "prompts"
+                | "rst"
+                | "org"
+                | "adoc"
+                | "ask"
+                | "task"
+                | "spec"
+                | "plan"
+        ) {
+            return true;
+        }
+    }
+    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+        let low = stem.to_ascii_lowercase();
+        if matches!(
+            low.as_str(),
+            "prompt" | "task" | "ask" | "spec" | "plan" | "brief" | "instructions"
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn format_shortcuts() -> String {
     String::from(
         "Interactive Keyboard Shortcuts & Gestures:\n\
@@ -4711,6 +4746,7 @@ impl ShellSession {
         if !dropped.is_empty() {
             let mut badges = Vec::new();
             let mut summary_lines = Vec::new();
+            let mut dropped_meta: Vec<(usize, String, PathBuf)> = Vec::new();
             let trailing_prompt = dropped
                 .last()
                 .map(|m| m.remainder.clone())
@@ -4727,6 +4763,7 @@ impl ShellSession {
                 let badge = crate::attachments::format_attachment_badge(&att);
                 let name = att.name.clone();
                 let path_str = att.path.display().to_string();
+                dropped_meta.push((next_id, name.clone(), att.path.clone()));
                 self.attachments.push(att);
                 if self.live_output && !trailing_prompt.is_empty() {
                     use std::io::Write;
@@ -4739,6 +4776,45 @@ impl ShellSession {
                 ));
             }
             if trailing_prompt.is_empty() {
+                if dropped_meta.len() == 1
+                    && self.has_configured_endpoint()
+                    && let Some((only_id, only_name, only_path)) = dropped_meta.first()
+                    && is_dropped_prompt_file(only_path)
+                    && let Ok(raw_body) = fs::read_to_string(only_path)
+                    && !raw_body.trim().is_empty()
+                {
+                    let bounded: String = raw_body.chars().take(32_000).collect();
+                    let redacted_body = self.redact_text(&bounded)?;
+                    if self.live_output {
+                        use std::io::Write;
+                        let notice = format!(
+                            "{}\n  ● Executing dropped prompt file `{only_name}` ({} chars)...\n",
+                            badges.join("\n"),
+                            redacted_body.chars().count()
+                        );
+                        let _ = std::io::stdout().write_all(notice.as_bytes());
+                        let _ = std::io::stdout().flush();
+                    }
+                    let synthesized = format!(
+                        "Execute the prompt/instructions from dropped file `{only_name}` (Attachment #{only_id}, path `{}`):\n\n{redacted_body}",
+                        only_path.display()
+                    );
+                    if let Some(agent_out) = self.run_agentic_nlp_turn(&synthesized).await? {
+                        self.last_assistant_response = Some(agent_out.clone());
+                        return Ok(ShellAction::Continue(if self.live_output {
+                            agent_out
+                        } else {
+                            format!("{}\n{agent_out}", badges.join("\n"))
+                        }));
+                    }
+                    let out = self.run_ask_text(&synthesized).await?;
+                    self.last_assistant_response = Some(out.clone());
+                    return Ok(ShellAction::Continue(if self.live_output {
+                        out
+                    } else {
+                        format!("{}\n{out}", badges.join("\n"))
+                    }));
+                }
                 let mut out = badges.join("\n");
                 out.push('\n');
                 out.push_str(&summary_lines.join("\n"));
@@ -11428,7 +11504,7 @@ impl ShellSession {
                 r"(?i)\b(?:generat(?:e|ing)\s+a\s+.*report|place\s+it\s+into\s+a\s+.*report|make\s+me\s+a\s+.*(?:markdown|file|report)|save\s+.*report|create\s+a\s+.*report)\b",
             )
             .is_ok_and(|re| re.is_match(user_text));
-        let max_turns = if wants_report_file
+        let mut max_turns = if wants_report_file
             && requested_deliverables.is_empty()
             && extract_referenced_project_number(user_text).is_none()
         {
@@ -11437,7 +11513,10 @@ impl ShellSession {
             48_usize
         };
 
-        for _turn_idx in 0..max_turns {
+        let mut _turn_idx = 0_usize;
+        while _turn_idx < max_turns {
+            let cur_turn_idx = _turn_idx;
+            _turn_idx += 1;
             let live_steers: Vec<String> = {
                 let raw: Vec<String> = match self.steering_inbox.lock() {
                     Ok(mut g) => g.drain(..).collect(),
@@ -11479,7 +11558,7 @@ impl ShellSession {
                     ),
                 ]));
             }
-            indicator.set_state(&format!("thinking · step {}", _turn_idx + 1));
+            indicator.set_state(&format!("thinking · step {}", cur_turn_idx + 1));
             indicator.log_event(
                 Verbosity::Verbose,
                 "Thinking",
@@ -12010,8 +12089,27 @@ impl ShellSession {
                 }
             }
 
+            let has_pending_steer = match self.steering_inbox.lock() {
+                Ok(g) => !g.is_empty(),
+                Err(p) => !p.into_inner().is_empty(),
+            };
             if let Some(content) = content_opt {
+                if has_pending_steer && _turn_idx < 48 {
+                    messages.push(Value::object(vec![
+                        ("role", Value::string("assistant")),
+                        ("content", Value::string(&content)),
+                    ]));
+                    if _turn_idx >= max_turns {
+                        max_turns = (_turn_idx + 1).min(48);
+                    }
+                    continue;
+                }
                 final_text = Some(content);
+            } else if has_pending_steer && _turn_idx < 48 {
+                if _turn_idx >= max_turns {
+                    max_turns = (_turn_idx + 1).min(48);
+                }
+                continue;
             }
             break;
         }
@@ -21731,7 +21829,7 @@ pub fn route_live_run_line(
     if trimmed.is_empty() {
         return None;
     }
-    if trimmed == "/steer pop" {
+    if trimmed == "/steer pop" || trimmed == "/s pop" {
         let popped = match steering_inbox.lock() {
             Ok(mut guard) => guard.pop_back(),
             Err(poisoned) => poisoned.into_inner().pop_back(),
@@ -21810,7 +21908,7 @@ pub fn route_live_run_line(
             None => format!("[Queue] No live-queued Ask at position #{pos}.\n"),
         });
     }
-    if trimmed == "/steer clear" {
+    if trimmed == "/steer clear" || trimmed == "/s clear" {
         let cleared = match steering_inbox.lock() {
             Ok(mut guard) => {
                 let n = guard.len();
@@ -21828,13 +21926,13 @@ pub fn route_live_run_line(
             "[Steer] Cleared {cleared} pending steering note(s).\n"
         ));
     }
-    if trimmed == "/steer" || trimmed == "/steer list" {
+    if trimmed == "/steer" || trimmed == "/steer list" || trimmed == "/s" || trimmed == "/s list" {
         let notes = match steering_inbox.lock() {
             Ok(guard) => guard.iter().cloned().collect::<Vec<_>>(),
             Err(poisoned) => poisoned.into_inner().iter().cloned().collect::<Vec<_>>(),
         };
         if notes.is_empty() {
-            return Some("[Steer] No pending mid-run steering notes. Type /steer TEXT to guide the next coder turn.\n".to_owned());
+            return Some("[Steer] No pending mid-run steering notes. Type any text (or /s TEXT) to steer the next thought.\n".to_owned());
         }
         let body = notes
             .iter()
@@ -21847,14 +21945,14 @@ pub fn route_live_run_line(
             notes.len()
         ));
     }
-    if trimmed == "/queue" || trimmed == "/queue list" || trimmed == "/q" {
+    if trimmed == "/queue" || trimmed == "/queue list" || trimmed == "/q" || trimmed == "/q list" {
         let items = match live_queue.lock() {
             Ok(guard) => guard.clone(),
             Err(poisoned) => poisoned.into_inner().clone(),
         };
         if items.is_empty() {
             return Some(
-                "[Queue] No live-queued Asks yet. Type /queue TEXT to schedule the next Ask.\n"
+                "[Queue] No live-queued Asks yet. Type /q TEXT (or press Tab) to schedule the next Ask.\n"
                     .to_owned(),
             );
         }
@@ -21869,7 +21967,11 @@ pub fn route_live_run_line(
             items.len()
         ));
     }
-    if let Some(note) = trimmed.strip_prefix("/steer").map(str::trim) {
+    if let Some(note) = trimmed
+        .strip_prefix("/steer ")
+        .or_else(|| trimmed.strip_prefix("/s "))
+        .map(str::trim)
+    {
         if note.is_empty() || note.len() > 2048 {
             return Some("Use /steer TEXT (max 2048 chars).\n".to_owned());
         }
@@ -21885,16 +21987,19 @@ pub fn route_live_run_line(
             }
         };
         let preview: String = note.chars().take(100).collect();
-        return Some(format!(
-            "[Steer #{n} queued -> next coder turn; Allowed Files & TASK.md unchanged]: {preview}\n"
-        ));
+        return Some(format!("[Steer #{n} queued -> next thought]: {preview}\n"));
     }
-    if let Some(ask) = trimmed
+    if let Some(raw_ask) = trimmed
         .strip_prefix("/queue ")
+        .or_else(|| trimmed.strip_prefix("/q "))
         .or_else(|| trimmed.strip_prefix("/qs "))
         .or_else(|| trimmed.strip_prefix("q:"))
         .map(str::trim)
     {
+        let ask = raw_ask
+            .strip_prefix("add ")
+            .map(str::trim)
+            .unwrap_or(raw_ask);
         if ask.is_empty() || ask.len() > 4096 {
             return None;
         }
@@ -21919,7 +22024,7 @@ pub fn route_live_run_line(
     }
     if trimmed.starts_with('/') {
         return Some(
-            "[Busy] Active run in progress. Use /steer TEXT, /queue TEXT, or Ctrl+C to cancel.\n"
+            "[Busy] Active run in progress. Type text to steer, /q TEXT (or Tab) to queue, or Ctrl+C to cancel.\n"
                 .to_owned(),
         );
     }
@@ -21936,7 +22041,7 @@ pub fn route_live_run_line(
     };
     let preview: String = trimmed.chars().take(100).collect();
     Some(format!(
-        "[Steer #{n} queued -> next coder turn (use /queue TEXT to queue next Ask)]: {preview}\n"
+        "[Steer #{n} queued -> next thought (Tab or /q TEXT to queue next Ask)]: {preview}\n"
     ))
 }
 
@@ -23331,6 +23436,50 @@ pub async fn start_repl(
                 format!("\n[Queue] Running next queued Ask ({remaining} remaining): {next_ask}\n");
             let _ = stdout.write_all(banner.as_bytes());
             let _ = stdout.flush();
+            #[cfg(not(unix))]
+            {
+                let (_, q_rows) = terminal_dimensions();
+                let scroll_bottom = q_rows.saturating_sub(4).max(1);
+                let mut out_row = scroll_bottom;
+                let h = winapi_util::HandleRef::stdout();
+                if let Ok(info) = winapi_util::console::screen_buffer_info(&h) {
+                    let rel =
+                        i32::from(info.cursor_position().1) - i32::from(info.window_rect().top) + 1;
+                    if rel >= 1 {
+                        out_row = (rel as usize).clamp(1, scroll_bottom);
+                    }
+                }
+                let _guard = stdout_draw_lock().lock();
+                let _ = stdout
+                    .write_all(format!("\x1b[1;{scroll_bottom}r\x1b[{out_row};1H").as_bytes())
+                    .and_then(|()| stdout.flush());
+                let init_steers: Vec<String> = match session.steering_inbox.lock() {
+                    Ok(g) => g.iter().cloned().collect(),
+                    Err(p) => p.into_inner().iter().cloned().collect(),
+                };
+                let mut q_dock = ActiveDockState {
+                    typed: String::new(),
+                    cursor_idx: 0,
+                    color,
+                    output_row: out_row,
+                    last_footer: ansi_paint(
+                        &format!(
+                            "Working · {} · Enter=steer · Tab=queue",
+                            session.active_model_label()
+                        ),
+                        "white",
+                        color,
+                    ),
+                    pending_steer: init_steers,
+                    pending_queue: session.ask_queue.clone(),
+                    prev_tray_rows: 0,
+                };
+                paint_pinned_thinking_dock_locked(&mut q_dock, None);
+                match active_dock_state().lock() {
+                    Ok(mut g) => *g = Some(q_dock),
+                    Err(p) => *p.into_inner() = Some(q_dock),
+                }
+            }
             let next_live_q = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
             #[cfg(unix)]
             let _q_guard = LiveRunInputGuard::enter(
@@ -25409,6 +25558,28 @@ mod tests {
             matches!(cleared_ctx, ShellAction::Continue(ref s) if s.contains("Started fresh conversation context"))
         );
         assert!(session.conversation_turns.is_empty());
+
+        let prompt_md = root.join("migration_prompt.md");
+        fs::write(&prompt_md, "Summarize the migration steps.")
+            .map_err(|e| Error::new("Error", e.to_string()))?;
+        assert!(is_dropped_prompt_file(&prompt_md));
+        assert!(!is_dropped_prompt_file(&probe));
+
+        let steer_box =
+            std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
+        let q_box = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let r_bare = route_live_run_line("focus on Azure Bicep only", &steer_box, &q_box)
+            .unwrap_or_default();
+        assert!(r_bare.contains("[Steer #1 queued"));
+        let r_short_s =
+            route_live_run_line("/s skip legacy PHP", &steer_box, &q_box).unwrap_or_default();
+        assert!(r_short_s.contains("[Steer #2 queued"));
+        let r_short_q =
+            route_live_run_line("/q summarize tests next", &steer_box, &q_box).unwrap_or_default();
+        assert!(r_short_q.contains("[Queued Ask #1"));
+        let r_short_q_add =
+            route_live_run_line("/q add check CI", &steer_box, &q_box).unwrap_or_default();
+        assert!(r_short_q_add.contains("[Queued Ask #2"));
 
         let _ = fs::remove_dir_all(&root);
         Ok(())
