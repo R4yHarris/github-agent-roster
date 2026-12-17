@@ -992,6 +992,9 @@ struct ActiveDockState {
     color: bool,
     output_row: usize,
     last_footer: String,
+    pending_steer: Vec<String>,
+    pending_queue: Vec<String>,
+    prev_tray_rows: usize,
 }
 
 fn active_dock_state() -> &'static std::sync::Mutex<Option<ActiveDockState>> {
@@ -1000,28 +1003,91 @@ fn active_dock_state() -> &'static std::sync::Mutex<Option<ActiveDockState>> {
     DOCK.get_or_init(|| std::sync::Mutex::new(None))
 }
 
-fn paint_pinned_thinking_dock_locked(dock: &ActiveDockState, footer_override: Option<&str>) {
+fn active_turn_cancel() -> &'static std::sync::Mutex<Option<crate::cancel::CancellationSource>> {
+    static CANCEL: std::sync::OnceLock<
+        std::sync::Mutex<Option<crate::cancel::CancellationSource>>,
+    > = std::sync::OnceLock::new();
+    CANCEL.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+pub fn format_live_tray_lines(
+    pending_steer: &[String],
+    pending_queue: &[String],
+    max_width: usize,
+) -> Vec<(bool, String)> {
+    let mut lines = Vec::new();
+    let cap = max_width.saturating_sub(4).max(20);
+    for (idx, note) in pending_steer.iter().rev().take(2).rev().enumerate() {
+        let txt = format!("↪ Steer (next thought) [{}]: {note}", idx + 1);
+        lines.push((true, txt.chars().take(cap).collect()));
+    }
+    for (idx, ask) in pending_queue.iter().take(2).enumerate() {
+        let txt = format!("⏭ Queue (runs next) [{}]: {ask}", idx + 1);
+        lines.push((false, txt.chars().take(cap).collect()));
+    }
+    lines
+}
+
+fn paint_pinned_thinking_dock_locked(dock: &mut ActiveDockState, footer_override: Option<&str>) {
     let (cols, rows) = terminal_dimensions();
     let w = cols.max(24);
     let h = rows.max(8);
     let dock_top = h.saturating_sub(3);
+    let tray_lines = format_live_tray_lines(&dock.pending_steer, &dock.pending_queue, w);
+    let tray_rows = tray_lines.len().min(h.saturating_sub(6));
+    let mut seq = String::from("\x1b[?25l");
+    if dock.prev_tray_rows > tray_rows {
+        let clr_start = dock_top.saturating_sub(dock.prev_tray_rows);
+        let clr_end = dock_top.saturating_sub(tray_rows);
+        for r in clr_start..clr_end {
+            seq.push_str(&format!("\x1b[{r};1H\x1b[2K"));
+        }
+    }
+    if dock.prev_tray_rows != tray_rows {
+        let scroll_bottom = dock_top.saturating_sub(tray_rows + 1).max(1);
+        seq.push_str(&format!("\x1b[1;{scroll_bottom}r"));
+        if dock.output_row > scroll_bottom {
+            dock.output_row = scroll_bottom;
+        }
+        dock.prev_tray_rows = tray_rows;
+    }
+    let tray_start = dock_top.saturating_sub(tray_rows);
+    for (idx, (is_steer, line)) in tray_lines.iter().take(tray_rows).enumerate() {
+        let r = tray_start + idx;
+        let styled = if dock.color {
+            if *is_steer {
+                format!("\x1b[93m  {line}\x1b[0m")
+            } else {
+                format!("\x1b[96m  {line}\x1b[0m")
+            }
+        } else {
+            format!("  {line}")
+        };
+        seq.push_str(&format!("\x1b[{r};1H\x1b[2K{styled}"));
+    }
+
     let rule = RULE_CHAR.repeat(w.saturating_sub(1));
     let prompt_plain = "roster> ";
     let max_input = w.saturating_sub(prompt_plain.len() + 2).max(8);
     let typed_chars: Vec<char> = dock.typed.chars().collect();
     let skip = typed_chars.len().saturating_sub(max_input);
     let vis_typed: String = typed_chars.iter().skip(skip).collect();
+    let placeholder: String =
+        "Type to steer next thought (Enter=steer · Tab=queue · Ctrl+C=cancel)"
+            .chars()
+            .take(max_input)
+            .collect();
     let input_display = if vis_typed.is_empty() && dock.color {
-        "\x1b[90mtype /steer <note> or /queue <ask> while working...\x1b[0m".to_owned()
+        format!("\x1b[90m{placeholder}\x1b[0m")
     } else if vis_typed.is_empty() {
-        "type /steer <note> or /queue <ask> while working...".to_owned()
+        placeholder
     } else {
         vis_typed.clone()
     };
     let cursor_col = prompt_plain.len() + vis_typed.chars().count() + 1;
     let footer = footer_override.unwrap_or(&dock.last_footer);
-    let seq = format!(
-        "\x1b[?25l\x1b[{dock_top};1H\x1b[2K{}\x1b[{};1H\x1b[2K{}{input_display}\x1b[{};1H\x1b[2K{}\x1b[{};1H\x1b[2K{footer}\x1b[{};{cursor_col}H\x1b[?25h",
+    seq.push_str(&format!(
+        "\x1b[{dock_top};1H\x1b[2K{}\x1b[{};1H\x1b[2K{}{input_display}\x1b[{};1H\x1b[2K{}\x1b[{};1H\x1b[2K{footer}\x1b[{};{cursor_col}H\x1b[?25h",
         ansi_paint(&rule, "label", dock.color),
         dock_top + 1,
         ansi_paint(prompt_plain, "label", dock.color),
@@ -1029,7 +1095,7 @@ fn paint_pinned_thinking_dock_locked(dock: &ActiveDockState, footer_override: Op
         ansi_paint(&rule, "label", dock.color),
         dock_top + 3,
         dock_top + 1
-    );
+    ));
     let mut out = std::io::stdout();
     let _ = out.write_all(seq.as_bytes()).and_then(|()| out.flush());
 }
@@ -4419,6 +4485,28 @@ impl ShellSession {
         }
         if text == "exit" {
             return Ok(ShellAction::Exit);
+        }
+        if let Some(mem_note) = text.strip_prefix('#').map(str::trim)
+            && !mem_note.is_empty()
+        {
+            if mem_note.len() > 2048 || self.redact_text(mem_note)? != mem_note {
+                return Err(Error::type_error(
+                    "Memory note must be <=2048 chars and contain no secrets.",
+                ));
+            }
+            let dir = self.session_storage_root();
+            let _ = files::create_private_directories(&dir);
+            let mem_path = dir.join("memory.md");
+            let mut existing = fs::read_to_string(&mem_path).unwrap_or_default();
+            if !existing.is_empty() && !existing.ends_with('\n') {
+                existing.push('\n');
+            }
+            existing.push_str(&format!("- {mem_note}\n"));
+            let _ = files::atomic_write_file(&mem_path, &Text::from(existing.as_str()))?;
+            return Ok(ShellAction::Continue(format!(
+                "✓ Remembered in {}: {mem_note}\n",
+                mem_path.display()
+            )));
         }
         if text == "/" {
             return Ok(ShellAction::Continue(format_command_palette()));
@@ -9203,6 +9291,10 @@ impl ShellSession {
             crate::llm::http::HttpTransport::new().map_err(|failure| *failure.error)?;
         let source = crate::cancel::CancellationSource::default();
         let token = source.token();
+        match active_turn_cancel().lock() {
+            Ok(mut g) => *g = Some(source),
+            Err(p) => *p.into_inner() = Some(source),
+        }
         let root = self.current_root();
         let reqs = crate::planning::intake::requirements(&Value::string(text), true)?;
         let effective_text = if !reqs.explicit || reqs.files.is_empty() {
@@ -9244,7 +9336,12 @@ impl ShellSession {
             transport: &mut transport,
             signal: Some(&token),
         };
-        let res = crate::ask::answer_repository_question(&effective_text, &mut q_opts).await?;
+        let res = crate::ask::answer_repository_question(&effective_text, &mut q_opts).await;
+        match active_turn_cancel().lock() {
+            Ok(mut g) => *g = None,
+            Err(p) => *p.into_inner() = None,
+        }
+        let res = res?;
         let elapsed_ms = indicator.turn_started.elapsed().as_millis() as u64;
         self.record_turn_telemetry(TurnTelemetry {
             turn_no: 0,
@@ -10425,6 +10522,47 @@ impl ShellSession {
         };
 
         for _turn_idx in 0..max_turns {
+            let live_steers: Vec<String> = {
+                let raw: Vec<String> = match self.steering_inbox.lock() {
+                    Ok(mut g) => g.drain(..).collect(),
+                    Err(p) => p.into_inner().drain(..).collect(),
+                };
+                raw.into_iter()
+                    .filter_map(|s| self.redact_text(&s).ok())
+                    .filter(|s| !s.trim().is_empty())
+                    .collect()
+            };
+            if !live_steers.is_empty() {
+                let joined = live_steers.join("\n- ");
+                indicator.log_event(
+                    Verbosity::Normal,
+                    "Steer applied",
+                    &format!(
+                        "Applying {} steering note(s) to next thought: {joined}",
+                        live_steers.len()
+                    ),
+                );
+                {
+                    let _g = stdout_draw_lock().lock();
+                    let mut dock_opt = match active_dock_state().lock() {
+                        Ok(g) => g,
+                        Err(p) => p.into_inner(),
+                    };
+                    if let Some(ref mut dock) = *dock_opt {
+                        dock.pending_steer.clear();
+                        paint_pinned_thinking_dock_locked(dock, None);
+                    }
+                }
+                messages.push(Value::object(vec![
+                    ("role", Value::string("user")),
+                    (
+                        "content",
+                        Value::string(&format!(
+                            "Live operator steering directive (apply immediately on this step):\n- {joined}"
+                        )),
+                    ),
+                ]));
+            }
             indicator.set_state(&format!("thinking · step {}", _turn_idx + 1));
             indicator.log_event(
                 Verbosity::Verbose,
@@ -19441,6 +19579,40 @@ fn subcommand_popup_items(cmd: &str, fleet_items: &[(String, String)]) -> Vec<Po
     }
 }
 
+pub fn compute_context_popup(
+    input: &str,
+    fleet_items: &[(String, String)],
+    cwd: &Path,
+) -> Vec<PopupItem> {
+    let slash_items = compute_slash_popup(input, fleet_items);
+    if !slash_items.is_empty() {
+        return slash_items;
+    }
+    if let Some(at_pos) = input.rfind('@')
+        && (at_pos == 0
+            || input
+                .as_bytes()
+                .get(at_pos - 1)
+                .is_some_and(u8::is_ascii_whitespace))
+    {
+        let partial = &input[at_pos + 1..];
+        if !partial.contains(char::is_whitespace) {
+            let prefix = &input[..at_pos];
+            return crate::attachments::complete_workspace_path(partial, cwd)
+                .into_iter()
+                .take(8)
+                .map(|path| PopupItem {
+                    insert: format!("{prefix}@{path} "),
+                    label: format!("@{path}"),
+                    description: "Attach file context to prompt".to_owned(),
+                    has_subcommands: false,
+                })
+                .collect();
+        }
+    }
+    Vec::new()
+}
+
 pub fn compute_slash_popup(input: &str, fleet_items: &[(String, String)]) -> Vec<PopupItem> {
     let trimmed_start = input.trim_start();
     if !trimmed_start.starts_with('/') {
@@ -19611,6 +19783,19 @@ pub fn render_bottom_dock_and_popup(
     let scroll_off = cursor_idx.saturating_sub(max_input.saturating_sub(1));
     let visible_input: String = chars.iter().skip(scroll_off).take(max_input).collect();
     let cursor_col = prompt_len + cursor_idx.saturating_sub(scroll_off) + 1;
+    let rendered_input = if visible_input.is_empty() && !prompt_plain.starts_with("Secret") {
+        let ph: String = "Ask anything · @file · / cmds · # remember · Shift+Tab mode"
+            .chars()
+            .take(max_input)
+            .collect();
+        if color {
+            format!("\x1b[90m{ph}\x1b[0m")
+        } else {
+            ph
+        }
+    } else {
+        visible_input
+    };
 
     let status_clipped: String = status_line.chars().take(w.saturating_sub(1)).collect();
     out.push_str(&format!(
@@ -19618,7 +19803,7 @@ pub fn render_bottom_dock_and_popup(
         ansi_paint(&rule, "label", color)
     ));
     out.push_str(&format!(
-        "\x1b[{};1H\x1b[2K{}{visible_input}",
+        "\x1b[{};1H\x1b[2K{}{rendered_input}",
         dock_top + 1,
         ansi_paint(prompt_plain, "label", color)
     ));
@@ -20973,13 +21158,35 @@ impl LiveRunInputGuard {
                         let mut changed_input = false;
                         for ch in text.chars() {
                             match ch {
-                                '\r' | '\n' => {
+                                '\r' | '\n' | '\t' => {
+                                    let is_tab_queue = ch == '\t';
                                     let submitted = std::mem::take(&mut line_buf);
-                                    let routed = route_live_run_line(
-                                        &submitted,
-                                        &steering_inbox,
-                                        &live_queue,
-                                    );
+                                    if submitted.trim().is_empty() {
+                                        continue;
+                                    }
+                                    let routed = if is_tab_queue
+                                        && !submitted.trim_start().starts_with('/')
+                                    {
+                                        route_live_run_line(
+                                            &format!("/queue {}", submitted.trim()),
+                                            &steering_inbox,
+                                            &live_queue,
+                                        )
+                                    } else {
+                                        route_live_run_line(
+                                            &submitted,
+                                            &steering_inbox,
+                                            &live_queue,
+                                        )
+                                    };
+                                    let cur_steers: Vec<String> = match steering_inbox.lock() {
+                                        Ok(g) => g.iter().cloned().collect(),
+                                        Err(p) => p.into_inner().iter().cloned().collect(),
+                                    };
+                                    let cur_q: Vec<String> = match live_queue.lock() {
+                                        Ok(g) => g.clone(),
+                                        Err(p) => p.into_inner().clone(),
+                                    };
                                     let _guard = stdout_draw_lock().lock();
                                     let mut dock_opt = match active_dock_state().lock() {
                                         Ok(g) => g,
@@ -20987,9 +21194,12 @@ impl LiveRunInputGuard {
                                     };
                                     if let Some(ref mut dock) = *dock_opt {
                                         dock.typed.clear();
+                                        dock.pending_steer = cur_steers;
+                                        dock.pending_queue = cur_q;
                                         if let Some(ref msg) = routed {
                                             let (_, rows) = terminal_dimensions();
-                                            let max_r = rows.saturating_sub(4).max(1);
+                                            let max_r =
+                                                rows.saturating_sub(4 + dock.prev_tray_rows).max(1);
                                             let r = dock.output_row.clamp(1, max_r);
                                             let mut out = std::io::stdout();
                                             let _ = out
@@ -21012,6 +21222,21 @@ impl LiveRunInputGuard {
                                             .and_then(|()| out.flush());
                                     }
                                     changed_input = false;
+                                }
+                                '\x03' => {
+                                    if !line_buf.is_empty() {
+                                        line_buf.clear();
+                                        changed_input = true;
+                                    } else {
+                                        let _ = match active_turn_cancel().lock() {
+                                            Ok(g) => g.as_ref().map(|src| {
+                                                src.cancel(crate::cancel::Reason::Cancelled)
+                                            }),
+                                            Err(p) => p.into_inner().as_ref().map(|src| {
+                                                src.cancel(crate::cancel::Reason::Cancelled)
+                                            }),
+                                        };
+                                    }
                                 }
                                 '\x08' | '\x7f' => {
                                     if line_buf.pop().is_some() {
@@ -21064,8 +21289,9 @@ impl Drop for LiveRunInputGuard {
         if let Some(dock) = prev {
             let (_, rows) = terminal_dimensions();
             let dock_top = rows.saturating_sub(3);
+            let clear_from = dock_top.saturating_sub(dock.prev_tray_rows);
             let mut seq = String::from("\x1b[?25l\x1b[r");
-            for r in dock_top..=rows {
+            for r in clear_from..=rows {
                 seq.push_str(&format!("\x1b[{r};1H\x1b[2K"));
             }
             let r = dock.output_row.clamp(1, rows.saturating_sub(4).max(1));
@@ -21444,6 +21670,7 @@ pub async fn start_repl(
                     format_elapsed_compact(session.session_started_at.elapsed().as_secs_f64());
                 let mut parts = vec![
                     format!("idle │ {repo_label} │ {model} ({effort})"),
+                    format!("mode:{}", session.permission_mode),
                     format!("{ctx_used} / {ctx_max}"),
                     session.verbosity.as_str().to_owned(),
                     format!("sess {sess_s}"),
@@ -21510,13 +21737,50 @@ pub async fn start_repl(
                 };
                 match res {
                     Ok(Some(chunk)) => {
+                        if chunk == b"\x1b[Z" {
+                            session.permission_mode = match session.permission_mode.as_str() {
+                                "auto" => "plan".to_owned(),
+                                "plan" => "ask".to_owned(),
+                                _ => "auto".to_owned(),
+                            };
+                            let next_popup = if popup_dismissed
+                                || session.pending_secret.is_some()
+                                || editor.history_index.is_some()
+                            {
+                                Vec::new()
+                            } else {
+                                compute_context_popup(
+                                    &editor.text(),
+                                    &fleet_popup_items,
+                                    &session.cwd,
+                                )
+                            };
+                            let st = build_status(&session, fleet_popup_items.len());
+                            let (seq, pr) = render_bottom_dock_and_popup(
+                                cols,
+                                rows,
+                                &st,
+                                prompt_plain,
+                                &editor.text(),
+                                editor.cursor(),
+                                &next_popup,
+                                popup_sel,
+                                prev_popup_rows,
+                                color,
+                            );
+                            prev_popup_rows = pr;
+                            let _ = stdout
+                                .write_all(seq.as_bytes())
+                                .and_then(|()| stdout.flush());
+                            continue;
+                        }
                         let cur_popup = if popup_dismissed
                             || session.pending_secret.is_some()
                             || editor.history_index.is_some()
                         {
                             Vec::new()
                         } else {
-                            compute_slash_popup(&editor.text(), &fleet_popup_items)
+                            compute_context_popup(&editor.text(), &fleet_popup_items, &session.cwd)
                         };
                         let mut handled_popup_key = false;
                         if !cur_popup.is_empty() {
@@ -21585,7 +21849,11 @@ pub async fn start_repl(
                                 {
                                     Vec::new()
                                 } else {
-                                    compute_slash_popup(&editor.text(), &fleet_popup_items)
+                                    compute_context_popup(
+                                        &editor.text(),
+                                        &fleet_popup_items,
+                                        &session.cwd,
+                                    )
                                 };
                                 popup_sel = 0;
                                 let st = build_status(&session, fleet_popup_items.len());
@@ -21693,20 +21961,28 @@ pub async fn start_repl(
                                         .write_all(clear_seq.as_bytes())
                                         .and_then(|()| stdout.flush());
                                     let next_out_row = (echo_row + 1).min(scroll_bottom);
-                                    let init_dock = ActiveDockState {
+                                    let init_steers: Vec<String> =
+                                        match session.steering_inbox.lock() {
+                                            Ok(g) => g.iter().cloned().collect(),
+                                            Err(p) => p.into_inner().iter().cloned().collect(),
+                                        };
+                                    let mut init_dock = ActiveDockState {
                                         typed: String::new(),
                                         color,
                                         output_row: next_out_row,
                                         last_footer: ansi_paint(
                                             &format!(
-                                                "Working · {} · type /steer or /queue",
+                                                "Working · {} · Enter=steer · Tab=queue",
                                                 session.active_model_label()
                                             ),
                                             "white",
                                             color,
                                         ),
+                                        pending_steer: init_steers,
+                                        pending_queue: session.ask_queue.clone(),
+                                        prev_tray_rows: 0,
                                     };
-                                    paint_pinned_thinking_dock_locked(&init_dock, None);
+                                    paint_pinned_thinking_dock_locked(&mut init_dock, None);
                                     match active_dock_state().lock() {
                                         Ok(mut g) => *g = Some(init_dock),
                                         Err(p) => *p.into_inner() = Some(init_dock),
@@ -21756,7 +22032,11 @@ pub async fn start_repl(
                                     if popup_dismissed || session.pending_secret.is_some() {
                                         Vec::new()
                                     } else {
-                                        compute_slash_popup(&editor.text(), &fleet_popup_items)
+                                        compute_context_popup(
+                                            &editor.text(),
+                                            &fleet_popup_items,
+                                            &session.cwd,
+                                        )
                                     };
                                 let st = build_status(&session, fleet_popup_items.len());
                                 let (seq, pr) = render_bottom_dock_and_popup(
@@ -23661,6 +23941,25 @@ mod tests {
                 .iter()
                 .any(|l| l.trim_start().starts_with('/'))
         );
+
+        let mem_res = quiet_session
+            .dispatch_line("# Always prefer zero-copy slices")
+            .await?;
+        assert!(
+            matches!(mem_res, ShellAction::Continue(ref s) if s.contains("Remembered in") && s.contains("Always prefer zero-copy slices"))
+        );
+        let tray = format_live_tray_lines(
+            &["Focus on Azure Container Apps".to_owned()],
+            &["Run full unit tests".to_owned()],
+            100,
+        );
+        assert_eq!(tray.len(), 2);
+        assert!(tray[0].0 && tray[0].1.contains("Steer (next thought)"));
+        assert!(!tray[1].0 && tray[1].1.contains("Queue (runs next)"));
+        let at_probe = root.join("popup_probe.rs");
+        fs::write(&at_probe, "pub fn ok() {}").map_err(|e| Error::new("Error", e.to_string()))?;
+        let at_pop = compute_context_popup("check @popup_p", &fleet_sample, &root);
+        assert!(at_pop.iter().any(|i| i.label.contains("popup_probe.rs")));
 
         let sample_fleet = crate::fleet::validate(&Value::object(vec![(
             "profiles",
