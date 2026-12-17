@@ -743,6 +743,15 @@ pub fn commands() -> &'static [CommandPage] {
             aliases: &[],
         },
         CommandPage {
+            name: "new",
+            group: "Session",
+            usage: "/new",
+            description: "Clear in-session and persisted cross-session conversation turns to start a fresh context window.",
+            example: "/new",
+            flags: &[],
+            aliases: &["clear-context", "reset-session"],
+        },
+        CommandPage {
             name: "cd",
             group: "Session",
             usage: "/cd [REPO|PATH]",
@@ -4104,7 +4113,13 @@ impl ShellSession {
             last_ask_file: None,
             last_ask_text: None,
             pending_confirm: false,
-            conversation_turns: Vec::new(),
+            conversation_turns: {
+                let turns_root = config::machine_config_root(Some(environment))
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| history_root.clone());
+                Self::load_session_turns_from_root(&turns_root)
+            },
             loaded_context_hint_dirs: std::collections::BTreeSet::new(),
             auto_route_mode: "auto".to_owned(),
             last_route_summary: None,
@@ -4815,6 +4830,16 @@ impl ShellSession {
                     other => Ok(other),
                 };
             }
+            let is_followup_or_redo = regex_lite::Regex::new(
+                r"(?i)\b(?:redo|re-do|re-run|rerun|repeat|do\s+(?:it|that|them|those)\s+again|last\s+(?:\w+\s+)?asks?|previous\s+(?:\w+\s+)?asks?|prior\s+asks?|using\s+this\s+(?:mono)?repo\s+instead|in\s+this\s+(?:mono)?repo\s+instead|same\s+thing)\b",
+            )
+            .is_ok_and(|re| re.is_match(text));
+            if is_followup_or_redo && self.has_configured_endpoint() {
+                if let Some(agent_out) = self.run_agentic_nlp_turn(text).await? {
+                    self.last_assistant_response = Some(agent_out.clone());
+                    return Ok(ShellAction::Continue(agent_out));
+                }
+            }
             if is_workspace_inventory_ask(text)? {
                 let out = self.execute_workspace_inventory(text).await?;
                 self.last_assistant_response = Some(out.clone());
@@ -5286,6 +5311,14 @@ impl ShellSession {
                     .await?
                 };
                 Ok(ShellAction::Continue(snap.format(false)?))
+            }
+            "new" => {
+                let cleared = self.conversation_turns.len();
+                self.conversation_turns.clear();
+                let _ = fs::remove_file(self.session_storage_root().join("session-turns.jsonl"));
+                Ok(ShellAction::Continue(format!(
+                    "Started fresh conversation context (cleared {cleared} prior turn(s)).\n"
+                )))
             }
             "cd" => {
                 let target_arg = raw_args.trim();
@@ -7175,6 +7208,128 @@ impl ShellSession {
             .flatten()
             .unwrap_or_else(|| self.current_root())
             .join(".roster")
+    }
+
+    fn load_session_turns_from_root(root: &Path) -> Vec<ConversationTurn> {
+        let path = root.join(".roster").join("session-turns.jsonl");
+        let Ok(raw) = fs::read_to_string(&path) else {
+            return Vec::new();
+        };
+        let mut turns = Vec::new();
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(val) = crate::json::parse(&Text::from(trimmed)) else {
+                continue;
+            };
+            let user = val
+                .get("user")
+                .and_then(Value::as_string)
+                .and_then(|t| t.to_utf8().ok())
+                .unwrap_or_default();
+            let assistant = val
+                .get("assistant")
+                .and_then(Value::as_string)
+                .and_then(|t| t.to_utf8().ok())
+                .unwrap_or_default();
+            if user.is_empty() {
+                continue;
+            }
+            let tool_summary = val
+                .get("tool_summary")
+                .and_then(Value::as_string)
+                .and_then(|t| t.to_utf8().ok())
+                .unwrap_or_default();
+            let target_repo = val
+                .get("target_repo")
+                .and_then(Value::as_string)
+                .and_then(|t| t.to_utf8().ok())
+                .filter(|s| !s.is_empty());
+            turns.push(ConversationTurn {
+                user,
+                tool_summary,
+                assistant,
+                target_repo,
+            });
+        }
+        if turns.len() > 8 {
+            let drain = turns.len() - 8;
+            turns.drain(0..drain);
+        }
+        turns
+    }
+
+    fn persist_session_turns(&self) {
+        let dir = self.session_storage_root();
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("session-turns.jsonl");
+        let mut out = String::new();
+        let start = self.conversation_turns.len().saturating_sub(12);
+        for turn in &self.conversation_turns[start..] {
+            let safe_u = self
+                .redact_text(&turn.user)
+                .unwrap_or_else(|_| turn.user.clone());
+            let safe_a = self
+                .redact_text(&turn.assistant)
+                .unwrap_or_else(|_| turn.assistant.clone());
+            let rec = Value::object(vec![
+                ("user", Value::string(&safe_u)),
+                ("tool_summary", Value::string(&turn.tool_summary)),
+                ("assistant", Value::string(&safe_a)),
+                (
+                    "target_repo",
+                    turn.target_repo
+                        .as_deref()
+                        .map(Value::string)
+                        .unwrap_or(Value::Null),
+                ),
+            ]);
+            out.push_str(&rec.json());
+            out.push('\n');
+        }
+        let _ = fs::write(&path, out.as_bytes());
+    }
+
+    fn record_conversation_turn(&mut self, turn: ConversationTurn) {
+        self.conversation_turns.push(turn);
+        if self.conversation_turns.len() > 12 {
+            let drain = self.conversation_turns.len() - 12;
+            self.conversation_turns.drain(0..drain);
+        }
+        self.persist_session_turns();
+    }
+
+    fn recent_prompt_history_block(&self, current_text: &str) -> String {
+        let cur = current_text.trim();
+        let mut recent: Vec<String> = self
+            .history
+            .lines()
+            .iter()
+            .rev()
+            .map(|l| l.trim())
+            .filter(|l| {
+                !l.is_empty()
+                    && !l.starts_with('/')
+                    && !l.starts_with('!')
+                    && *l != "!!"
+                    && *l != cur
+            })
+            .take(8)
+            .map(str::to_owned)
+            .collect();
+        recent.reverse();
+        if recent.is_empty() {
+            return String::new();
+        }
+        let mut block = String::from(
+            "\nRecent User Asks from Persistent Session History (oldest to newest; use these if the user references 'last ask', 'last two asks', or 'previous ask'):\n",
+        );
+        for (i, line) in recent.iter().enumerate() {
+            block.push_str(&format!("{}. {line}\n", i + 1));
+        }
+        block
     }
 
     fn load_queue_from_root(root: &Path) -> Vec<String> {
@@ -10022,6 +10177,27 @@ impl ShellSession {
         }
         let root = self.current_root();
         let reqs = crate::planning::intake::requirements(&Value::string(text), true)?;
+        let mut context_prefix = String::new();
+        if !self.conversation_turns.is_empty() {
+            context_prefix.push_str("## Recent Conversation Turns\n");
+            let start = self.conversation_turns.len().saturating_sub(4);
+            for (i, t) in self.conversation_turns[start..].iter().enumerate() {
+                let ans_snip: String = t.assistant.chars().take(600).collect();
+                context_prefix.push_str(&format!(
+                    "Turn {} User: {}\nTurn {} Assistant: {}\n",
+                    i + 1,
+                    t.user,
+                    i + 1,
+                    ans_snip
+                ));
+            }
+            context_prefix.push('\n');
+        }
+        let hist_block = self.recent_prompt_history_block(text);
+        if !hist_block.is_empty() {
+            context_prefix.push_str(&hist_block);
+            context_prefix.push('\n');
+        }
         let effective_text = if !reqs.explicit || reqs.files.is_empty() {
             let discovered = auto_discover_question_files(&root, text);
             if discovered.is_empty() {
@@ -10042,9 +10218,9 @@ impl ShellSession {
                 .map(|f| format!("- {f}"))
                 .collect::<Vec<_>>()
                 .join("\n");
-            format!("{text}\n\n## Files allowed\n{bullets}")
+            format!("{context_prefix}{text}\n\n## Files allowed\n{bullets}")
         } else {
-            text.to_owned()
+            format!("{context_prefix}{text}")
         };
         indicator.set_state("thinking");
         indicator.log_event(
@@ -10067,6 +10243,13 @@ impl ShellSession {
             Err(p) => *p.into_inner() = None,
         }
         let res = res?;
+        let ans_snip: String = res.answer.chars().take(4000).collect();
+        self.record_conversation_turn(ConversationTurn {
+            user: text.to_owned(),
+            tool_summary: "repository_question".to_owned(),
+            assistant: ans_snip,
+            target_repo: Some(root.display().to_string()),
+        });
         let elapsed_ms = indicator.turn_started.elapsed().as_millis() as u64;
         self.record_turn_telemetry(TurnTelemetry {
             turn_no: 0,
@@ -11156,6 +11339,14 @@ impl ShellSession {
             ("content", Value::string(NLP_ORCHESTRATOR_SYSTEM_PROMPT)),
         ])];
 
+        let hist_block = self.recent_prompt_history_block(user_text);
+        if !hist_block.is_empty() {
+            messages.push(Value::object(vec![
+                ("role", Value::string("system")),
+                ("content", Value::string(&hist_block)),
+            ]));
+        }
+
         let history_start = self.conversation_turns.len().saturating_sub(6);
         for turn in &self.conversation_turns[history_start..] {
             messages.push(Value::object(vec![
@@ -12201,16 +12392,12 @@ impl ShellSession {
         }
 
         let summary_snip: String = reply.chars().take(4000).collect();
-        self.conversation_turns.push(ConversationTurn {
+        self.record_conversation_turn(ConversationTurn {
             user: user_text.to_owned(),
             tool_summary: tool_trace.join(", "),
             assistant: summary_snip,
             target_repo: active_target_repo,
         });
-        if self.conversation_turns.len() > 8 {
-            let drain_count = self.conversation_turns.len() - 8;
-            self.conversation_turns.drain(0..drain_count);
-        }
 
         let elapsed_ms = indicator.turn_started.elapsed().as_millis() as u64;
         self.record_turn_telemetry(TurnTelemetry {
@@ -13200,10 +13387,23 @@ impl ShellSession {
         let mut transport = crate::llm::http::HttpTransport::new().ok()?;
         let has_git = root.join(".git").exists();
         let repo_files = collect_workspace_file_map(root);
+        let recent_asks: Vec<Value> = self
+            .history
+            .lines()
+            .iter()
+            .rev()
+            .map(|l| l.trim())
+            .filter(|l| {
+                !l.is_empty() && !l.starts_with('/') && !l.starts_with('!') && *l != text.trim()
+            })
+            .take(6)
+            .map(Value::string)
+            .collect();
         let prompt = Value::object(vec![
             ("user_input", Value::string(text)),
             ("cwd", Value::string(&root.display().to_string())),
             ("is_git_repo", Value::Boolean(has_git)),
+            ("recent_asks", Value::Array(recent_asks)),
             (
                 "workspace_files",
                 Value::Array(repo_files.iter().map(|f| Value::string(f)).collect()),
@@ -13218,7 +13418,7 @@ impl ShellSession {
                     (
                         "content",
                         Value::string(
-                            "Translate the user's natural-language request into a single JSON object (no markdown fences) with keys:\n- \"intent\": one of \"command\", \"workspace_inventory\", \"direct_file_task\", \"question\", or \"delivery_task\"\n- \"command\": slash command string if intent==\"command\" (e.g. \"/fleet list\", \"/doctor\", \"/doctor openshell\", \"/status\", \"/usage\", \"/issues\", \"/map\", \"/stats\")\n- \"outcome\": concise single-sentence imperative software delivery outcome\n- \"target_file\": relative filename (e.g. \"SUMMARY.md\") if creating/writing a file\n- \"files\": array of 1 to 6 relative file paths in scope\n- \"checks\": array of 1 to 3 concrete observable acceptance checks",
+                            "Translate the user's natural-language request into a single JSON object (no markdown fences) with keys:\n- \"intent\": one of \"command\", \"workspace_inventory\", \"direct_file_task\", \"question\", or \"delivery_task\"\n- \"command\": slash command string if intent==\"command\" (e.g. \"/cd <repo>\", \"/fleet list\", \"/doctor\", \"/status\", \"/usage\", \"/issues\", \"/map\", \"/stats\", \"/agents\"). Use \"/cd <repo>\" when the user asks to switch/move/change to a repository; NEVER map repo switching to \"/fleet list\".\n- \"outcome\": concise single-sentence imperative software delivery outcome\n- \"target_file\": relative filename (e.g. \"SUMMARY.md\") if creating/writing a file\n- \"files\": array of 1 to 6 relative file paths in scope\n- \"checks\": array of 1 to 3 concrete observable acceptance checks",
                         ),
                     ),
                 ]),
@@ -17732,6 +17932,24 @@ pub fn translate_natural_language_command(text: &str) -> Option<String> {
     .is_match(trimmed);
     if has_file_creation {
         return None;
+    }
+    if let Some(caps) = regex_lite::Regex::new(
+        r"(?i)^(?:please\s+|can\s+you\s+|could\s+you\s+|let'?s\s+|lets\s+)?(?:(?:cd|navigate)\s+(?:to|into)\s+(?:the\s+)?(?:(?:mono)?repo(?:sitory)?\s+)?([a-zA-Z0-9_.\-\\/:]+)(?:\s+(?:mono)?repo(?:sitory)?|\s+directory|\s+folder|\s+workspace)?|(?:switch|swtich|swich|move|change|go)(?:\s+over|\s+back)?\s+(?:to|into)\s+(?:the\s+)?(?:(?:mono)?repo(?:sitory)?\s+([a-zA-Z0-9_.\-\\/:]+)(?:\s+(?:mono)?repo(?:sitory)?|\s+directory|\s+folder|\s+workspace)?|([a-zA-Z0-9_.\-\\/:]+)\s+(?:(?:mono)?repo(?:sitory)?|directory|folder|workspace)))[?.!]*$",
+    )
+    .ok()?
+    .captures(trimmed)
+    {
+        if let Some(target) = caps
+            .get(1)
+            .or_else(|| caps.get(2))
+            .or_else(|| caps.get(3))
+            .map(|m| m.as_str().trim())
+            && !target.is_empty()
+            && !target.eq_ignore_ascii_case("fleet")
+            && !target.eq_ignore_ascii_case("model")
+        {
+            return Some(format!("/cd {target}"));
+        }
     }
 
     let patterns: &[(&str, &str)] = &[
@@ -25164,6 +25382,33 @@ mod tests {
         let agents_pop = compute_slash_popup("/agents ", &[]);
         assert!(agents_pop.iter().any(|i| i.insert == "/agents inspect"));
         assert!(agents_pop.iter().any(|i| i.insert == "/agents steer"));
+
+        assert_eq!(
+            translate_natural_language_command("lets swtich to the monorepo Barberlytics repo"),
+            Some("/cd Barberlytics".to_owned())
+        );
+        assert_eq!(
+            translate_natural_language_command("switch to github-agent-roster repo"),
+            Some("/cd github-agent-roster".to_owned())
+        );
+        session.record_conversation_turn(ConversationTurn {
+            user: "Audit the auth flow".to_owned(),
+            tool_summary: "read_file".to_owned(),
+            assistant: "Found JWT and OAuth handlers.".to_owned(),
+            target_repo: Some(root.display().to_string()),
+        });
+        let reloaded_sess = ShellSession::new(&root, &root, &env, false)?;
+        assert!(
+            reloaded_sess
+                .conversation_turns
+                .iter()
+                .any(|t| t.user == "Audit the auth flow")
+        );
+        let cleared_ctx = session.dispatch_line("/new").await?;
+        assert!(
+            matches!(cleared_ctx, ShellAction::Continue(ref s) if s.contains("Started fresh conversation context"))
+        );
+        assert!(session.conversation_turns.is_empty());
 
         let _ = fs::remove_dir_all(&root);
         Ok(())
