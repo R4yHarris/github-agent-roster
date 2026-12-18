@@ -82,6 +82,15 @@ impl Host {
             "-c".to_owned(),
             format!("core.hooksPath={}", no_hooks.display()),
         ];
+        let root_str = root.to_string_lossy();
+        if cfg!(windows)
+            && (root_str.starts_with(r"\\")
+                || root_str.starts_with("//")
+                || root_str.to_ascii_lowercase().contains("wsl.localhost"))
+        {
+            all.push("-c".to_owned());
+            all.push("safe.directory=*".to_owned());
+        }
         if args.first().is_none_or(|command| command != "check-ignore") {
             all.insert(1, "--literal-pathspecs".to_owned());
         }
