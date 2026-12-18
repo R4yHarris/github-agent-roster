@@ -562,13 +562,15 @@ pub fn build_session_attachment_with_range(
         .and_then(|n| n.to_str())
         .unwrap_or("attachment")
         .to_owned();
-    let fname_lower = name.to_lowercase();
-    if fname_lower == ".env"
-        || (fname_lower.starts_with(".env.") && fname_lower != ".env.example")
-        || fname_lower.ends_with(".pem")
-        || fname_lower.ends_with(".key")
-        || fname_lower.ends_with(".pfx")
-    {
+    let is_sensitive_name = |raw_name: &str| -> bool {
+        let low = raw_name.to_ascii_lowercase();
+        low == ".env"
+            || (low.starts_with(".env.") && low != ".env.example")
+            || low.ends_with(".pem")
+            || low.ends_with(".key")
+            || low.ends_with(".pfx")
+    };
+    if is_sensitive_name(&name) {
         return Err(Error::type_error(
             "Refusing to attach secret or private-key file",
         ));
@@ -579,15 +581,22 @@ pub fn build_session_attachment_with_range(
         let mut total_bytes = 0_u64;
         let mut file_count = 0_usize;
         let mut dir_count = 0_usize;
+        let mut summary_chars = 0_usize;
+        const MAX_DIR_ENTRIES: usize = 160;
+        const MAX_SUMMARY_CHARS: usize = 12_000;
         if let Ok(rd) = fs::read_dir(path) {
             let mut top_entries: Vec<_> = rd.flatten().take(120).collect();
             top_entries.sort_by_key(|e| e.file_name());
-            for entry in top_entries {
+            'outer: for entry in top_entries {
+                if entries_list.len() >= MAX_DIR_ENTRIES || summary_chars >= MAX_SUMMARY_CHARS {
+                    break;
+                }
                 let ename = entry.file_name().to_string_lossy().to_string();
                 if matches!(
                     ename.as_str(),
                     ".git" | "node_modules" | "target" | ".worktrees"
-                ) {
+                ) || is_sensitive_name(&ename)
+                {
                     continue;
                 }
                 let Ok(emeta) = fs::symlink_metadata(entry.path()) else {
@@ -598,23 +607,35 @@ pub fn build_session_attachment_with_range(
                 }
                 if emeta.is_dir() {
                     dir_count += 1;
-                    entries_list.push(format!("[dir]  {ename}/"));
+                    let line = format!("[dir]  {ename}/");
+                    summary_chars += line.len() + 1;
+                    entries_list.push(line);
                     if let Ok(sub_rd) = fs::read_dir(entry.path()) {
                         let mut sub_entries: Vec<_> = sub_rd.flatten().take(20).collect();
                         sub_entries.sort_by_key(|e| e.file_name());
                         for sub in sub_entries {
+                            if entries_list.len() >= MAX_DIR_ENTRIES
+                                || summary_chars >= MAX_SUMMARY_CHARS
+                            {
+                                break 'outer;
+                            }
                             let sname = sub.file_name().to_string_lossy().to_string();
+                            if is_sensitive_name(&sname) {
+                                continue;
+                            }
                             if let Ok(smeta) = fs::symlink_metadata(sub.path()) {
                                 if !secure::linked(&smeta) {
                                     if smeta.is_dir() {
-                                        entries_list.push(format!("  [dir]  {ename}/{sname}/"));
+                                        let sline = format!("  [dir]  {ename}/{sname}/");
+                                        summary_chars += sline.len() + 1;
+                                        entries_list.push(sline);
                                     } else if smeta.is_file() {
                                         file_count += 1;
                                         total_bytes = total_bytes.saturating_add(smeta.len());
-                                        entries_list.push(format!(
-                                            "  [file] {ename}/{sname} ({} B)",
-                                            smeta.len()
-                                        ));
+                                        let sline =
+                                            format!("  [file] {ename}/{sname} ({} B)", smeta.len());
+                                        summary_chars += sline.len() + 1;
+                                        entries_list.push(sline);
                                     }
                                 }
                             }
@@ -623,7 +644,9 @@ pub fn build_session_attachment_with_range(
                 } else if emeta.is_file() {
                     file_count += 1;
                     total_bytes = total_bytes.saturating_add(emeta.len());
-                    entries_list.push(format!("[file] {ename} ({} B)", emeta.len()));
+                    let line = format!("[file] {ename} ({} B)", emeta.len());
+                    summary_chars += line.len() + 1;
+                    entries_list.push(line);
                 }
             }
         }

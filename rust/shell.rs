@@ -352,7 +352,7 @@ pub fn commands() -> &'static [CommandPage] {
             description: "Restore checkpoint-covered product files; keep TASK/PLAN/logs. Refuse published PRs. /undo means latest only.",
             example: "/rewind 1",
             flags: &[],
-            aliases: &["undo"],
+            aliases: &["undo", "restore"],
         },
         CommandPage {
             name: "redraw",
@@ -767,7 +767,114 @@ pub fn commands() -> &'static [CommandPage] {
             description: "Inspect and control concurrent background agents, child sessions, and active worktrees (Hermes/Copilot-style multi-agent explorer).",
             example: "/agents inspect 1",
             flags: &[],
-            aliases: &["ps", "sessions", "subagents", "workers", "procs", "tasks"],
+            aliases: &[
+                "agent",
+                "ps",
+                "sessions",
+                "subagents",
+                "workers",
+                "procs",
+                "tasks",
+            ],
+        },
+        CommandPage {
+            name: "memory",
+            group: "Session",
+            usage: "/memory [list|show|add TEXT|search QUERY|drop N|clear]",
+            description: "Inspect, search, add, remove, or clear persistent operator memory notes stored in .roster/memory.md (also writable via '# NOTE').",
+            example: "/memory list",
+            flags: &[],
+            aliases: &["mem"],
+        },
+        CommandPage {
+            name: "instructions",
+            group: "Session",
+            usage: "/instructions [list|show N|NAME]",
+            description: "List and inspect active repository instruction files (AGENTS.md, CLAUDE.md, .github/copilot-instructions.md, .github/instructions/*).",
+            example: "/instructions show AGENTS.md",
+            flags: &[],
+            aliases: &[],
+        },
+        CommandPage {
+            name: "skills",
+            group: "Session",
+            usage: "/skills [list|show NAME]",
+            description: "Discover and inspect progressive skill packets (.github/skills/*/SKILL.md and skills/*/SKILL.md).",
+            example: "/skills show rust-implementation",
+            flags: &[],
+            aliases: &[],
+        },
+        CommandPage {
+            name: "fork",
+            group: "Session",
+            usage: "/fork [TAG]",
+            description: "Snapshot the current conversation as a parent checkpoint and branch into a fresh tagged session lineage.",
+            example: "/fork rust-port-branch",
+            flags: &[],
+            aliases: &[],
+        },
+        CommandPage {
+            name: "test",
+            group: "Board",
+            usage: "/test [FILTER]",
+            description: "Run repository-aware scoped verification tests (Cargo, .NET, Node, Python) in the active workspace and record output for repair.",
+            example: "/test shell::",
+            flags: &[],
+            aliases: &[],
+        },
+        CommandPage {
+            name: "lint",
+            group: "Board",
+            usage: "/lint",
+            description: "Run repository-aware static lint checks (cargo clippy, dotnet format, npm run lint, ruff) in the active workspace.",
+            example: "/lint",
+            flags: &[],
+            aliases: &[],
+        },
+        CommandPage {
+            name: "architect",
+            group: "Ask",
+            usage: "/architect <ASK>",
+            description: "Run a read-only architecture & implementation planning pass without modifying product code (planner-first mode).",
+            example: "/architect Design modular Rust API boundaries for Barberlytics",
+            flags: &[],
+            aliases: &[],
+        },
+        CommandPage {
+            name: "statusline",
+            group: "Settings",
+            usage: "/statusline [full|compact|minimal]",
+            description: "Configure bottom status dock density (full telemetry, compact essentials, or minimal state pill).",
+            example: "/statusline compact",
+            flags: &[],
+            aliases: &[],
+        },
+        CommandPage {
+            name: "share",
+            group: "Session",
+            usage: "/share [md|json] [PATH]",
+            description: "Export a secret-redacted session recap & transcript safely to a local Markdown or JSON file (never auto-publishes).",
+            example: "/share md session-recap.md",
+            flags: &[],
+            aliases: &[],
+        },
+        CommandPage {
+            name: "walkthrough",
+            group: "Session",
+            usage: "/walkthrough",
+            description: "Generate an Antigravity-style evidence walkthrough summarizing turns, tool calls, git changes, active sub-agents, and verdicts.",
+            example: "/walkthrough",
+            flags: &[],
+            aliases: &[],
+        },
+        CommandPage {
+            name: "permissions",
+            group: "Settings",
+            usage: "/permissions [status|prompt|auto]",
+            description: "Inspect or change the session permission gate mode (also cycle via Shift+Tab).",
+            example: "/permissions status",
+            flags: &[],
+            aliases: &[],
         },
         CommandPage {
             name: "chat",
@@ -803,7 +910,7 @@ pub fn commands() -> &'static [CommandPage] {
             description: "Fan out parallel Asks across all healthy 1-to-N fleet GPUs/endpoints weighted by measured tok/s and concurrency slots.",
             example: "/distribute Audit auth ; Audit SQL seeds ; Check Bicep templates",
             flags: &["--queue: fan out all currently queued Asks across the fleet in parallel"],
-            aliases: &["fanout", "parallel"],
+            aliases: &["fanout", "parallel", "swarm"],
         },
         CommandPage {
             name: "why",
@@ -4323,6 +4430,8 @@ pub struct ShellSession {
     pub last_failed_prompt: Option<String>,
     pub last_turn_duration_s: Option<f64>,
     pub notify_enabled: bool,
+    pub statusline_density: String,
+    pub shell_mode: bool,
 }
 
 impl ShellSession {
@@ -4540,6 +4649,8 @@ impl ShellSession {
             last_failed_prompt: None,
             last_turn_duration_s: None,
             notify_enabled: false,
+            statusline_density: "full".to_owned(),
+            shell_mode: false,
         })
     }
 
@@ -5080,6 +5191,24 @@ impl ShellSession {
                 ))),
                 other => Ok(other),
             };
+        }
+        if text == "!" {
+            self.shell_mode = !self.shell_mode;
+            return Ok(ShellAction::Continue(if self.shell_mode {
+                "Entered persistent shell mode (prompt: shell!>). Type shell commands directly; enter `!` or `exit` to return to roster>.\n".to_owned()
+            } else {
+                "Exited persistent shell mode (returned to roster>).\n".to_owned()
+            }));
+        }
+        if self.shell_mode && !text.starts_with('/') {
+            if text.eq_ignore_ascii_case("exit") || text.eq_ignore_ascii_case("quit") {
+                self.shell_mode = false;
+                return Ok(ShellAction::Continue(
+                    "Exited persistent shell mode (returned to roster>).\n".to_owned(),
+                ));
+            }
+            let out = self.execute_bang_shell_command(text)?;
+            return Ok(ShellAction::Continue(out));
         }
         if let Some(shell_cmd) = text.strip_prefix('!') {
             let cmd_trimmed = shell_cmd.trim();
@@ -5833,6 +5962,23 @@ impl ShellSession {
             "bg" => Ok(ShellAction::Continue(self.handle_bg_command(raw_args)?)),
             "agents" => Ok(ShellAction::Continue(self.handle_agents_command(raw_args)?)),
             "chat" => Ok(ShellAction::Continue(self.handle_chat_command(raw_args)?)),
+            "memory" => Ok(ShellAction::Continue(self.handle_memory_command(raw_args)?)),
+            "instructions" => Ok(ShellAction::Continue(
+                self.handle_instructions_command(raw_args)?,
+            )),
+            "skills" => Ok(ShellAction::Continue(self.handle_skills_command(raw_args)?)),
+            "fork" => Ok(ShellAction::Continue(self.handle_fork_command(raw_args)?)),
+            "test" => Ok(ShellAction::Continue(self.handle_test_command(raw_args)?)),
+            "lint" => Ok(ShellAction::Continue(self.handle_lint_command()?)),
+            "architect" => {
+                let out = self.handle_architect_command(raw_args).await?;
+                Ok(ShellAction::Continue(out))
+            }
+            "statusline" => Ok(ShellAction::Continue(
+                self.handle_statusline_command(raw_args)?,
+            )),
+            "share" => Ok(ShellAction::Continue(self.handle_share_command(raw_args)?)),
+            "walkthrough" => Ok(ShellAction::Continue(self.handle_walkthrough_command())),
             "tools" => Ok(ShellAction::Continue(self.handle_tools_command())),
             "notify" => Ok(ShellAction::Continue(self.handle_notify_command(raw_args)?)),
             "distribute" => Ok(ShellAction::Continue(
@@ -6889,13 +7035,53 @@ impl ShellSession {
                 )))
             }
             "diff" => {
-                if !raw_args.is_empty() {
-                    return Err(Error::type_error("Use /diff."));
-                }
                 let wt = self
                     .last_worktree
                     .clone()
+                    .or_else(|| self.active_repo_root.clone())
                     .unwrap_or_else(|| self.current_root());
+                if raw_args == "--stat" {
+                    let stat = run_banner_git(
+                        &wt,
+                        &[
+                            "-c",
+                            "safe.directory=*",
+                            "--no-pager",
+                            "diff",
+                            "--stat",
+                            "HEAD",
+                        ],
+                    )
+                    .unwrap_or_default();
+                    let status = run_banner_git(
+                        &wt,
+                        &["-c", "safe.directory=*", "--no-pager", "status", "-sb"],
+                    )
+                    .unwrap_or_default();
+                    let combined = format!("{status}\n{stat}");
+                    if combined.trim().is_empty() {
+                        return Ok(ShellAction::Continue(
+                            "Clean working tree (no diff).\n".to_owned(),
+                        ));
+                    }
+                    return Ok(ShellAction::Continue(format!("{}\n", combined.trim_end())));
+                }
+                if raw_args == "--patch" || raw_args == "-p" {
+                    let patch = run_banner_git(
+                        &wt,
+                        &["-c", "safe.directory=*", "--no-pager", "diff", "HEAD"],
+                    )
+                    .unwrap_or_default();
+                    if patch.trim().is_empty() {
+                        return Ok(ShellAction::Continue("No tracked diff.\n".to_owned()));
+                    }
+                    let bounded: String = patch.chars().take(8000).collect();
+                    let redacted = self.redact_text(&bounded)?;
+                    return Ok(ShellAction::Continue(format!("{redacted}\n")));
+                }
+                if !raw_args.is_empty() {
+                    return Err(Error::type_error("Use /diff [--stat|--patch]."));
+                }
                 let raw = run_banner_git(
                     &wt,
                     &[
@@ -8990,6 +9176,500 @@ impl ShellSession {
             }
             _ => Err(Error::type_error("Use /notify [on|off|status].")),
         }
+    }
+
+    fn handle_memory_command(&mut self, raw_args: &str) -> Result<String, Error> {
+        let dir = self.session_storage_root();
+        let mem_path = dir.join("memory.md");
+        let mut parts = raw_args.trim().splitn(2, char::is_whitespace);
+        let sub = parts.next().unwrap_or("").trim();
+        let rest = parts.next().unwrap_or("").trim();
+        let read_notes = || -> Vec<String> {
+            fs::read_to_string(&mem_path)
+                .unwrap_or_default()
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(|l| l.strip_prefix("- ").unwrap_or(l).to_owned())
+                .collect()
+        };
+        if sub.is_empty() || sub.eq_ignore_ascii_case("list") || sub.eq_ignore_ascii_case("show") {
+            let notes = read_notes();
+            if notes.is_empty() {
+                return Ok(format!(
+                    "No stored memory notes in {}. Add one with `# <note>` or `/memory add <note>`.\n",
+                    mem_path.display()
+                ));
+            }
+            let mut out = format!(
+                "Persistent Operator Memory ({} note(s), {}):\n",
+                notes.len(),
+                mem_path.display()
+            );
+            for (i, n) in notes.iter().enumerate() {
+                out.push_str(&format!("  #{}  {n}\n", i + 1));
+            }
+            return Ok(out);
+        }
+        if sub.eq_ignore_ascii_case("add") {
+            if rest.is_empty() || rest.len() > 2048 || self.redact_text(rest)? != rest {
+                return Err(Error::type_error(
+                    "Use /memory add <NOTE> (<=2048 chars, no secrets).",
+                ));
+            }
+            let _ = files::create_private_directories(&dir);
+            let mut notes = read_notes();
+            notes.push(rest.to_owned());
+            let body: String = notes.iter().map(|n| format!("- {n}\n")).collect();
+            let _ = files::atomic_write_file(&mem_path, &Text::from(body.as_str()))?;
+            return Ok(format!("Saved memory note #{}: {rest}\n", notes.len()));
+        }
+        if sub.eq_ignore_ascii_case("search") {
+            if rest.is_empty() {
+                return Err(Error::type_error("Use /memory search <QUERY>."));
+            }
+            let needle = rest.to_ascii_lowercase();
+            let hits: Vec<(usize, String)> = read_notes()
+                .into_iter()
+                .enumerate()
+                .filter(|(_, n)| n.to_ascii_lowercase().contains(&needle))
+                .collect();
+            if hits.is_empty() {
+                return Ok(format!("No memory notes matched '{rest}'.\n"));
+            }
+            let mut out = format!("Memory matches for '{rest}' ({}):\n", hits.len());
+            for (i, n) in hits {
+                out.push_str(&format!("  #{}  {n}\n", i + 1));
+            }
+            return Ok(out);
+        }
+        if sub.eq_ignore_ascii_case("drop") || sub.eq_ignore_ascii_case("rm") {
+            let idx = rest
+                .trim_start_matches('#')
+                .parse::<usize>()
+                .map_err(|_| Error::type_error("Use /memory drop <N>."))?;
+            let mut notes = read_notes();
+            if idx == 0 || idx > notes.len() {
+                return Err(Error::new(
+                    "Error",
+                    format!("Memory note #{idx} not found."),
+                ));
+            }
+            let removed = notes.remove(idx - 1);
+            let body: String = notes.iter().map(|n| format!("- {n}\n")).collect();
+            let _ = files::atomic_write_file(&mem_path, &Text::from(body.as_str()))?;
+            return Ok(format!("Removed memory note #{idx}: {removed}\n"));
+        }
+        if sub.eq_ignore_ascii_case("clear") {
+            let n = read_notes().len();
+            let _ = fs::remove_file(&mem_path);
+            return Ok(format!("Cleared {n} memory note(s).\n"));
+        }
+        Err(Error::type_error(
+            "Use /memory [list|show|add TEXT|search QUERY|drop N|clear].",
+        ))
+    }
+
+    fn handle_instructions_command(&self, raw_args: &str) -> Result<String, Error> {
+        let base = self
+            .active_repo_root
+            .clone()
+            .unwrap_or_else(|| self.cwd.clone());
+        let mut found: Vec<PathBuf> = Vec::new();
+        for rel in [
+            "AGENTS.md",
+            "CLAUDE.md",
+            ".github/copilot-instructions.md",
+            "docs/FEATURE_SPEC.md",
+        ] {
+            let p = base.join(rel);
+            if p.is_file() {
+                found.push(p);
+            }
+        }
+        let instr_dir = base.join(".github").join("instructions");
+        if let Ok(rd) = fs::read_dir(&instr_dir) {
+            let mut extra: Vec<PathBuf> = rd
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_file())
+                .collect();
+            extra.sort();
+            found.extend(extra);
+        }
+        let mut parts = raw_args.trim().splitn(2, char::is_whitespace);
+        let sub = parts.next().unwrap_or("").trim();
+        let target_arg = parts.next().unwrap_or("").trim();
+        if sub.is_empty() || sub.eq_ignore_ascii_case("list") {
+            if found.is_empty() {
+                return Ok(format!(
+                    "No instruction files discovered in {}.\n",
+                    base.display()
+                ));
+            }
+            let mut out = format!(
+                "Active Repository Instruction Files ({} in {}):\n",
+                found.len(),
+                base.display()
+            );
+            for (i, p) in found.iter().enumerate() {
+                let sz = fs::metadata(p).map_or(0, |m| m.len());
+                let rel = p.strip_prefix(&base).unwrap_or(p);
+                out.push_str(&format!("  #{}  {} ({sz} B)\n", i + 1, rel.display()));
+            }
+            out.push_str("Inspect one with: /instructions show <N|NAME>\n");
+            return Ok(out);
+        }
+        if sub.eq_ignore_ascii_case("show") {
+            let selected = if let Ok(idx) = target_arg.trim_start_matches('#').parse::<usize>() {
+                found.get(idx.saturating_sub(1))
+            } else {
+                let needle = target_arg.to_ascii_lowercase();
+                found.iter().find(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.to_ascii_lowercase().contains(&needle))
+                })
+            }
+            .ok_or_else(|| {
+                Error::new(
+                    "Error",
+                    format!("Instruction file '{target_arg}' not found."),
+                )
+            })?;
+            let raw = fs::read_to_string(selected).map_err(|e| {
+                Error::new("Error", format!("Cannot read {}: {e}", selected.display()))
+            })?;
+            let bounded: String = raw.chars().take(4000).collect();
+            return Ok(format!(
+                "--- {} ---\n{}\n",
+                selected.display(),
+                self.redact_text(&bounded)?
+            ));
+        }
+        Err(Error::type_error("Use /instructions [list|show N|NAME]."))
+    }
+
+    fn handle_skills_command(&self, raw_args: &str) -> Result<String, Error> {
+        let base = self
+            .active_repo_root
+            .clone()
+            .unwrap_or_else(|| self.cwd.clone());
+        let mut skills: Vec<(String, PathBuf)> = Vec::new();
+        for dir in [
+            base.join(".github").join("skills"),
+            base.join("skills"),
+            self.installation.join("skills"),
+        ] {
+            if let Ok(rd) = fs::read_dir(&dir) {
+                for entry in rd.flatten() {
+                    let p = entry.path();
+                    let skill_md = p.join("SKILL.md");
+                    if skill_md.is_file()
+                        && let Some(name) = p.file_name().and_then(|n| n.to_str())
+                        && !skills.iter().any(|(n, _)| n == name)
+                    {
+                        skills.push((name.to_owned(), skill_md));
+                    }
+                }
+            }
+        }
+        skills.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut parts = raw_args.trim().splitn(2, char::is_whitespace);
+        let sub = parts.next().unwrap_or("").trim();
+        let arg = parts.next().unwrap_or("").trim();
+        if sub.is_empty() || sub.eq_ignore_ascii_case("list") {
+            if skills.is_empty() {
+                return Ok("No skill packets discovered.\n".to_owned());
+            }
+            let mut out = format!("Available Skill Packets ({}):\n", skills.len());
+            for (name, path) in &skills {
+                out.push_str(&format!("  - {:<24} {}\n", name, path.display()));
+            }
+            out.push_str("Inspect one with: /skills show <NAME>\n");
+            return Ok(out);
+        }
+        if sub.eq_ignore_ascii_case("show") {
+            let needle = arg.to_ascii_lowercase();
+            let (name, path) = skills
+                .iter()
+                .find(|(n, _)| {
+                    n.eq_ignore_ascii_case(arg) || n.to_ascii_lowercase().contains(&needle)
+                })
+                .ok_or_else(|| Error::new("Error", format!("Skill '{arg}' not found.")))?;
+            let raw = fs::read_to_string(path)
+                .map_err(|e| Error::new("Error", format!("Cannot read {}: {e}", path.display())))?;
+            let bounded: String = raw.chars().take(4000).collect();
+            return Ok(format!(
+                "--- Skill: {name} ({}) ---\n{}\n",
+                path.display(),
+                self.redact_text(&bounded)?
+            ));
+        }
+        Err(Error::type_error("Use /skills [list|show NAME]."))
+    }
+
+    fn handle_fork_command(&mut self, raw_args: &str) -> Result<String, Error> {
+        let tag_in = raw_args.trim();
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let branch_tag = if tag_in.is_empty() {
+            format!("fork-{stamp}")
+        } else {
+            tag_in
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+                .take(48)
+                .collect()
+        };
+        let parent_tag = format!("{branch_tag}-parent");
+        let _ = self.handle_chat_command(&format!("save {parent_tag}"))?;
+        let _ = self.handle_chat_command(&format!("save {branch_tag}"))?;
+        Ok(format!(
+            "Forked session lineage:\n  Parent checkpoint: /chat resume {parent_tag}\n  Active branch:     {branch_tag} ({} turn(s) preserved)\n",
+            self.conversation_turns.len()
+        ))
+    }
+
+    fn handle_test_command(&mut self, raw_args: &str) -> Result<String, Error> {
+        let run_dir = self
+            .active_repo_root
+            .clone()
+            .unwrap_or_else(|| self.cwd.clone());
+        let filter = raw_args.trim();
+        let cmd_str = if run_dir.join("Cargo.toml").is_file() {
+            if filter.is_empty() {
+                "cargo test --lib -q".to_owned()
+            } else {
+                format!("cargo test --lib {filter} -q")
+            }
+        } else if fs::read_dir(&run_dir).ok().is_some_and(|mut rd| {
+            rd.any(|e| {
+                e.ok().is_some_and(|f| {
+                    let n = f.file_name().to_string_lossy().to_ascii_lowercase();
+                    n.ends_with(".sln") || n.ends_with(".slnx")
+                })
+            })
+        }) {
+            if filter.is_empty() {
+                "dotnet test --verbosity minimal".to_owned()
+            } else {
+                format!("dotnet test --filter \"{filter}\" --verbosity minimal")
+            }
+        } else if run_dir.join("package.json").is_file() {
+            if filter.is_empty() {
+                "npm test".to_owned()
+            } else {
+                format!("npm test -- {filter}")
+            }
+        } else if run_dir.join("pyproject.toml").is_file() || run_dir.join("pytest.ini").is_file() {
+            if filter.is_empty() {
+                "pytest -q".to_owned()
+            } else {
+                format!("pytest -q -k \"{filter}\"")
+            }
+        } else {
+            return Err(Error::new(
+                "Error",
+                format!(
+                    "No recognized test manifest (Cargo.toml, .sln/.slnx, package.json, pyproject.toml) in {}.",
+                    run_dir.display()
+                ),
+            ));
+        };
+        let out = self.execute_bang_shell_command(&cmd_str)?;
+        Ok(format!("[/test -> {cmd_str}]\n{out}"))
+    }
+
+    fn handle_lint_command(&mut self) -> Result<String, Error> {
+        let run_dir = self
+            .active_repo_root
+            .clone()
+            .unwrap_or_else(|| self.cwd.clone());
+        let cmd_str = if run_dir.join("Cargo.toml").is_file() {
+            "cargo clippy --all-targets -- -D warnings"
+        } else if fs::read_dir(&run_dir).ok().is_some_and(|mut rd| {
+            rd.any(|e| {
+                e.ok().is_some_and(|f| {
+                    let n = f.file_name().to_string_lossy().to_ascii_lowercase();
+                    n.ends_with(".sln") || n.ends_with(".slnx")
+                })
+            })
+        }) {
+            "dotnet format --verify-no-changes"
+        } else if run_dir.join("package.json").is_file() {
+            "npm run lint"
+        } else if run_dir.join("pyproject.toml").is_file() {
+            "ruff check ."
+        } else {
+            return Err(Error::new(
+                "Error",
+                format!("No recognized linter manifest in {}.", run_dir.display()),
+            ));
+        };
+        let out = self.execute_bang_shell_command(cmd_str)?;
+        Ok(format!("[/lint -> {cmd_str}]\n{out}"))
+    }
+
+    async fn handle_architect_command(&mut self, raw_args: &str) -> Result<String, Error> {
+        let ask = raw_args.trim();
+        if ask.is_empty() {
+            return Err(Error::type_error("Use /architect <ASK>."));
+        }
+        let prev_mode = self.permission_mode.clone();
+        self.permission_mode = "plan".to_owned();
+        let framed = format!(
+            "Read-only architecture and implementation plan (do NOT edit or write any product code files; output a crisp, verifiable design & step-by-step plan):\n\n{ask}"
+        );
+        let res = if self.has_configured_endpoint() {
+            match self.run_agentic_nlp_turn(&framed).await? {
+                Some(out) => Ok(out),
+                None => self.run_question_text(&framed).await,
+            }
+        } else {
+            Ok(format!(
+                "[Architect Plan-Only Mode] No LLM endpoint configured; captured ask: {ask}\n"
+            ))
+        };
+        self.permission_mode = prev_mode;
+        res
+    }
+
+    fn handle_statusline_command(&mut self, raw_args: &str) -> Result<String, Error> {
+        let arg = raw_args.trim().to_ascii_lowercase();
+        match arg.as_str() {
+            "" | "status" => Ok(format!(
+                "Statusline density: {} (options: full, compact, minimal)\n",
+                self.statusline_density
+            )),
+            "full" | "compact" | "minimal" => {
+                self.statusline_density = arg.clone();
+                Ok(format!("Switched statusline density -> {arg}\n"))
+            }
+            _ => Err(Error::type_error("Use /statusline [full|compact|minimal].")),
+        }
+    }
+
+    fn handle_share_command(&self, raw_args: &str) -> Result<String, Error> {
+        let mut parts = raw_args.split_whitespace();
+        let first = parts.next().unwrap_or("md");
+        let (fmt, custom) =
+            if first.eq_ignore_ascii_case("md") || first.eq_ignore_ascii_case("json") {
+                (first.to_ascii_lowercase(), parts.next())
+            } else {
+                ("md".to_owned(), Some(first))
+            };
+        let target = if let Some(p) = custom {
+            paths::resolve(&self.cwd, Path::new(p))?
+        } else {
+            let dir = self.session_storage_root().join("shares");
+            let _ = fs::create_dir_all(&dir);
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            dir.join(format!("recap-{stamp}.{fmt}"))
+        };
+        if let Some(parent) = target.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let body = if fmt == "json" {
+            let turns: Vec<Value> = self
+                .conversation_turns
+                .iter()
+                .enumerate()
+                .map(|(i, t)| {
+                    Value::object(vec![
+                        ("turn", Value::Number((i + 1) as f64)),
+                        (
+                            "user",
+                            Value::string(&self.redact_text(&t.user).unwrap_or_default()),
+                        ),
+                        (
+                            "assistant",
+                            Value::string(&self.redact_text(&t.assistant).unwrap_or_default()),
+                        ),
+                    ])
+                })
+                .collect();
+            Value::object(vec![
+                ("workspace", Value::string(&self.cwd.display().to_string())),
+                ("model", Value::string(&self.active_model_label())),
+                ("state", Value::string(&self.last_turn_state)),
+                ("turns", Value::Array(turns)),
+            ])
+            .pretty()
+        } else {
+            let mut md = format!(
+                "# Roster Redacted Session Recap\n\n- **Workspace:** `{}`\n- **Model:** `{}`\n- **State:** `{}` · **Turns:** {} · **Tools:** {}\n\n",
+                self.cwd.display(),
+                self.active_model_label(),
+                self.last_turn_state,
+                self.conversation_turns.len(),
+                self.session_tool_calls
+            );
+            for (i, t) in self.conversation_turns.iter().enumerate() {
+                let u = self.redact_text(&t.user).unwrap_or_default();
+                let a = self.redact_text(&t.assistant).unwrap_or_default();
+                md.push_str(&format!(
+                    "## Turn {}\n\n**User:** {u}\n\n**Assistant:**\n{a}\n\n",
+                    i + 1
+                ));
+            }
+            md
+        };
+        fs::write(&target, body.as_bytes())
+            .map_err(|e| Error::new("Error", format!("Failed to write share file: {e}")))?;
+        Ok(format!(
+            "Saved secret-redacted session recap ({fmt}) -> {} (local-only; never auto-published)\n",
+            target.display()
+        ))
+    }
+
+    fn handle_walkthrough_command(&self) -> String {
+        let base = self
+            .active_repo_root
+            .clone()
+            .unwrap_or_else(|| self.cwd.clone());
+        let git_st = run_banner_git(
+            &base,
+            &["-c", "safe.directory=*", "--no-pager", "status", "-sb"],
+        )
+        .unwrap_or_else(|_| "(not a git repository)".to_owned());
+        let bg_entries: Vec<BackgroundAgentEntry> = match self.bg_agents.lock() {
+            Ok(g) => g.clone(),
+            Err(p) => p.into_inner().clone(),
+        };
+        let elapsed = format_elapsed_compact(self.session_started_at.elapsed().as_secs_f64());
+        let mut out = format!(
+            "# Session Evidence Walkthrough ({elapsed})\n\n\
+             - **Workspace:** `{}`\n\
+             - **Active Model:** `{}` · **State:** `{}`\n\
+             - **Completed Turns:** {} · **Tool Calls:** {} · **Sub-Agents:** {}\n\n\
+             ## Working Tree State\n{}\n",
+            base.display(),
+            self.active_model_label(),
+            self.last_turn_state,
+            self.turn_history.len(),
+            self.session_tool_calls,
+            bg_entries.len(),
+            git_st.trim_end()
+        );
+        if !self.turn_history.is_empty() {
+            out.push_str("\n## Recent Turns\n");
+            let start = self.turn_history.len().saturating_sub(8);
+            for t in &self.turn_history[start..] {
+                let p: String = t.prompt.chars().take(72).collect();
+                out.push_str(&format!(
+                    "- #{} [{}] {} ({} tool(s)) — {p}\n",
+                    t.turn_no,
+                    t.status,
+                    format_elapsed_compact(t.duration_ms as f64 / 1000.0),
+                    t.tool_calls
+                ));
+            }
+        }
+        out
     }
 
     fn handle_agents_command(&mut self, raw_args: &str) -> Result<String, Error> {
@@ -21656,7 +22336,42 @@ fn subcommand_popup_items(cmd: &str, fleet_items: &[(String, String)]) -> Vec<Po
             ),
         ],
         "/watch" | "/w" => vec![make("--json", "Emit structured JSON watch snapshot")],
-        "/diff" => vec![make("--stat", "Show compact file-level git diffstat")],
+        "/diff" => vec![
+            make("--stat", "Show compact file-level git diffstat + untracked"),
+            make("--patch", "Show bounded secret-redacted unified diff"),
+        ],
+        "/memory" | "/mem" => vec![
+            make("list", "List all persistent operator memory notes"),
+            make("add", "Save a new memory note to .roster/memory.md"),
+            make("search", "Search stored memory notes by keyword"),
+            make("drop", "Remove memory note #<N>"),
+            make("clear", "Clear all stored memory notes"),
+        ],
+        "/instructions" => vec![
+            make("list", "List active repository instruction files"),
+            make("show", "Inspect instruction file #<N> or <NAME>"),
+        ],
+        "/skills" => vec![
+            make("list", "List available progressive skill packets"),
+            make("show", "Inspect skill packet <NAME>"),
+        ],
+        "/statusline" => vec![
+            make("full", "Show all telemetry, context, pins, todos & fleet"),
+            make(
+                "compact",
+                "Show state pill, repo, model & operational badges",
+            ),
+            make("minimal", "Show state pill, repo & model only"),
+        ],
+        "/share" => vec![
+            make("md", "Export redacted session recap as Markdown"),
+            make("json", "Export redacted session recap as JSON"),
+        ],
+        "/permissions" => vec![
+            make("status", "Show active permission gate mode"),
+            make("prompt", "Ask before destructive shell commands"),
+            make("auto", "Auto-approve local workspace commands"),
+        ],
         "/decompose" => vec![make(
             "--llm",
             "Auto-decompose a free-form Epic prompt into a DAG",
@@ -21666,7 +22381,8 @@ fn subcommand_popup_items(cmd: &str, fleet_items: &[(String, String)]) -> Vec<Po
             make("drop", "Remove attachment #N"),
             make("clear", "Clear all active session attachments"),
         ],
-        "/agents" | "/ps" | "/sessions" | "/subagents" | "/workers" | "/procs" | "/tasks" => vec![
+        "/agents" | "/agent" | "/ps" | "/sessions" | "/subagents" | "/workers" | "/procs"
+        | "/tasks" => vec![
             make(
                 "list",
                 "List active & recent background agents and worktrees",
@@ -21719,7 +22435,7 @@ fn subcommand_popup_items(cmd: &str, fleet_items: &[(String, String)]) -> Vec<Po
             ),
             make("discover", "Scan local/LAN endpoints for OpenAI models"),
         ],
-        "/distribute" | "/fanout" | "/parallel" => vec![make(
+        "/distribute" | "/fanout" | "/parallel" | "/swarm" => vec![make(
             "--queue",
             "Fan out all queued Asks across healthy fleet GPUs in parallel",
         )],
@@ -22633,7 +23349,9 @@ impl LineEditor {
                 }
                 0x03 => {
                     pending.drain(0..1);
-                    if !self.chars.is_empty() {
+                    if self.in_bracketed_paste || !self.chars.is_empty() {
+                        self.in_bracketed_paste = false;
+                        self.paste_buffer.clear();
                         self.chars.clear();
                         self.cursor = 0;
                         self.history_index = None;
@@ -24030,6 +24748,12 @@ pub async fn start_repl(
                 if steer_n > 0 {
                     parts.push(format!("S:{steer_n}"));
                 }
+                if session.statusline_density == "minimal" {
+                    return format!("{state_pill} │ {repo_label} │ {model}");
+                }
+                if session.statusline_density == "compact" {
+                    return parts.join(" │ ");
+                }
                 parts.push(format!("mode:{}", session.permission_mode));
                 parts.push(format!("{ctx_used} / {ctx_max}"));
                 parts.push(session.verbosity.as_str().to_owned());
@@ -24083,8 +24807,11 @@ pub async fn start_repl(
             let mut pending_since = std::time::Instant::now();
             let mut last_bg_count =
                 ACTIVE_BG_AGENT_COUNT.load(std::sync::atomic::Ordering::Relaxed);
+            let mut last_empty_esc: Option<std::time::Instant> = None;
             let prompt_plain = if session.pending_secret.is_some() {
                 "Secret: "
+            } else if session.shell_mode {
+                "shell!> "
             } else {
                 "roster> "
             };
@@ -24119,6 +24846,62 @@ pub async fn start_repl(
                 };
                 match res {
                     Ok(Some(chunk)) => {
+                        if chunk == b"\x07" && session.pending_secret.is_none() {
+                            let tmp_prompt = session
+                                .session_storage_root()
+                                .join(format!("editor-draft-{}.md", std::process::id()));
+                            let _ = fs::create_dir_all(session.session_storage_root());
+                            let _ = fs::write(&tmp_prompt, editor.text().as_bytes());
+                            let editor_bin = std::env::var("VISUAL")
+                                .or_else(|_| std::env::var("EDITOR"))
+                                .unwrap_or_else(|_| {
+                                    if cfg!(windows) {
+                                        "notepad.exe".to_owned()
+                                    } else {
+                                        "vi".to_owned()
+                                    }
+                                });
+                            let _ = StdCommand::new(&editor_bin).arg(&tmp_prompt).status();
+                            if let Ok(edited) = fs::read_to_string(&tmp_prompt) {
+                                let clean = edited.trim_end_matches(['\r', '\n']);
+                                editor.set_text(clean);
+                            }
+                            let _ = fs::remove_file(&tmp_prompt);
+                            let st = build_status(&session, fleet_popup_items.len());
+                            let (seq, pr) = render_bottom_dock_with_accent(
+                                cols,
+                                rows,
+                                &st,
+                                prompt_plain,
+                                &editor.text(),
+                                editor.cursor(),
+                                &[],
+                                0,
+                                prev_popup_rows,
+                                color,
+                                dock_accent,
+                            );
+                            prev_popup_rows = pr;
+                            let _ = stdout
+                                .write_all(seq.as_bytes())
+                                .and_then(|()| stdout.flush());
+                            continue;
+                        }
+                        if chunk == b"\x1b"
+                            && editor.text().is_empty()
+                            && prev_popup_rows == 0
+                            && session.pending_secret.is_none()
+                        {
+                            let now = std::time::Instant::now();
+                            if last_empty_esc
+                                .is_some_and(|prev| now.duration_since(prev).as_millis() <= 600)
+                            {
+                                received = Some("/checkpoints".to_owned());
+                                break;
+                            }
+                            last_empty_esc = Some(now);
+                            continue;
+                        }
                         if chunk == b"\x0f" {
                             session.verbosity = match session.verbosity {
                                 Verbosity::Quiet => Verbosity::Normal,
@@ -27139,6 +27922,118 @@ mod tests {
         assert!(
             matches!(comp_focus, ShellAction::Continue(ref s) if s.contains("preserve Bicep rules"))
         );
+
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn wave36_all_ecosystem_gaps_closed_and_verified() -> Result<(), Error> {
+        let root = std::env::temp_dir().join(format!(
+            "roster-wave36-test-{}-{}",
+            std::process::id(),
+            files::nonce()?
+        ));
+        files::create_private_directories(&root)?;
+        fs::write(root.join("AGENTS.md"), "# AGENTS\nRules here.\n")
+            .map_err(|e| Error::new("Error", e.to_string()))?;
+        let skill_dir = root.join("skills").join("demo-skill");
+        fs::create_dir_all(&skill_dir).map_err(|e| Error::new("Error", e.to_string()))?;
+        fs::write(skill_dir.join("SKILL.md"), "# Demo Skill\nSteps.\n")
+            .map_err(|e| Error::new("Error", e.to_string()))?;
+        let sub_dir = root.join("nested");
+        fs::create_dir_all(&sub_dir).map_err(|e| Error::new("Error", e.to_string()))?;
+        fs::write(sub_dir.join("safe.txt"), "hello")
+            .map_err(|e| Error::new("Error", e.to_string()))?;
+        fs::write(sub_dir.join(".env"), "SECRET=1")
+            .map_err(|e| Error::new("Error", e.to_string()))?;
+        fs::write(sub_dir.join("private.pem"), "KEY")
+            .map_err(|e| Error::new("Error", e.to_string()))?;
+
+        let dir_att = crate::attachments::build_session_attachment(1, &root)?;
+        let excerpt = dir_att.text_excerpt.unwrap_or_default();
+        assert!(excerpt.contains("safe.txt"));
+        assert!(!excerpt.contains(".env"));
+        assert!(!excerpt.contains("private.pem"));
+
+        let env = Value::object(vec![(
+            "ROSTER_MACHINE_HOME",
+            Value::string(&root.display().to_string()),
+        )]);
+        let mut session = ShellSession::new(&root, &root, &env, false)?;
+
+        assert_eq!(canonical_command("agent"), "agents");
+        assert_eq!(canonical_command("restore"), "rewind");
+        assert_eq!(canonical_command("swarm"), "distribute");
+        assert_eq!(canonical_command("mem"), "memory");
+
+        let m_add = session
+            .dispatch_line("/memory add Always prefer zero-copy")
+            .await?;
+        assert!(
+            matches!(m_add, ShellAction::Continue(ref s) if s.contains("Saved memory note #1"))
+        );
+        let m_srch = session.dispatch_line("/memory search zero-copy").await?;
+        assert!(matches!(m_srch, ShellAction::Continue(ref s) if s.contains("zero-copy")));
+        let m_drop = session.dispatch_line("/memory drop 1").await?;
+        assert!(
+            matches!(m_drop, ShellAction::Continue(ref s) if s.contains("Removed memory note #1"))
+        );
+
+        let inst_list = session.dispatch_line("/instructions").await?;
+        assert!(matches!(inst_list, ShellAction::Continue(ref s) if s.contains("AGENTS.md")));
+        let inst_show = session.dispatch_line("/instructions show AGENTS").await?;
+        assert!(matches!(inst_show, ShellAction::Continue(ref s) if s.contains("Rules here.")));
+
+        let sk_list = session.dispatch_line("/skills").await?;
+        assert!(matches!(sk_list, ShellAction::Continue(ref s) if s.contains("demo-skill")));
+        let sk_show = session.dispatch_line("/skills show demo-skill").await?;
+        assert!(matches!(sk_show, ShellAction::Continue(ref s) if s.contains("# Demo Skill")));
+
+        let fk = session.dispatch_line("/fork exp-branch").await?;
+        assert!(matches!(fk, ShellAction::Continue(ref s) if s.contains("exp-branch-parent")));
+
+        let sl = session.dispatch_line("/statusline compact").await?;
+        assert!(matches!(sl, ShellAction::Continue(ref s) if s.contains("compact")));
+        assert_eq!(session.statusline_density, "compact");
+
+        let sh_path = root.join("share_recap.md");
+        let sh = session
+            .dispatch_line(&format!("/share md {}", sh_path.display()))
+            .await?;
+        assert!(matches!(sh, ShellAction::Continue(ref s) if s.contains("redacted session recap")));
+        assert!(sh_path.is_file());
+
+        let wt = session.dispatch_line("/walkthrough").await?;
+        assert!(
+            matches!(wt, ShellAction::Continue(ref s) if s.contains("Session Evidence Walkthrough"))
+        );
+
+        let arch = session
+            .dispatch_line("/architect Design clean module boundaries")
+            .await?;
+        assert!(
+            matches!(arch, ShellAction::Continue(ref s) if s.contains("Architect Plan-Only Mode"))
+        );
+
+        let enter_sh = session.dispatch_line("!").await?;
+        assert!(session.shell_mode);
+        assert!(
+            matches!(enter_sh, ShellAction::Continue(ref s) if s.contains("persistent shell mode"))
+        );
+        let sh_echo = session.dispatch_line("echo shell-mode-ok").await?;
+        assert!(matches!(sh_echo, ShellAction::Continue(ref s) if s.contains("shell-mode-ok")));
+        let exit_sh = session.dispatch_line("!").await?;
+        assert!(!session.shell_mode);
+        assert!(
+            matches!(exit_sh, ShellAction::Continue(ref s) if s.contains("Exited persistent shell mode"))
+        );
+
+        let mut paste_ed = LineEditor::new(Vec::new(), false);
+        let mut pbuf = Vec::new();
+        let _ = paste_ed.feed_bytes(&mut pbuf, b"\x1b[200~partial paste");
+        let cancel_step = paste_ed.feed_bytes(&mut pbuf, b"\x03");
+        assert_eq!(cancel_step, EditorStep::CancelLine);
 
         let _ = fs::remove_dir_all(&root);
         Ok(())
