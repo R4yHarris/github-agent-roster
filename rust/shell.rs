@@ -1374,25 +1374,38 @@ fn current_active_turn_token() -> Option<crate::cancel::CancellationToken> {
 
 struct ActiveTurnCancelGuard {
     token: crate::cancel::CancellationToken,
+    owns_slot: bool,
 }
 
 impl ActiveTurnCancelGuard {
     fn register() -> Self {
+        let mut guard = match active_turn_cancel().lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if let Some(existing) = guard.as_ref() {
+            return Self {
+                token: existing.token(),
+                owns_slot: false,
+            };
+        }
         let source = crate::cancel::CancellationSource::default();
         let token = source.token();
-        match active_turn_cancel().lock() {
-            Ok(mut g) => *g = Some(source),
-            Err(p) => *p.into_inner() = Some(source),
+        *guard = Some(source);
+        Self {
+            token,
+            owns_slot: true,
         }
-        Self { token }
     }
 }
 
 impl Drop for ActiveTurnCancelGuard {
     fn drop(&mut self) {
-        match active_turn_cancel().lock() {
-            Ok(mut g) => *g = None,
-            Err(p) => *p.into_inner() = None,
+        if self.owns_slot {
+            match active_turn_cancel().lock() {
+                Ok(mut g) => *g = None,
+                Err(p) => *p.into_inner() = None,
+            }
         }
     }
 }
@@ -4491,6 +4504,16 @@ impl ShellSession {
             }
         }
         if !text.trim().is_empty() {
+            let cur_candidate = self.active_repo_root.as_deref().unwrap_or(&self.cwd);
+            if let Some(cur_name) = cur_candidate.file_name().and_then(|n| n.to_str())
+                && cur_name.len() >= 3
+                && text
+                    .to_ascii_lowercase()
+                    .contains(&cur_name.to_ascii_lowercase())
+                && cur_candidate.join(".git").exists()
+            {
+                return cur_candidate.to_path_buf();
+            }
             if let Some(cloned) = self.ensure_repo_cloned_in_workspace(text) {
                 return cloned;
             }
@@ -24262,7 +24285,9 @@ pub async fn start_repl(
             )
         };
         let turn_wall_started = std::time::Instant::now();
+        let _repl_turn_cancel = ActiveTurnCancelGuard::register();
         let dispatch_result = session.dispatch_line(&trimmed_line).await;
+        drop(_repl_turn_cancel);
         drop(_exec_guard);
         let turn_wall_secs = turn_wall_started.elapsed().as_secs_f64();
         let live_added = match live_queue.lock() {
@@ -24511,7 +24536,9 @@ pub async fn start_repl(
                 )
             };
             let q_started = std::time::Instant::now();
+            let _q_turn_cancel = ActiveTurnCancelGuard::register();
             let q_res = session.dispatch_line(&next_ask).await;
+            drop(_q_turn_cancel);
             drop(_q_guard);
             let q_secs = q_started.elapsed().as_secs_f64();
             let extra = match next_live_q.lock() {
