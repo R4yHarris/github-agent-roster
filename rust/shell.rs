@@ -1362,6 +1362,16 @@ fn active_turn_cancel() -> &'static std::sync::Mutex<Option<crate::cancel::Cance
     CANCEL.get_or_init(|| std::sync::Mutex::new(None))
 }
 
+fn current_active_turn_token() -> Option<crate::cancel::CancellationToken> {
+    match active_turn_cancel().lock() {
+        Ok(g) => g.as_ref().map(crate::cancel::CancellationSource::token),
+        Err(p) => p
+            .into_inner()
+            .as_ref()
+            .map(crate::cancel::CancellationSource::token),
+    }
+}
+
 struct ActiveTurnCancelGuard {
     token: crate::cancel::CancellationToken,
 }
@@ -11021,8 +11031,21 @@ impl ShellSession {
             "Discovering drives and repositories across workspace",
         );
 
+        let inv_cancel = ActiveTurnCancelGuard::register();
         let drives = discover_drives(&self.cwd, &self.environment);
+        if inv_cancel.token.check().is_err() {
+            return Err(Error::new(
+                "Cancelled",
+                "Turn cancelled by operator (Ctrl+C).",
+            ));
+        }
         let repos = discover_repositories(&self.cwd, &self.environment);
+        if inv_cancel.token.check().is_err() {
+            return Err(Error::new(
+                "Cancelled",
+                "Turn cancelled by operator (Ctrl+C).",
+            ));
+        }
         let matched = match_target_repositories(text, &repos, &self.cwd);
         if let Some(first_repo) = matched.first() {
             let rp = PathBuf::from(&first_repo.path);
@@ -11214,7 +11237,7 @@ impl ShellSession {
                             &mut obs,
                             &creds,
                             crate::llm::openai::CallOptions {
-                                signal: None,
+                                signal: Some(&inv_cancel.token),
                                 parent: None,
                                 retry_command: None,
                             },
@@ -11248,6 +11271,12 @@ impl ShellSession {
                     }
                 }
             }
+            if inv_cancel.token.check().is_err() {
+                return Err(Error::new(
+                    "Cancelled",
+                    "Turn cancelled by operator (Ctrl+C).",
+                ));
+            }
             let elapsed_ms = indicator.turn_started.elapsed().as_millis() as u64;
             let in_tok = domain::safe_integer(self.display.get("contextUsed")).unwrap_or(0);
             let out_tok = domain::safe_integer(self.display.get("outputTokens")).unwrap_or(0);
@@ -11279,7 +11308,15 @@ impl ShellSession {
             .await
         {
             Some(llm_ans) => llm_ans,
-            None => render_targeted_workspace_answer(text, &self.cwd, &drives, &repos),
+            None => {
+                if inv_cancel.token.check().is_err() {
+                    return Err(Error::new(
+                        "Cancelled",
+                        "Turn cancelled by operator (Ctrl+C).",
+                    ));
+                }
+                render_targeted_workspace_answer(text, &self.cwd, &drives, &repos)
+            }
         };
         let elapsed_ms = indicator.turn_started.elapsed().as_millis() as u64;
         self.record_turn_telemetry(TurnTelemetry {
@@ -11423,6 +11460,7 @@ impl ShellSession {
         )]);
         let creds = self.llm_credentials();
         let mut obs = crate::llm::control::NoObserver;
+        let active_tok = current_active_turn_token();
         let res = tokio::time::timeout(
             std::time::Duration::from_secs(20),
             chat.complete(
@@ -11431,7 +11469,7 @@ impl ShellSession {
                 &mut obs,
                 &creds,
                 crate::llm::openai::CallOptions {
-                    signal: None,
+                    signal: active_tok.as_ref(),
                     parent: None,
                     retry_command: None,
                 },
@@ -11528,6 +11566,7 @@ impl ShellSession {
         )]);
         let creds = self.llm_credentials();
         let mut obs = crate::llm::control::NoObserver;
+        let active_tok = current_active_turn_token();
         let res = tokio::time::timeout(
             std::time::Duration::from_secs(12),
             chat.complete(
@@ -11536,7 +11575,7 @@ impl ShellSession {
                 &mut obs,
                 &creds,
                 crate::llm::openai::CallOptions {
-                    signal: None,
+                    signal: active_tok.as_ref(),
                     parent: None,
                     retry_command: None,
                 },
@@ -14447,6 +14486,7 @@ impl ShellSession {
                         )]);
                         let creds = self.llm_credentials();
                         let mut obs = crate::llm::control::NoObserver;
+                        let file_cancel = ActiveTurnCancelGuard::register();
                         let out_pair = match tokio::time::timeout(
                             std::time::Duration::from_secs(120),
                             chat.complete(
@@ -14455,7 +14495,7 @@ impl ShellSession {
                                 &mut obs,
                                 &creds,
                                 crate::llm::openai::CallOptions {
-                                    signal: None,
+                                    signal: Some(&file_cancel.token),
                                     parent: None,
                                     retry_command: None,
                                 },
