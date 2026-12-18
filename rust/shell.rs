@@ -11956,9 +11956,22 @@ impl ShellSession {
                 self.cwd.display()
             ),
         );
+        let turn_cancel = ActiveTurnCancelGuard::register();
         let _ = bootstrap_greenfield_repo(&self.cwd);
         let drives = discover_drives(&self.cwd, &self.environment);
+        if turn_cancel.token.check().is_err() {
+            return Err(Error::new(
+                "Cancelled",
+                "Turn cancelled by operator (Ctrl+C).",
+            ));
+        }
         let mut repos = discover_repositories(&self.cwd, &self.environment);
+        if turn_cancel.token.check().is_err() {
+            return Err(Error::new(
+                "Cancelled",
+                "Turn cancelled by operator (Ctrl+C).",
+            ));
+        }
         repos.sort_by_key(|r| std::cmp::Reverse(r.modified_epoch));
         let mut matched_repos = match_target_repositories(user_text, &repos, &self.cwd);
         for att in &self.attachments {
@@ -12206,7 +12219,6 @@ impl ShellSession {
             48_usize
         };
 
-        let turn_cancel = ActiveTurnCancelGuard::register();
         let mut _turn_idx = 0_usize;
         while _turn_idx < max_turns {
             if turn_cancel.token.check().is_err() {
@@ -18129,7 +18141,7 @@ pub fn discover_repositories(cwd: &Path, env: &Value) -> Vec<RepoEntry> {
         seen: &mut std::collections::BTreeSet<String>,
         repos: &mut Vec<RepoEntry>,
     ) {
-        if repos.len() >= 64 {
+        if repos.len() >= 64 || current_active_turn_token().is_some_and(|t| t.check().is_err()) {
             return;
         }
         let git_marker = dir.join(".git");
