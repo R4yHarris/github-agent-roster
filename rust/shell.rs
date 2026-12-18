@@ -366,11 +366,11 @@ pub fn commands() -> &'static [CommandPage] {
         CommandPage {
             name: "compact",
             group: "Session",
-            usage: "/compact [--aggressive]",
+            usage: "/compact [--aggressive] [FOCUS]",
             description: "Compact multi-turn NLP conversation history and prune bulky tool outputs while preserving byte-stable system prompt caching.",
-            example: "/compact --aggressive",
+            example: "/compact --aggressive preserve Azure Bicep decisions",
             flags: &["--aggressive: condense all prior turns into a single rolling digest"],
-            aliases: &[],
+            aliases: &["compress"],
         },
         CommandPage {
             name: "verbosity",
@@ -763,11 +763,38 @@ pub fn commands() -> &'static [CommandPage] {
         CommandPage {
             name: "agents",
             group: "Session",
-            usage: "/agents [list|inspect ID|tail ID [N]|steer ID MSG|cancel ID|attach ID|clean]",
+            usage: "/agents [list|tree|inspect ID|tail ID [N]|diff ID|steer ID MSG|ask ID MSG|wait [ID|all]|cancel ID|attach ID|clean]",
             description: "Inspect and control concurrent background agents, child sessions, and active worktrees (Hermes/Copilot-style multi-agent explorer).",
             example: "/agents inspect 1",
             flags: &[],
-            aliases: &["ps", "sessions", "subagents", "workers", "procs"],
+            aliases: &["ps", "sessions", "subagents", "workers", "procs", "tasks"],
+        },
+        CommandPage {
+            name: "chat",
+            group: "Session",
+            usage: "/chat [save TAG|list|resume TAG|delete TAG]",
+            description: "Save, list, resume, or delete named conversation snapshots (.roster/snapshots/<TAG>.json) to branch or revisit sessions.",
+            example: "/chat save auth-audit",
+            flags: &[],
+            aliases: &["snapshot"],
+        },
+        CommandPage {
+            name: "tools",
+            group: "Session",
+            usage: "/tools",
+            description: "Display Roster's built-in agent tools, multi-seat verification capabilities, and shell gestures.",
+            example: "/tools",
+            flags: &[],
+            aliases: &[],
+        },
+        CommandPage {
+            name: "notify",
+            group: "Settings",
+            usage: "/notify [on|off|status]",
+            description: "Enable or disable OSC 9 terminal completion/failure notifications for long-running turns.",
+            example: "/notify on",
+            flags: &[],
+            aliases: &[],
         },
         CommandPage {
             name: "distribute",
@@ -812,7 +839,7 @@ pub fn commands() -> &'static [CommandPage] {
             description: "Pin a workspace file into persistent context across every turn until unpinned; with no args lists pinned files.",
             example: "/pin rust/shell.rs",
             flags: &[],
-            aliases: &["pins"],
+            aliases: &["pins", "add"],
         },
         CommandPage {
             name: "unpin",
@@ -821,7 +848,7 @@ pub fn commands() -> &'static [CommandPage] {
             description: "Remove one or all pinned files from persistent session context.",
             example: "/unpin all",
             flags: &[],
-            aliases: &[],
+            aliases: &["drop"],
         },
         CommandPage {
             name: "todos",
@@ -1079,8 +1106,9 @@ pub fn format_shortcuts() -> String {
          \x20 Up / Down       Scroll prompt history (skips / commands; works mid-run too!)\n\
          \x20 Unsent Draft    Text typed or recalled while working is preserved when a turn finishes\n\
          \x20 Enter (mid-run) Bare text auto-steers next thought (visible in live Steer tray)\n\
-         \x20 Tab (mid-run)   Queue typed text as the next follow-up Ask (visible in live Queue tray)\n\
-         \x20 Tab (idle)      Autocomplete / commands, subcommands, flags, and @file mentions\n\
+         \x20 Tab / Ctrl+Q    (mid-run) Queue typed text as the next follow-up Ask (live Queue tray)\n\
+         \x20 Ctrl+S          Stash current draft (or pop stashed draft when input is empty)\n\
+         \x20 Ctrl+O          Cycle live verbosity (quiet -> normal -> verbose -> trace)\n\
          \x20 Shift+Tab       Cycle permission mode (auto -> plan -> ask)\n\
          \x20 ! <cmd>         Run an inline shell command in active repo and share output with agent\n\
          \x20 !!              Re-run the most recent non-slash prompt immediately\n\
@@ -1270,7 +1298,34 @@ pub fn format_failure_panel(err: &Error, prompt: Option<&str>, color: bool) -> S
 
 fn display_char_width(ch: char) -> usize {
     let cp = ch as u32;
-    if cp >= 0x1F300 || (0x2600..=0x27BF).contains(&cp) {
+    if matches!(
+        cp,
+        0x0300..=0x036F
+            | 0x1AB0..=0x1AFF
+            | 0x1DC0..=0x1DFF
+            | 0x200B..=0x200F
+            | 0x20D0..=0x20FF
+            | 0xFE00..=0xFE0F
+            | 0xFE20..=0xFE2F
+    ) {
+        return 0;
+    }
+    if matches!(
+        cp,
+        0x1100..=0x115F
+            | 0x2329..=0x232A
+            | 0x2600..=0x27BF
+            | 0x2E80..=0x303E
+            | 0x3040..=0xA4CF
+            | 0xAC00..=0xD7A3
+            | 0xF900..=0xFAFF
+            | 0xFE10..=0xFE19
+            | 0xFE30..=0xFE6F
+            | 0xFF00..=0xFF60
+            | 0xFFE0..=0xFFE6
+            | 0x1F300..=0x1FAFF
+            | 0x20000..=0x3FFFD
+    ) {
         2
     } else {
         1
@@ -1445,7 +1500,7 @@ fn paint_pinned_thinking_dock_locked(dock: &mut ActiveDockState, footer_override
     let tray_lines = format_live_tray_lines(&dock.pending_steer, &dock.pending_queue, w);
     let tray_rows = tray_lines.len().min(h.saturating_sub(6));
     let scroll_bottom = dock_top.saturating_sub(tray_rows + 1).max(1);
-    let mut seq = String::from("\x1b[?25l");
+    let mut seq = String::from("\x1b[?2026h\x1b[?25l");
     if (w, h) != (dock.last_cols, dock.last_rows) {
         seq.push_str("\x1b[r\x1b[3J\x1b[H\x1b[J");
         #[cfg(not(unix))]
@@ -1532,7 +1587,7 @@ fn paint_pinned_thinking_dock_locked(dock: &mut ActiveDockState, footer_override
     let footer_clipped = truncate_display_width(&footer_plain, w.saturating_sub(2));
     let footer = ansi_paint(&footer_clipped, "white", dock.color);
     seq.push_str(&format!(
-        "\x1b[{dock_top};1H\x1b[2K{}\x1b[{};1H\x1b[2K{}{input_display}\x1b[{};1H\x1b[2K{}\x1b[{};1H\x1b[2K{footer}\x1b[{};{cursor_col}H\x1b[?25h",
+        "\x1b[{dock_top};1H\x1b[2K{}\x1b[{};1H\x1b[2K{}{input_display}\x1b[{};1H\x1b[2K{}\x1b[{};1H\x1b[2K{footer}\x1b[{};{cursor_col}H\x1b[?25h\x1b[?2026l",
         ansi_paint(&rule, "label", dock.color),
         dock_top + 1,
         ansi_paint(prompt_plain, "label", dock.color),
@@ -4267,6 +4322,7 @@ pub struct ShellSession {
     pub last_error: Option<(&'static str, String)>,
     pub last_failed_prompt: Option<String>,
     pub last_turn_duration_s: Option<f64>,
+    pub notify_enabled: bool,
 }
 
 impl ShellSession {
@@ -4483,6 +4539,7 @@ impl ShellSession {
             last_error: None,
             last_failed_prompt: None,
             last_turn_duration_s: None,
+            notify_enabled: false,
         })
     }
 
@@ -5387,16 +5444,35 @@ impl ShellSession {
                 Ok(ShellAction::ClearScreen)
             }
             "compact" => {
-                if !raw_args.is_empty() && raw_args != "--aggressive" {
-                    return Err(Error::type_error("Use /compact [--aggressive]."));
-                }
-                let aggressive = raw_args == "--aggressive";
+                let mut focus = raw_args.trim();
+                let aggressive = if let Some(rest) = focus.strip_prefix("--aggressive") {
+                    focus = rest.trim();
+                    true
+                } else {
+                    false
+                };
                 let (before, after, freed_chars) = self.compact_conversation_history(aggressive);
                 if aggressive {
                     self.loaded_context_hint_dirs.clear();
                 }
+                if !focus.is_empty() {
+                    self.record_conversation_turn(ConversationTurn {
+                        user: format!("[Compaction focus directive]: {focus}"),
+                        tool_summary: "compact_focus".to_owned(),
+                        assistant: format!("Preserved focus across compaction: {focus}"),
+                        target_repo: self
+                            .active_repo_root
+                            .as_ref()
+                            .map(|p| p.display().to_string()),
+                    });
+                }
+                let focus_note = if focus.is_empty() {
+                    String::new()
+                } else {
+                    format!(" Focus preserved: \"{focus}\".")
+                };
                 let out = format!(
-                    "Compacted conversation history: {before} -> {after} turn(s) (~{freed_chars} chars freed). System prompt prefix cache remains byte-stable.\n"
+                    "Compacted conversation history: {before} -> {after} turn(s) (~{freed_chars} chars freed).{focus_note} System prompt prefix cache remains byte-stable.\n"
                 );
                 Ok(ShellAction::Continue(out))
             }
@@ -5756,6 +5832,9 @@ impl ShellSession {
             }
             "bg" => Ok(ShellAction::Continue(self.handle_bg_command(raw_args)?)),
             "agents" => Ok(ShellAction::Continue(self.handle_agents_command(raw_args)?)),
+            "chat" => Ok(ShellAction::Continue(self.handle_chat_command(raw_args)?)),
+            "tools" => Ok(ShellAction::Continue(self.handle_tools_command())),
+            "notify" => Ok(ShellAction::Continue(self.handle_notify_command(raw_args)?)),
             "distribute" => Ok(ShellAction::Continue(
                 self.handle_distribute_command(raw_args)?,
             )),
@@ -8755,6 +8834,164 @@ impl ShellSession {
         format_failure_panel(&synthetic, self.last_failed_prompt.as_deref(), self.color)
     }
 
+    fn handle_chat_command(&mut self, raw_args: &str) -> Result<String, Error> {
+        let mut parts = raw_args.trim().splitn(2, char::is_whitespace);
+        let sub = parts.next().unwrap_or("").trim();
+        let tag_raw = parts.next().unwrap_or("").trim();
+        let snap_dir = self.session_storage_root().join("snapshots");
+        if sub.is_empty() || sub.eq_ignore_ascii_case("list") {
+            let mut tags = Vec::new();
+            if let Ok(rd) = fs::read_dir(&snap_dir) {
+                for entry in rd.flatten() {
+                    let p = entry.path();
+                    if p.extension().and_then(|e| e.to_str()) == Some("json")
+                        && let Some(stem) = p.file_stem().and_then(|s| s.to_str())
+                    {
+                        tags.push(stem.to_owned());
+                    }
+                }
+            }
+            tags.sort();
+            if tags.is_empty() {
+                return Ok(
+                    "No saved conversation snapshots. Use /chat save <TAG> to save one.\n"
+                        .to_owned(),
+                );
+            }
+            let mut out = format!("Saved Conversation Snapshots ({}):\n", tags.len());
+            for t in &tags {
+                out.push_str(&format!("  - {t}  (/chat resume {t})\n"));
+            }
+            return Ok(out);
+        }
+        let clean_tag: String = tag_raw
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+            .take(64)
+            .collect();
+        if clean_tag.is_empty() {
+            return Err(Error::type_error(
+                "Use /chat [save TAG|list|resume TAG|delete TAG].",
+            ));
+        }
+        let target = snap_dir.join(format!("{clean_tag}.json"));
+        if sub.eq_ignore_ascii_case("save") {
+            let _ = fs::create_dir_all(&snap_dir);
+            let turns_val: Vec<Value> = self
+                .conversation_turns
+                .iter()
+                .map(|t| {
+                    Value::object(vec![
+                        (
+                            "user",
+                            Value::string(
+                                &self.redact_text(&t.user).unwrap_or_else(|_| t.user.clone()),
+                            ),
+                        ),
+                        ("tool_summary", Value::string(&t.tool_summary)),
+                        (
+                            "assistant",
+                            Value::string(
+                                &self
+                                    .redact_text(&t.assistant)
+                                    .unwrap_or_else(|_| t.assistant.clone()),
+                            ),
+                        ),
+                        (
+                            "target_repo",
+                            t.target_repo
+                                .as_deref()
+                                .map(Value::string)
+                                .unwrap_or(Value::Null),
+                        ),
+                    ])
+                })
+                .collect();
+            let doc = Value::object(vec![
+                ("tag", Value::string(&clean_tag)),
+                ("workspace", Value::string(&self.cwd.display().to_string())),
+                ("model", Value::string(&self.active_model_label())),
+                ("turns", Value::Array(turns_val)),
+            ]);
+            fs::write(&target, doc.pretty().as_bytes())
+                .map_err(|e| Error::new("Error", format!("Failed to save snapshot: {e}")))?;
+            return Ok(format!(
+                "Saved snapshot '{clean_tag}' ({} turn(s)) -> {}\n",
+                self.conversation_turns.len(),
+                target.display()
+            ));
+        }
+        if sub.eq_ignore_ascii_case("resume") || sub.eq_ignore_ascii_case("load") {
+            let raw = fs::read_to_string(&target)
+                .map_err(|_| Error::new("Error", format!("Snapshot '{clean_tag}' not found.")))?;
+            let val = crate::json::parse(&Text::from(raw.as_str()))?;
+            let mut loaded_turns = Vec::new();
+            if let Some(items) = val.get("turns").and_then(domain::items) {
+                for item in items {
+                    let user = clean_display(item.get("user"), "");
+                    if user.is_empty() {
+                        continue;
+                    }
+                    loaded_turns.push(ConversationTurn {
+                        user,
+                        tool_summary: clean_display(item.get("tool_summary"), ""),
+                        assistant: clean_display(item.get("assistant"), ""),
+                        target_repo: item
+                            .get("target_repo")
+                            .and_then(Value::as_string)
+                            .and_then(|t| t.to_utf8().ok())
+                            .filter(|s| !s.is_empty()),
+                    });
+                }
+            }
+            self.conversation_turns = loaded_turns;
+            self.persist_session_turns();
+            return Ok(format!(
+                "Resumed snapshot '{clean_tag}' ({} turn(s) restored).\n",
+                self.conversation_turns.len()
+            ));
+        }
+        if sub.eq_ignore_ascii_case("delete") || sub.eq_ignore_ascii_case("rm") {
+            fs::remove_file(&target)
+                .map_err(|_| Error::new("Error", format!("Snapshot '{clean_tag}' not found.")))?;
+            return Ok(format!("Deleted snapshot '{clean_tag}'.\n"));
+        }
+        Err(Error::type_error(
+            "Use /chat [save TAG|list|resume TAG|delete TAG].",
+        ))
+    }
+
+    fn handle_tools_command(&self) -> String {
+        format!(
+            "Roster Built-In Tools & Orchestration Capabilities (workspace: {}):\n\
+             \x20 Workspace & Files:   list_dir, read_file, search_text, write_file, edit_file, delete_file\n\
+             \x20 Verification & Git:  run_check, git_inspect, worktree prepare/cleanup, planner -> coder -> reviewer\n\
+             \x20 Multi-Agent Fleet:   /bg [--profile ID] [--role ROLE], /distribute (1-to-N fan-out), /agents tree|ask|steer|wait|diff\n\
+             \x20 Context & Snapshots: @file mentions, /pin (/add), /unpin (/drop), /compact [focus] (/compress), /chat save|resume\n\
+             \x20 Shell & Recovery:    ! <cmd> inline shell, !! repeat last, /why RCA, /retry replay, /rewind, Ctrl+C cancel\n",
+            self.cwd.display()
+        )
+    }
+
+    fn handle_notify_command(&mut self, raw_args: &str) -> Result<String, Error> {
+        let arg = raw_args.trim().to_ascii_lowercase();
+        match arg.as_str() {
+            "" | "status" => Ok(format!(
+                "Terminal OSC 9 completion notifications: {}\n",
+                if self.notify_enabled { "on" } else { "off" }
+            )),
+            "on" => {
+                self.notify_enabled = true;
+                Ok("Terminal OSC 9 completion notifications enabled.\n".to_owned())
+            }
+            "off" => {
+                self.notify_enabled = false;
+                Ok("Terminal OSC 9 completion notifications disabled.\n".to_owned())
+            }
+            _ => Err(Error::type_error("Use /notify [on|off|status].")),
+        }
+    }
+
     fn handle_agents_command(&mut self, raw_args: &str) -> Result<String, Error> {
         let mut parts = raw_args.splitn(3, char::is_whitespace);
         let sub = parts.next().unwrap_or("").trim();
@@ -9002,6 +9239,26 @@ impl ShellSession {
                     Error::new("Error", format!("Background agent #{target_id} not found."))
                 })?
         };
+        if action.eq_ignore_ascii_case("ask") || action.eq_ignore_ascii_case("continue") {
+            if rest.is_empty() {
+                return Err(Error::type_error("Use /agents ask <ID> <FOLLOWUP>."));
+            }
+            let tail_start = entry.output_lines.len().saturating_sub(25);
+            let prior_tail = entry.output_lines[tail_start..].join("\n");
+            let prev_cwd = self.active_repo_root.clone();
+            self.active_repo_root = Some(entry.cwd.clone());
+            let combined = format!(
+                "Continuing prior sub-agent #{} ({}) task `{}`.\nPrior output excerpt:\n{}\n\nFollow-up instruction: {rest}",
+                entry.id, entry.role, entry.prompt, prior_tail
+            );
+            let res = self.spawn_bg_agent_with_options(
+                &combined,
+                entry.profile_id.as_deref(),
+                &entry.role,
+            );
+            self.active_repo_root = prev_cwd;
+            return res;
+        }
         if action.eq_ignore_ascii_case("diff") {
             let target_s = entry.cwd.display().to_string();
             let st = StdCommand::new("git")
@@ -18816,12 +19073,12 @@ pub fn translate_natural_language_command(text: &str) -> Option<String> {
     if trimmed.is_empty() || trimmed.starts_with('/') || trimmed.contains('\n') {
         return None;
     }
-    let has_file_creation = regex_lite::Regex::new(
-        r"(?i)\b(?:make|write|create|generate|save|place|put|update|edit|modify|refactor|fix|implement)\b.*\b(?:file|markdown|\.md\b|\.rs\b|\.mjs\b|\.js\b|\.ts\b|code|readme)\b",
+    let has_file_intent = regex_lite::Regex::new(
+        r"(?i)\b(?:make|write|create|generate|save|place|put|update|edit|modify|refactor|fix|implement|read|open|show|view|inspect|cat|print)\b.*\b(?:file|markdown|\.md\b|\.rs\b|\.mjs\b|\.js\b|\.ts\b|\.cs\b|\.py\b|\.json\b|\.yml\b|\.yaml\b|\.toml\b|code|readme)\b",
     )
     .ok()?
     .is_match(trimmed);
-    if has_file_creation {
+    if has_file_intent {
         return None;
     }
     if let Some(caps) = regex_lite::Regex::new(
@@ -21648,7 +21905,7 @@ pub fn render_bottom_dock_with_accent(
     let dock_top = h.saturating_sub(3);
     let rule = RULE_CHAR.repeat(w.saturating_sub(1));
     let mut out = String::new();
-    out.push_str("\x1b[?25l");
+    out.push_str("\x1b[?2026h\x1b[?25l");
 
     let max_popup = h.saturating_sub(8).min(8);
     let shown: &[PopupItem] = if popup_items.len() > max_popup {
@@ -21764,7 +22021,10 @@ pub fn render_bottom_dock_with_accent(
         dock_top + 3,
         ansi_paint(&status_clipped, status_color, color)
     ));
-    out.push_str(&format!("\x1b[{};{cursor_col}H\x1b[?25h", dock_top + 1));
+    out.push_str(&format!(
+        "\x1b[{};{cursor_col}H\x1b[?25h\x1b[?2026l",
+        dock_top + 1
+    ));
     (out, cur_popup_rows)
 }
 
@@ -22606,7 +22866,7 @@ impl Drop for RawTerminalGuard {
     fn drop(&mut self) {
         use winsafe::prelude::*;
         let _ = std::io::stdout()
-            .write_all(b"\x1b[?2004l")
+            .write_all(b"\x1b[?2026l\x1b[r\x1b[?2004l\x1b[?25h")
             .and_then(|()| std::io::stdout().flush());
         let _ = self.in_handle.SetConsoleMode(self.orig_in_mode);
         if let Some((ref out_h, orig_out)) = self.out_handle {
@@ -23235,7 +23495,8 @@ impl LiveRunInputGuard {
                 };
                 match recv {
                     Ok(Some(bytes)) => {
-                        if bytes == b"\t" && !editor.text().trim().is_empty() {
+                        if (bytes == b"\t" || bytes == b"\x11") && !editor.text().trim().is_empty()
+                        {
                             let submitted = editor.text();
                             editor.set_text("");
                             submit_midrun(&submitted, true, &steering_inbox, &live_queue);
@@ -23580,6 +23841,8 @@ pub async fn start_repl(
     let mut output_cursor_row: usize = 8;
     #[cfg(not(unix))]
     let mut transcript_lines: Vec<String> = Vec::new();
+    #[cfg(not(unix))]
+    let mut stashed_draft: Option<(String, usize)> = None;
     loop {
         if session.autonomy_enabled {
             let now_epoch = std::time::SystemTime::now()
@@ -23723,13 +23986,7 @@ pub async fn start_repl(
                     },
                     _ => "● READY".to_owned(),
                 };
-                let mut parts = vec![
-                    format!("{state_pill} │ {repo_label} │ {model} ({effort})"),
-                    format!("mode:{}", session.permission_mode),
-                    format!("{ctx_used} / {ctx_max}"),
-                    session.verbosity.as_str().to_owned(),
-                    format!("sess {sess_s}"),
-                ];
+                let mut parts = vec![format!("{state_pill} │ {repo_label} │ {model} ({effort})")];
                 let (bg_running, bg_done) = match session.bg_agents.lock() {
                     Ok(g) => (
                         g.iter().filter(|a| a.status == "running").count(),
@@ -23748,6 +24005,20 @@ pub async fn start_repl(
                 } else if bg_done > 0 {
                     parts.push(format!("✓ {bg_done} bg (/agents)"));
                 }
+                if !session.ask_queue.is_empty() {
+                    if session.queue_paused {
+                        parts.push(format!("⏸ Q:{} PAUSED", session.ask_queue.len()));
+                    } else {
+                        parts.push(format!("Q:{}", session.ask_queue.len()));
+                    }
+                }
+                if steer_n > 0 {
+                    parts.push(format!("S:{steer_n}"));
+                }
+                parts.push(format!("mode:{}", session.permission_mode));
+                parts.push(format!("{ctx_used} / {ctx_max}"));
+                parts.push(session.verbosity.as_str().to_owned());
+                parts.push(format!("sess {sess_s}"));
                 if !session.pinned_files.is_empty() {
                     parts.push(format!("📌 {}", session.pinned_files.len()));
                 }
@@ -23757,16 +24028,6 @@ pub async fn start_repl(
                 }
                 if fleet_cnt > 0 {
                     parts.push(format!("{fleet_cnt} fleet"));
-                }
-                if steer_n > 0 {
-                    parts.push(format!("S:{steer_n}"));
-                }
-                if !session.ask_queue.is_empty() {
-                    if session.queue_paused {
-                        parts.push(format!("⏸ Q:{} PAUSED", session.ask_queue.len()));
-                    } else {
-                        parts.push(format!("Q:{}", session.ask_queue.len()));
-                    }
                 }
                 parts.push("/ commands · Tab".to_owned());
                 parts.join(" │ ")
@@ -23843,6 +24104,60 @@ pub async fn start_repl(
                 };
                 match res {
                     Ok(Some(chunk)) => {
+                        if chunk == b"\x0f" {
+                            session.verbosity = match session.verbosity {
+                                Verbosity::Quiet => Verbosity::Normal,
+                                Verbosity::Normal => Verbosity::Verbose,
+                                Verbosity::Verbose => Verbosity::Trace,
+                                Verbosity::Trace => Verbosity::Quiet,
+                            };
+                            let st = build_status(&session, fleet_popup_items.len());
+                            let (seq, pr) = render_bottom_dock_with_accent(
+                                cols,
+                                rows,
+                                &st,
+                                prompt_plain,
+                                &editor.text(),
+                                editor.cursor(),
+                                &[],
+                                0,
+                                prev_popup_rows,
+                                color,
+                                dock_accent,
+                            );
+                            prev_popup_rows = pr;
+                            let _ = stdout
+                                .write_all(seq.as_bytes())
+                                .and_then(|()| stdout.flush());
+                            continue;
+                        }
+                        if chunk == b"\x13" && session.pending_secret.is_none() {
+                            if !editor.text().is_empty() {
+                                stashed_draft = Some((editor.text(), editor.cursor()));
+                                editor.set_text("");
+                            } else if let Some((stashed, cur)) = stashed_draft.take() {
+                                editor.set_text_with_cursor(&stashed, cur);
+                            }
+                            let st = build_status(&session, fleet_popup_items.len());
+                            let (seq, pr) = render_bottom_dock_with_accent(
+                                cols,
+                                rows,
+                                &st,
+                                prompt_plain,
+                                &editor.text(),
+                                editor.cursor(),
+                                &[],
+                                0,
+                                prev_popup_rows,
+                                color,
+                                dock_accent,
+                            );
+                            prev_popup_rows = pr;
+                            let _ = stdout
+                                .write_all(seq.as_bytes())
+                                .and_then(|()| stdout.flush());
+                            continue;
+                        }
                         if chunk == b"\x1b[Z" {
                             session.permission_mode = match session.permission_mode.as_str() {
                                 "auto" => "plan".to_owned(),
@@ -24319,6 +24634,18 @@ pub async fn start_repl(
                         "failed".to_owned()
                     };
                     session.last_turn_duration_s = Some(turn_wall_secs);
+                    if session.notify_enabled && turn_wall_secs >= 2.0 {
+                        let _ = stdout
+                            .write_all(
+                                format!(
+                                    "\x1b]9;Roster: {} ({})\x07",
+                                    session.last_turn_state,
+                                    format_elapsed_compact(turn_wall_secs)
+                                )
+                                .as_bytes(),
+                            )
+                            .and_then(|()| stdout.flush());
+                    }
                 }
                 if !out.is_empty() {
                     if session.tray_visible {
@@ -26735,6 +27062,68 @@ mod tests {
         assert!(!output_indicates_failure_or_unverified(
             "✓ Delivery VERIFIED\n"
         ));
+
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn wave35_flagship_ux_unicode_snapshots_tools_and_shortcuts_work() -> Result<(), Error> {
+        let root = std::env::temp_dir().join(format!(
+            "roster-wave35-test-{}-{}",
+            std::process::id(),
+            files::nonce()?
+        ));
+        files::create_private_directories(&root)?;
+        let env = Value::object(vec![(
+            "ROSTER_MACHINE_HOME",
+            Value::string(&root.display().to_string()),
+        )]);
+        let mut session = ShellSession::new(&root, &root, &env, false)?;
+
+        assert_eq!(display_char_width('\u{0301}'), 0);
+        assert_eq!(display_char_width('中'), 2);
+        assert_eq!(display_char_width('⚡'), 2);
+        assert_eq!(display_char_width('a'), 1);
+        assert_eq!(
+            translate_natural_language_command("show me README.md"),
+            None
+        );
+        assert_eq!(canonical_command("tasks"), "agents");
+        assert_eq!(canonical_command("add"), "pin");
+        assert_eq!(canonical_command("drop"), "unpin");
+        assert_eq!(canonical_command("compress"), "compact");
+
+        session.record_conversation_turn(ConversationTurn {
+            user: "Review auth seams".to_owned(),
+            tool_summary: "read_file".to_owned(),
+            assistant: "Verified module boundaries.".to_owned(),
+            target_repo: Some(root.display().to_string()),
+        });
+        let saved = session.dispatch_line("/chat save auth-snap").await?;
+        assert!(
+            matches!(saved, ShellAction::Continue(ref s) if s.contains("Saved snapshot 'auth-snap'"))
+        );
+        let _ = session.dispatch_line("/new").await?;
+        assert!(session.conversation_turns.is_empty());
+        let resumed = session.dispatch_line("/chat resume auth-snap").await?;
+        assert!(
+            matches!(resumed, ShellAction::Continue(ref s) if s.contains("Resumed snapshot 'auth-snap'"))
+        );
+        assert_eq!(session.conversation_turns.len(), 1);
+        let tools_out = session.dispatch_line("/tools").await?;
+        assert!(
+            matches!(tools_out, ShellAction::Continue(ref s) if s.contains("Roster Built-In Tools"))
+        );
+        let notify_out = session.dispatch_line("/notify on").await?;
+        assert!(matches!(notify_out, ShellAction::Continue(ref s) if s.contains("enabled")));
+        assert!(session.notify_enabled);
+        let comp_focus = session
+            .dispatch_line("/compact preserve Bicep rules")
+            .await?;
+        assert!(
+            matches!(comp_focus, ShellAction::Continue(ref s) if s.contains("preserve Bicep rules"))
+        );
 
         let _ = fs::remove_dir_all(&root);
         Ok(())
