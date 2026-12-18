@@ -1362,6 +1362,31 @@ fn active_turn_cancel() -> &'static std::sync::Mutex<Option<crate::cancel::Cance
     CANCEL.get_or_init(|| std::sync::Mutex::new(None))
 }
 
+struct ActiveTurnCancelGuard {
+    token: crate::cancel::CancellationToken,
+}
+
+impl ActiveTurnCancelGuard {
+    fn register() -> Self {
+        let source = crate::cancel::CancellationSource::default();
+        let token = source.token();
+        match active_turn_cancel().lock() {
+            Ok(mut g) => *g = Some(source),
+            Err(p) => *p.into_inner() = Some(source),
+        }
+        Self { token }
+    }
+}
+
+impl Drop for ActiveTurnCancelGuard {
+    fn drop(&mut self) {
+        match active_turn_cancel().lock() {
+            Ok(mut g) => *g = None,
+            Err(p) => *p.into_inner() = None,
+        }
+    }
+}
+
 pub fn format_live_tray_lines(
     pending_steer: &[String],
     pending_queue: &[String],
@@ -12142,8 +12167,15 @@ impl ShellSession {
             48_usize
         };
 
+        let turn_cancel = ActiveTurnCancelGuard::register();
         let mut _turn_idx = 0_usize;
         while _turn_idx < max_turns {
+            if turn_cancel.token.check().is_err() {
+                return Err(Error::new(
+                    "Cancelled",
+                    "Turn cancelled by operator (Ctrl+C).",
+                ));
+            }
             let cur_turn_idx = _turn_idx;
             _turn_idx += 1;
             let live_steers: Vec<String> = {
@@ -12207,7 +12239,7 @@ impl ShellSession {
                     &mut obs,
                     &creds,
                     crate::llm::openai::CallOptions {
-                        signal: None,
+                        signal: Some(&turn_cancel.token),
                         parent: None,
                         retry_command: None,
                     },
@@ -12230,7 +12262,15 @@ impl ShellSession {
                             .or_else(|| Some(Value::string("length"))),
                     )
                 }
-                _ => break,
+                _ => {
+                    if turn_cancel.token.check().is_err() {
+                        return Err(Error::new(
+                            "Cancelled",
+                            "Turn cancelled by operator (Ctrl+C).",
+                        ));
+                    }
+                    break;
+                }
             };
 
             if let Some(usage) = &res_usage {
@@ -12910,7 +12950,7 @@ impl ShellSession {
                     &mut obs,
                     &creds,
                     crate::llm::openai::CallOptions {
-                        signal: None,
+                        signal: Some(&turn_cancel.token),
                         parent: None,
                         retry_command: None,
                     },
@@ -12924,6 +12964,12 @@ impl ShellSession {
                 }
                 _ => None,
             };
+            if turn_cancel.token.check().is_err() {
+                return Err(Error::new(
+                    "Cancelled",
+                    "Turn cancelled by operator (Ctrl+C).",
+                ));
+            }
             if let Some((grace_msg, grace_usage)) = grace_out {
                 if let Some(usage) = &grace_usage {
                     if let Some(pt) = domain::safe_integer(usage.get("prompt_tokens")) {
@@ -14156,6 +14202,7 @@ impl ShellSession {
             ]),
         )]);
         let creds = self.llm_credentials();
+        let trans_cancel = ActiveTurnCancelGuard::register();
         let mut obs = crate::llm::control::NoObserver;
         let out_pair = match tokio::time::timeout(
             std::time::Duration::from_secs(60),
@@ -14165,7 +14212,7 @@ impl ShellSession {
                 &mut obs,
                 &creds,
                 crate::llm::openai::CallOptions {
-                    signal: None,
+                    signal: Some(&trans_cancel.token),
                     parent: None,
                     retry_command: None,
                 },
@@ -15216,8 +15263,8 @@ impl ShellSession {
             admission: &admission,
         };
         let mut ownership = crate::delivery::Ownership::default();
-        let source = crate::cancel::CancellationSource::default();
-        let token = source.token();
+        let del_cancel = ActiveTurnCancelGuard::register();
+        let token = del_cancel.token.clone();
         let result = driver
             .run_local_with_steering(
                 crate::delivery::Options {
