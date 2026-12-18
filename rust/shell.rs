@@ -21666,7 +21666,7 @@ fn subcommand_popup_items(cmd: &str, fleet_items: &[(String, String)]) -> Vec<Po
             make("drop", "Remove attachment #N"),
             make("clear", "Clear all active session attachments"),
         ],
-        "/agents" | "/ps" | "/sessions" | "/subagents" | "/workers" | "/procs" => vec![
+        "/agents" | "/ps" | "/sessions" | "/subagents" | "/workers" | "/procs" | "/tasks" => vec![
             make(
                 "list",
                 "List active & recent background agents and worktrees",
@@ -21685,6 +21685,10 @@ fn subcommand_popup_items(cmd: &str, fleet_items: &[(String, String)]) -> Vec<Po
                 "Show git status & diffstat in agent #<ID>'s workspace",
             ),
             make("steer", "Send live steering directive to agent #<ID>"),
+            make(
+                "ask",
+                "Continue finished sub-agent #<ID> with a follow-up ask",
+            ),
             make("wait", "Wait for agent #<ID> (or 'all') to complete"),
             make("cancel", "Cancel running background agent #<ID>"),
             make(
@@ -21692,6 +21696,17 @@ fn subcommand_popup_items(cmd: &str, fleet_items: &[(String, String)]) -> Vec<Po
                 "Switch active workspace to agent #<ID>'s directory",
             ),
             make("clean", "Prune completed/failed background agent records"),
+        ],
+        "/chat" | "/snapshot" => vec![
+            make("list", "List all saved conversation snapshots"),
+            make("save", "Save current conversation under <TAG>"),
+            make("resume", "Restore saved conversation snapshot <TAG>"),
+            make("delete", "Delete saved snapshot <TAG>"),
+        ],
+        "/notify" => vec![
+            make("on", "Enable OSC 9 terminal completion alerts"),
+            make("off", "Disable OSC 9 terminal completion alerts"),
+            make("status", "Show current notification state"),
         ],
         "/fleet" => vec![
             make("status", "Live GPU table with tok/s & active worker slots"),
