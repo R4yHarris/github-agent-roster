@@ -1228,6 +1228,23 @@ pub fn diagnose_error_recovery(err: &Error) -> (&'static str, Vec<&'static str>)
     }
 }
 
+pub fn is_substantive_engineering_ask(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.split_whitespace().count() > 14 {
+        return true;
+    }
+    regex_lite::Regex::new(
+        r"(?i)\b(?:convert|implement|migrate|refactor|rewrite|worktree|branch|facilitate|work\s+to\s+completion|backend|services|monorepo\s+to|init\s+the\s+git\s+repo|build\s+a|create\s+a|fix\s+the|add\s+tests?)\b",
+    )
+    .is_ok_and(|re| re.is_match(trimmed))
+}
+
+pub fn output_indicates_failure_or_unverified(out: &str) -> bool {
+    out.contains("✗ Delivery UNVERIFIED")
+        || out.contains("Mode: unverified")
+        || out.contains("✗ FAILED")
+}
+
 pub fn format_failure_panel(err: &Error, prompt: Option<&str>, color: bool) -> String {
     let (category, hints) = diagnose_error_recovery(err);
     let code_tag = err.code.map(|c| format!(" [{c}]")).unwrap_or_default();
@@ -1328,6 +1345,8 @@ struct ActiveDockState {
     prev_tray_rows: usize,
     last_cols: usize,
     last_rows: usize,
+    #[cfg(not(unix))]
+    activity_lines: Vec<String>,
 }
 
 fn active_dock_state() -> &'static std::sync::Mutex<Option<ActiveDockState>> {
@@ -1361,6 +1380,15 @@ pub fn format_live_tray_lines(
     lines
 }
 
+#[cfg(not(unix))]
+fn push_dock_activity_line(dock: &mut ActiveDockState, line: String) {
+    dock.activity_lines.push(line);
+    if dock.activity_lines.len() > 240 {
+        let drain = dock.activity_lines.len() - 240;
+        dock.activity_lines.drain(0..drain);
+    }
+}
+
 fn paint_pinned_thinking_dock_locked(dock: &mut ActiveDockState, footer_override: Option<&str>) {
     let (cols, rows) = terminal_dimensions();
     let w = cols.max(24);
@@ -1368,24 +1396,41 @@ fn paint_pinned_thinking_dock_locked(dock: &mut ActiveDockState, footer_override
     let dock_top = h.saturating_sub(3);
     let tray_lines = format_live_tray_lines(&dock.pending_steer, &dock.pending_queue, w);
     let tray_rows = tray_lines.len().min(h.saturating_sub(6));
+    let scroll_bottom = dock_top.saturating_sub(tray_rows + 1).max(1);
     let mut seq = String::from("\x1b[?25l");
     if (w, h) != (dock.last_cols, dock.last_rows) {
-        let scroll_bottom = dock_top.saturating_sub(tray_rows + 1).max(1);
-        seq.push_str(&format!("\x1b[r\x1b[3J\x1b[H\x1b[J\x1b[1;{scroll_bottom}r"));
-        dock.output_row = 1;
+        seq.push_str("\x1b[r\x1b[3J\x1b[H\x1b[J");
+        #[cfg(not(unix))]
+        {
+            let (body_seq, next_row) =
+                render_reflowed_transcript_tail(&dock.activity_lines, w, scroll_bottom);
+            seq.push_str(&body_seq);
+            dock.output_row = next_row;
+        }
+        #[cfg(unix)]
+        {
+            dock.output_row = 1;
+        }
+        seq.push_str(&format!("\x1b[1;{scroll_bottom}r"));
         dock.prev_tray_rows = tray_rows;
         dock.last_cols = w;
         dock.last_rows = h;
-    } else if dock.prev_tray_rows > tray_rows {
-        let clr_start = dock_top.saturating_sub(dock.prev_tray_rows);
-        let clr_end = dock_top.saturating_sub(tray_rows);
-        for r in clr_start..clr_end {
-            seq.push_str(&format!("\x1b[{r};1H\x1b[2K"));
+    } else if dock.prev_tray_rows != tray_rows {
+        if dock.prev_tray_rows > tray_rows {
+            let clr_start = dock_top.saturating_sub(dock.prev_tray_rows);
+            let clr_end = dock_top.saturating_sub(tray_rows);
+            for r in clr_start..clr_end {
+                seq.push_str(&format!("\x1b[{r};1H\x1b[2K"));
+            }
         }
-    }
-    if dock.prev_tray_rows != tray_rows {
-        let scroll_bottom = dock_top.saturating_sub(tray_rows + 1).max(1);
         seq.push_str(&format!("\x1b[1;{scroll_bottom}r"));
+        #[cfg(not(unix))]
+        if !dock.activity_lines.is_empty() {
+            let (body_seq, next_row) =
+                render_reflowed_transcript_tail(&dock.activity_lines, w, scroll_bottom);
+            seq.push_str(&body_seq);
+            dock.output_row = next_row;
+        }
         if dock.output_row > scroll_bottom {
             dock.output_row = scroll_bottom;
         }
@@ -1611,20 +1656,34 @@ impl LiveActivityIndicator {
             Err(p) => p.into_inner(),
         };
         if let Some(ref mut dock) = *dock_opt {
-            let max_scroll_row = rows.saturating_sub(4).max(1);
-            let r = dock.output_row.clamp(1, max_scroll_row);
-            let line = if self.color {
+            let max_scroll_row = rows.saturating_sub(4 + dock.prev_tray_rows).max(1);
+            let max_vis = cols.saturating_sub(2).max(20);
+            #[cfg(not(unix))]
+            {
+                let plain_entry =
+                    truncate_display_width(&format!("  ● [{elapsed}] {tag}: {clean}"), max_vis);
+                push_dock_activity_line(dock, plain_entry);
+            }
+            let detail_budget = max_vis.saturating_sub(elapsed.len() + tag.len() + 9).max(8);
+            let clipped_detail = truncate_display_width(&clean, detail_budget);
+            let styled_body = if self.color {
                 format!(
-                    "\x1b[?25l\x1b[{r};1H\x1b[2K  \x1b[36m●\x1b[0m \x1b[90m[{elapsed}]\x1b[0m \x1b[1m{tag}\x1b[0m: {clean}\r\n"
+                    "  \x1b[36m●\x1b[0m \x1b[90m[{elapsed}]\x1b[0m \x1b[1m{tag}\x1b[0m: {clipped_detail}"
                 )
             } else {
-                format!("\x1b[{r};1H\x1b[2K  * [{elapsed}] {tag}: {clean}\r\n")
+                truncate_display_width(&format!("  * [{elapsed}] {tag}: {clean}"), max_vis)
+            };
+            let seq = if dock.output_row <= max_scroll_row {
+                let r = dock.output_row.max(1);
+                dock.output_row += 1;
+                format!("\x1b[?25l\x1b[1;{max_scroll_row}r\x1b[{r};1H\x1b[2K{styled_body}")
+            } else {
+                format!(
+                    "\x1b[?25l\x1b[1;{max_scroll_row}r\x1b[{max_scroll_row};1H\r\n\x1b[{max_scroll_row};1H\x1b[2K{styled_body}"
+                )
             };
             let mut out = std::io::stdout();
-            let _ = out.write_all(line.as_bytes()).and_then(|()| out.flush());
-            if dock.output_row < max_scroll_row {
-                dock.output_row += 1;
-            }
+            let _ = out.write_all(seq.as_bytes()).and_then(|()| out.flush());
             paint_pinned_thinking_dock_locked(dock, None);
             return;
         }
@@ -14086,7 +14145,7 @@ impl ShellSession {
                     (
                         "content",
                         Value::string(
-                            "Translate the user's natural-language request into a single JSON object (no markdown fences) with keys:\n- \"intent\": one of \"command\", \"workspace_inventory\", \"direct_file_task\", \"question\", or \"delivery_task\"\n- \"command\": slash command string if intent==\"command\" (e.g. \"/cd <repo>\", \"/fleet list\", \"/doctor\", \"/status\", \"/usage\", \"/issues\", \"/map\", \"/stats\", \"/agents\"). Use \"/cd <repo>\" when the user asks to switch/move/change to a repository; NEVER map repo switching to \"/fleet list\".\n- \"outcome\": concise single-sentence imperative software delivery outcome\n- \"target_file\": relative filename (e.g. \"SUMMARY.md\") if creating/writing a file\n- \"files\": array of 1 to 6 relative file paths in scope\n- \"checks\": array of 1 to 3 concrete observable acceptance checks",
+                            "Translate the user's natural-language request into a single JSON object (no markdown fences) with keys:\n- \"intent\": one of \"command\", \"workspace_inventory\", \"direct_file_task\", \"question\", or \"delivery_task\"\n- \"command\": slash command string ONLY if intent==\"command\" for a short single-purpose CLI utility request (e.g. \"/cd <repo>\", \"/fleet list\", \"/doctor\", \"/status\", \"/usage\", \"/issues\", \"/map\", \"/stats\", \"/agents\"). NEVER return intent==\"command\" (especially \"/cd\" or \"/fleet list\") when the user asks to plan, init git, create a branch/worktree, convert, migrate, implement, refactor, or execute a multi-step engineering task — always use \"delivery_task\" instead.\n- \"outcome\": concise single-sentence imperative software delivery outcome\n- \"target_file\": relative filename (e.g. \"SUMMARY.md\") if creating/writing a file\n- \"files\": array of 1 to 6 relative file paths in scope\n- \"checks\": array of 1 to 3 concrete observable acceptance checks",
                         ),
                     ),
                 ]),
@@ -14568,10 +14627,18 @@ impl ShellSession {
             if let Some(translated) = translated_opt {
                 match translated {
                     NaturalLanguageTranslation::ShellCommand { command, .. } => {
-                        if let ShellAction::Continue(out) =
-                            Box::pin(self.dispatch_line(&command)).await?
+                        if !is_substantive_engineering_ask(&cleaned) {
+                            if let ShellAction::Continue(out) =
+                                Box::pin(self.dispatch_line(&command)).await?
+                            {
+                                return Ok(format!(
+                                    "Translated natural language -> {command}\n{out}"
+                                ));
+                            }
+                        } else if self.has_configured_endpoint()
+                            && let Some(agent_out) = self.run_agentic_nlp_turn(&cleaned).await?
                         {
-                            return Ok(format!("Translated natural language -> {command}\n{out}"));
+                            return Ok(agent_out);
                         }
                     }
                     NaturalLanguageTranslation::WorkspaceInventory => {
@@ -22951,158 +23018,171 @@ impl LiveRunInputGuard {
     ) -> Option<Self> {
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop_c = std::sync::Arc::clone(&stop);
-        let handle =
-            std::thread::spawn(move || {
-                let mut editor = LineEditor::new(prompt_history, false).with_cwd(&cwd);
-                let carried = match carried_midrun_draft().lock() {
-                    Ok(mut g) => std::mem::take(&mut *g),
-                    Err(p) => std::mem::take(&mut *p.into_inner()),
-                };
-                if !carried.0.is_empty() {
-                    editor.set_text_with_cursor(&carried.0, carried.1);
-                    let _guard = stdout_draw_lock().lock();
-                    let mut dock_opt = match active_dock_state().lock() {
-                        Ok(g) => g,
-                        Err(p) => p.into_inner(),
-                    };
-                    if let Some(ref mut dock) = *dock_opt {
-                        dock.typed = editor.text();
-                        dock.cursor_idx = editor.cursor();
-                        paint_pinned_thinking_dock_locked(dock, None);
-                    }
-                }
-                let mut pending = Vec::new();
-                let submit_midrun = |submitted: &str,
-                                 is_tab_queue: bool,
-                                 steering_inbox: &crate::seats::coder::SteeringInbox,
-                                 live_queue: &std::sync::Arc<std::sync::Mutex<Vec<String>>>| {
-                let trimmed = submitted.trim();
-                if trimmed.is_empty() {
-                    return;
-                }
-                let routed = if is_tab_queue {
-                    route_live_run_line(&format!("/queue {trimmed}"), steering_inbox, live_queue)
-                } else {
-                    route_live_run_line(trimmed, steering_inbox, live_queue)
-                };
-                let cur_steers: Vec<String> = match steering_inbox.lock() {
-                    Ok(g) => g.iter().cloned().collect(),
-                    Err(p) => p.into_inner().iter().cloned().collect(),
-                };
-                let cur_q: Vec<String> = match live_queue.lock() {
-                    Ok(g) => g.clone(),
-                    Err(p) => p.into_inner().clone(),
-                };
+        let handle = std::thread::spawn(move || {
+            let mut editor = LineEditor::new(prompt_history, false).with_cwd(&cwd);
+            let carried = match carried_midrun_draft().lock() {
+                Ok(mut g) => std::mem::take(&mut *g),
+                Err(p) => std::mem::take(&mut *p.into_inner()),
+            };
+            if !carried.0.is_empty() {
+                editor.set_text_with_cursor(&carried.0, carried.1);
                 let _guard = stdout_draw_lock().lock();
                 let mut dock_opt = match active_dock_state().lock() {
                     Ok(g) => g,
                     Err(p) => p.into_inner(),
                 };
                 if let Some(ref mut dock) = *dock_opt {
-                    dock.typed.clear();
-                    dock.cursor_idx = 0;
-                    dock.pending_steer = cur_steers;
-                    dock.pending_queue = cur_q;
-                    if let Some(ref msg) = routed {
-                        let (_, rows) = terminal_dimensions();
-                        let max_r = rows.saturating_sub(4 + dock.prev_tray_rows).max(1);
-                        let r = dock.output_row.clamp(1, max_r);
+                    dock.typed = editor.text();
+                    dock.cursor_idx = editor.cursor();
+                    paint_pinned_thinking_dock_locked(dock, None);
+                }
+            }
+            let mut pending = Vec::new();
+            let submit_midrun =
+                |submitted: &str,
+                 is_tab_queue: bool,
+                 steering_inbox: &crate::seats::coder::SteeringInbox,
+                 live_queue: &std::sync::Arc<std::sync::Mutex<Vec<String>>>| {
+                    let trimmed = submitted.trim();
+                    if trimmed.is_empty() {
+                        return;
+                    }
+                    let routed = if is_tab_queue {
+                        route_live_run_line(
+                            &format!("/queue {trimmed}"),
+                            steering_inbox,
+                            live_queue,
+                        )
+                    } else {
+                        route_live_run_line(trimmed, steering_inbox, live_queue)
+                    };
+                    let cur_steers: Vec<String> = match steering_inbox.lock() {
+                        Ok(g) => g.iter().cloned().collect(),
+                        Err(p) => p.into_inner().iter().cloned().collect(),
+                    };
+                    let cur_q: Vec<String> = match live_queue.lock() {
+                        Ok(g) => g.clone(),
+                        Err(p) => p.into_inner().clone(),
+                    };
+                    let _guard = stdout_draw_lock().lock();
+                    let mut dock_opt = match active_dock_state().lock() {
+                        Ok(g) => g,
+                        Err(p) => p.into_inner(),
+                    };
+                    if let Some(ref mut dock) = *dock_opt {
+                        dock.typed.clear();
+                        dock.cursor_idx = 0;
+                        dock.pending_steer = cur_steers;
+                        dock.pending_queue = cur_q;
+                        if let Some(ref msg) = routed {
+                            let (cols, _) = terminal_dimensions();
+                            let one_line = truncate_display_width(
+                                &format!("  ● {}", msg.trim()),
+                                cols.saturating_sub(2).max(20),
+                            );
+                            push_dock_activity_line(dock, one_line.clone());
+                            paint_pinned_thinking_dock_locked(dock, None);
+                            let (_, rows) = terminal_dimensions();
+                            let max_r = rows.saturating_sub(4 + dock.prev_tray_rows).max(1);
+                            let seq = if dock.output_row <= max_r {
+                                let r = dock.output_row.max(1);
+                                dock.output_row += 1;
+                                format!("\x1b[?25l\x1b[1;{max_r}r\x1b[{r};1H\x1b[2K{one_line}")
+                            } else {
+                                format!(
+                                    "\x1b[?25l\x1b[1;{max_r}r\x1b[{max_r};1H\r\n\x1b[{max_r};1H\x1b[2K{one_line}"
+                                )
+                            };
+                            let mut out = std::io::stdout();
+                            let _ = out.write_all(seq.as_bytes()).and_then(|()| out.flush());
+                        }
+                        paint_pinned_thinking_dock_locked(dock, None);
+                    } else if let Some(ref msg) = routed {
                         let mut out = std::io::stdout();
                         let _ = out
-                            .write_all(
-                                format!("\x1b[?25l\x1b[{r};1H\x1b[2K  ● {msg}\r\n").as_bytes(),
-                            )
+                            .write_all(format!("\r\x1b[2K  ● {msg}").as_bytes())
                             .and_then(|()| out.flush());
-                        if dock.output_row < max_r {
-                            dock.output_row += 1;
-                        }
                     }
-                    paint_pinned_thinking_dock_locked(dock, None);
-                } else if let Some(ref msg) = routed {
-                    let mut out = std::io::stdout();
-                    let _ = out
-                        .write_all(format!("\r\x1b[2K  ● {msg}").as_bytes())
-                        .and_then(|()| out.flush());
-                }
-            };
-                while !stop_c.load(std::sync::atomic::Ordering::Relaxed) {
-                    let recv = match rx.lock() {
-                        Ok(g) => g.recv_timeout(std::time::Duration::from_millis(60)),
-                        Err(p) => p
-                            .into_inner()
-                            .recv_timeout(std::time::Duration::from_millis(60)),
-                    };
-                    match recv {
-                        Ok(Some(bytes)) => {
-                            if bytes == b"\t" && !editor.text().trim().is_empty() {
+                };
+            while !stop_c.load(std::sync::atomic::Ordering::Relaxed) {
+                let recv = match rx.lock() {
+                    Ok(g) => g.recv_timeout(std::time::Duration::from_millis(60)),
+                    Err(p) => p
+                        .into_inner()
+                        .recv_timeout(std::time::Duration::from_millis(60)),
+                };
+                match recv {
+                    Ok(Some(bytes)) => {
+                        if bytes == b"\t" && !editor.text().trim().is_empty() {
+                            let submitted = editor.text();
+                            editor.set_text("");
+                            submit_midrun(&submitted, true, &steering_inbox, &live_queue);
+                            continue;
+                        }
+                        if bytes.len() > 1 && bytes.ends_with(b"\t") {
+                            let prefix = &bytes[..bytes.len() - 1];
+                            let _ = editor.feed_bytes(&mut pending, prefix);
+                            if !editor.text().trim().is_empty() {
                                 let submitted = editor.text();
                                 editor.set_text("");
                                 submit_midrun(&submitted, true, &steering_inbox, &live_queue);
                                 continue;
                             }
-                            if bytes.len() > 1 && bytes.ends_with(b"\t") {
-                                let prefix = &bytes[..bytes.len() - 1];
-                                let _ = editor.feed_bytes(&mut pending, prefix);
-                                if !editor.text().trim().is_empty() {
-                                    let submitted = editor.text();
-                                    editor.set_text("");
-                                    submit_midrun(&submitted, true, &steering_inbox, &live_queue);
-                                    continue;
-                                }
-                            }
-                            match editor.feed_bytes(&mut pending, &bytes) {
-                                EditorStep::Continue { changed } => {
-                                    if changed {
-                                        let _guard = stdout_draw_lock().lock();
-                                        let mut dock_opt = match active_dock_state().lock() {
-                                            Ok(g) => g,
-                                            Err(p) => p.into_inner(),
-                                        };
-                                        if let Some(ref mut dock) = *dock_opt {
-                                            dock.typed = editor.text();
-                                            dock.cursor_idx = editor.cursor();
-                                            paint_pinned_thinking_dock_locked(dock, None);
-                                        }
-                                    }
-                                }
-                                EditorStep::Submit(submitted) => {
-                                    editor.set_text("");
-                                    submit_midrun(&submitted, false, &steering_inbox, &live_queue);
-                                }
-                                EditorStep::CancelLine => {
+                        }
+                        match editor.feed_bytes(&mut pending, &bytes) {
+                            EditorStep::Continue { changed } => {
+                                if changed {
                                     let _guard = stdout_draw_lock().lock();
                                     let mut dock_opt = match active_dock_state().lock() {
                                         Ok(g) => g,
                                         Err(p) => p.into_inner(),
                                     };
                                     if let Some(ref mut dock) = *dock_opt {
-                                        dock.typed.clear();
-                                        dock.cursor_idx = 0;
+                                        dock.typed = editor.text();
+                                        dock.cursor_idx = editor.cursor();
                                         paint_pinned_thinking_dock_locked(dock, None);
                                     }
                                 }
-                                EditorStep::Eof => {
-                                    let _ = match active_turn_cancel().lock() {
-                                        Ok(g) => g.as_ref().map(|src| {
-                                            src.cancel(crate::cancel::Reason::Cancelled)
-                                        }),
-                                        Err(p) => p.into_inner().as_ref().map(|src| {
-                                            src.cancel(crate::cancel::Reason::Cancelled)
-                                        }),
-                                    };
+                            }
+                            EditorStep::Submit(submitted) => {
+                                editor.set_text("");
+                                submit_midrun(&submitted, false, &steering_inbox, &live_queue);
+                            }
+                            EditorStep::CancelLine => {
+                                let _guard = stdout_draw_lock().lock();
+                                let mut dock_opt = match active_dock_state().lock() {
+                                    Ok(g) => g,
+                                    Err(p) => p.into_inner(),
+                                };
+                                if let Some(ref mut dock) = *dock_opt {
+                                    dock.typed.clear();
+                                    dock.cursor_idx = 0;
+                                    paint_pinned_thinking_dock_locked(dock, None);
                                 }
-                                EditorStep::PasteClipboard | EditorStep::ClearScreen => {}
                             }
+                            EditorStep::Eof => {
+                                let _ = match active_turn_cancel().lock() {
+                                    Ok(g) => g
+                                        .as_ref()
+                                        .map(|src| src.cancel(crate::cancel::Reason::Cancelled)),
+                                    Err(p) => p
+                                        .into_inner()
+                                        .as_ref()
+                                        .map(|src| src.cancel(crate::cancel::Reason::Cancelled)),
+                                };
+                            }
+                            EditorStep::PasteClipboard | EditorStep::ClearScreen => {}
                         }
-                        Ok(None) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                            if pending == [0x1b] {
-                                pending.clear();
-                            }
+                    }
+                    Ok(None) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        if pending == [0x1b] {
+                            pending.clear();
                         }
                     }
                 }
-            });
+            }
+        });
         Some(Self {
             stop,
             handle: Some(handle),
@@ -23875,6 +23955,20 @@ pub async fn start_repl(
                                             Ok(g) => g.iter().cloned().collect(),
                                             Err(p) => p.into_inner().iter().cloned().collect(),
                                         };
+                                    if session.pending_secret.is_none() {
+                                        transcript_lines.push(format!("roster> {line}"));
+                                        if transcript_lines.len() > 240 {
+                                            let drain = transcript_lines.len() - 240;
+                                            transcript_lines.drain(0..drain);
+                                        }
+                                    }
+                                    let seed_activity: Vec<String> = transcript_lines
+                                        .iter()
+                                        .rev()
+                                        .take(80)
+                                        .rev()
+                                        .cloned()
+                                        .collect();
                                     let mut init_dock = ActiveDockState {
                                         typed: String::new(),
                                         cursor_idx: 0,
@@ -23893,14 +23987,8 @@ pub async fn start_repl(
                                         prev_tray_rows: 0,
                                         last_cols: cols.max(24),
                                         last_rows: rows.max(8),
+                                        activity_lines: seed_activity,
                                     };
-                                    if session.pending_secret.is_none() {
-                                        transcript_lines.push(format!("roster> {line}"));
-                                        if transcript_lines.len() > 240 {
-                                            let drain = transcript_lines.len() - 240;
-                                            transcript_lines.drain(0..drain);
-                                        }
-                                    }
                                     paint_pinned_thinking_dock_locked(&mut init_dock, None);
                                     match active_dock_state().lock() {
                                         Ok(mut g) => *g = Some(init_dock),
@@ -24098,10 +24186,14 @@ pub async fn start_repl(
         let mut run_succeeded = false;
         match dispatch_result {
             Ok(ShellAction::Continue(out)) => {
-                run_succeeded = true;
+                run_succeeded = !output_indicates_failure_or_unverified(&out);
                 let cmd_trim = trimmed_line.trim();
                 if !cmd_trim.starts_with("/why") && !cmd_trim.starts_with("/err") {
-                    session.last_turn_state = "passed".to_owned();
+                    session.last_turn_state = if run_succeeded {
+                        "passed".to_owned()
+                    } else {
+                        "failed".to_owned()
+                    };
                     session.last_turn_duration_s = Some(turn_wall_secs);
                 }
                 if !out.is_empty() {
@@ -24258,6 +24350,18 @@ pub async fn start_repl(
                     Ok(g) => g.iter().cloned().collect(),
                     Err(p) => p.into_inner().iter().cloned().collect(),
                 };
+                transcript_lines.push(banner.trim().to_owned());
+                if transcript_lines.len() > 240 {
+                    let drain = transcript_lines.len() - 240;
+                    transcript_lines.drain(0..drain);
+                }
+                let q_seed_activity: Vec<String> = transcript_lines
+                    .iter()
+                    .rev()
+                    .take(80)
+                    .rev()
+                    .cloned()
+                    .collect();
                 let mut q_dock = ActiveDockState {
                     typed: String::new(),
                     cursor_idx: 0,
@@ -24276,12 +24380,8 @@ pub async fn start_repl(
                     prev_tray_rows: 0,
                     last_cols: q_cols.max(24),
                     last_rows: q_rows.max(8),
+                    activity_lines: q_seed_activity,
                 };
-                transcript_lines.push(banner.trim().to_owned());
-                if transcript_lines.len() > 240 {
-                    let drain = transcript_lines.len() - 240;
-                    transcript_lines.drain(0..drain);
-                }
                 paint_pinned_thinking_dock_locked(&mut q_dock, None);
                 match active_dock_state().lock() {
                     Ok(mut g) => *g = Some(q_dock),
@@ -24311,8 +24411,10 @@ pub async fn start_repl(
                     session.cwd.clone(),
                 )
             };
+            let q_started = std::time::Instant::now();
             let q_res = session.dispatch_line(&next_ask).await;
             drop(_q_guard);
+            let q_secs = q_started.elapsed().as_secs_f64();
             let extra = match next_live_q.lock() {
                 Ok(mut guard) => guard.drain(..).collect::<Vec<_>>(),
                 Err(poisoned) => poisoned.into_inner().drain(..).collect::<Vec<_>>(),
@@ -24324,9 +24426,26 @@ pub async fn start_repl(
             }
             match q_res {
                 Ok(ShellAction::Continue(out)) => {
+                    let q_ok = !output_indicates_failure_or_unverified(&out);
+                    session.last_turn_state = if q_ok {
+                        "passed".to_owned()
+                    } else {
+                        "failed".to_owned()
+                    };
+                    session.last_turn_duration_s = Some(q_secs);
                     if !out.is_empty() {
                         let _ = stdout.write_all(out.as_bytes());
                         let _ = stdout.flush();
+                        #[cfg(not(unix))]
+                        {
+                            for line in out.lines() {
+                                transcript_lines.push(line.to_owned());
+                            }
+                            if transcript_lines.len() > 240 {
+                                let drain = transcript_lines.len() - 240;
+                                transcript_lines.drain(0..drain);
+                            }
+                        }
                     }
                 }
                 Ok(ShellAction::Exit) => {
@@ -24334,9 +24453,40 @@ pub async fn start_repl(
                 }
                 Ok(_) => {}
                 Err(err) => {
-                    let mut stderr = std::io::stderr();
-                    let _ = stderr.write_all(format!("{}\n", err.message).as_bytes());
-                    let _ = stderr.flush();
+                    let is_cancel = err.name.eq_ignore_ascii_case("Cancelled")
+                        || err.message.to_ascii_lowercase().contains("cancelled");
+                    session.last_turn_state = if is_cancel {
+                        "cancelled".to_owned()
+                    } else {
+                        "failed".to_owned()
+                    };
+                    session.last_turn_duration_s = Some(q_secs);
+                    session.last_error = Some((err.name, err.message.clone()));
+                    session.last_failed_prompt = Some(next_ask.clone());
+                    session.record_turn_telemetry(TurnTelemetry {
+                        turn_no: 0,
+                        prompt: next_ask.clone(),
+                        model: session.active_model_label(),
+                        duration_ms: (q_secs * 1000.0) as u64,
+                        tool_calls: 0,
+                        prompt_tokens: 0,
+                        completion_tokens: 0,
+                        status: session.last_turn_state.clone(),
+                    });
+                    let panel = format_failure_panel(&err, Some(&next_ask), color);
+                    let _ = stdout
+                        .write_all(panel.as_bytes())
+                        .and_then(|()| stdout.flush());
+                    #[cfg(not(unix))]
+                    {
+                        for line in panel.lines() {
+                            transcript_lines.push(line.to_owned());
+                        }
+                        if transcript_lines.len() > 240 {
+                            let drain = transcript_lines.len() - 240;
+                            transcript_lines.drain(0..drain);
+                        }
+                    }
                     break;
                 }
             }
@@ -26445,6 +26595,20 @@ mod tests {
         let did_init = ensure_git_repo_initialized(&no_git_dir)?;
         assert!(did_init);
         assert!(no_git_dir.join(".git").exists());
+
+        assert!(is_substantive_engineering_ask(
+            "Init the git repo for barberlytics and then manage it local only to plan and facilitate a worktree and branch for the next ask: Convert the entire backend and api/web services for the Barberlytics monorepo to Rust."
+        ));
+        assert!(!is_substantive_engineering_ask(
+            "switch to barberlytics repo"
+        ));
+        assert!(output_indicates_failure_or_unverified("Mode: unverified\n"));
+        assert!(output_indicates_failure_or_unverified(
+            "✗ Delivery UNVERIFIED\n"
+        ));
+        assert!(!output_indicates_failure_or_unverified(
+            "✓ Delivery VERIFIED\n"
+        ));
 
         let _ = fs::remove_dir_all(&root);
         Ok(())
