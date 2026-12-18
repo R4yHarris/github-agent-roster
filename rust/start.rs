@@ -1478,6 +1478,10 @@ impl Git {
             .map(str::to_owned)
             .to_vec()
         };
+        if cfg!(windows) && root.to_string_lossy().starts_with(r"\\") {
+            scoped.push("-c".to_owned());
+            scoped.push("safe.directory=*".to_owned());
+        }
         scoped.extend(args.iter().map(|arg| (*arg).to_owned()));
         let command = self
             .host

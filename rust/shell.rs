@@ -770,6 +770,24 @@ pub fn commands() -> &'static [CommandPage] {
             aliases: &["ps", "sessions", "subagents", "workers", "procs"],
         },
         CommandPage {
+            name: "distribute",
+            group: "Ask",
+            usage: "/distribute [--queue | ASK1 ; ASK2 ; ...]",
+            description: "Fan out parallel Asks across all healthy 1-to-N fleet GPUs/endpoints weighted by measured tok/s and concurrency slots.",
+            example: "/distribute Audit auth ; Audit SQL seeds ; Check Bicep templates",
+            flags: &["--queue: fan out all currently queued Asks across the fleet in parallel"],
+            aliases: &["fanout", "parallel"],
+        },
+        CommandPage {
+            name: "why",
+            group: "Session",
+            usage: "/why",
+            description: "Inspect the root cause, error code, failed prompt, and concrete recovery steps for the most recent error.",
+            example: "/why",
+            flags: &[],
+            aliases: &["last-error", "err"],
+        },
+        CommandPage {
             name: "bg",
             group: "Ask",
             usage: "/bg <ASK>",
@@ -1131,6 +1149,8 @@ pub struct BackgroundAgentEntry {
     pub id: usize,
     pub prompt: String,
     pub status: String,
+    pub role: String,
+    pub profile_id: Option<String>,
     pub model: String,
     pub cwd: PathBuf,
     pub started_at: std::time::Instant,
@@ -1142,6 +1162,94 @@ pub struct BackgroundAgentEntry {
 }
 
 pub type BackgroundAgentRegistry = std::sync::Arc<std::sync::Mutex<Vec<BackgroundAgentEntry>>>;
+
+pub fn diagnose_error_recovery(err: &Error) -> (&'static str, Vec<&'static str>) {
+    let msg = err.message.to_ascii_lowercase();
+    let name = err.name.to_ascii_lowercase();
+    if msg.contains("code 128")
+        || msg.contains("approved git operation failed")
+        || msg.contains("dubious ownership")
+        || msg.contains("not a git repository")
+    {
+        (
+            "Git / Repository Operation Error",
+            vec![
+                "Run `/cd` to confirm active repository or `!git status -sb` to inspect Git state",
+                "For WSL/UNC paths, verify git trusts the directory or run `/retry`",
+                "Run `/doctor` to verify git, worktree, and repository prerequisites",
+            ],
+        )
+    } else if name.contains("cancel") || msg.contains("cancelled") || msg.contains("canceled") {
+        (
+            "Cancelled by Operator",
+            vec![
+                "Run `/retry` to re-run the cancelled Ask",
+                "Use `/q` to inspect or resume any queued follow-up Asks",
+            ],
+        )
+    } else if msg.contains("timeout")
+        || msg.contains("timed out")
+        || msg.contains("connection refused")
+        || msg.contains("503")
+        || msg.contains("502")
+        || msg.contains("endpoint")
+    {
+        (
+            "LLM Endpoint / Network Error",
+            vec![
+                "Run `/insight --probe` or `/fleet status` to see which GPUs/endpoints are UP",
+                "Switch endpoints with `/model <id>` or `/model auto`, then run `/retry`",
+            ],
+        )
+    } else if msg.contains("context") || msg.contains("token") || msg.contains("too long") {
+        (
+            "Context Window Limit",
+            vec![
+                "Run `/compact --aggressive` or `/new` to free context tokens",
+                "Check current usage with `/context` or switch to a 1m-context model via `/model`",
+            ],
+        )
+    } else if msg.contains("permission") || msg.contains("denied") {
+        (
+            "Permission / Policy Gate",
+            vec![
+                "Check `/permissions status` or press Shift+Tab to cycle permission mode",
+                "Run `/why` for full error details",
+            ],
+        )
+    } else {
+        (
+            "Execution / Command Error",
+            vec![
+                "Run `/retry` to re-attempt the last Ask",
+                "Run `/why` for full diagnostics or `/doctor` to verify environment health",
+            ],
+        )
+    }
+}
+
+pub fn format_failure_panel(err: &Error, prompt: Option<&str>, color: bool) -> String {
+    let (category, hints) = diagnose_error_recovery(err);
+    let code_tag = err.code.map(|c| format!(" [{c}]")).unwrap_or_default();
+    let mut out = String::new();
+    out.push('\n');
+    out.push_str(&ansi_paint(
+        &format!("✗ FAILED · {category} ({}{code_tag})", err.name),
+        "red",
+        color,
+    ));
+    out.push('\n');
+    out.push_str(&format!("  Error: {}\n", err.message.trim()));
+    if let Some(p) = prompt.filter(|s| !s.trim().is_empty()) {
+        let preview: String = p.trim().chars().take(120).collect();
+        out.push_str(&format!("  Ask:   {preview}\n"));
+    }
+    for hint in hints {
+        out.push_str(&format!("  → {hint}\n"));
+    }
+    out.push_str("  Quick actions: /retry (replay) · /why (RCA) · /doctor (check env)\n");
+    out
+}
 
 fn display_char_width(ch: char) -> usize {
     let cp = ch as u32;
@@ -4048,6 +4156,10 @@ pub struct ShellSession {
     pub last_assistant_response: Option<String>,
     pub theme: String,
     pub bg_agents: BackgroundAgentRegistry,
+    pub last_turn_state: String,
+    pub last_error: Option<(&'static str, String)>,
+    pub last_failed_prompt: Option<String>,
+    pub last_turn_duration_s: Option<f64>,
 }
 
 impl ShellSession {
@@ -4260,6 +4372,10 @@ impl ShellSession {
             last_assistant_response: None,
             theme: "default".to_owned(),
             bg_agents: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            last_turn_state: "ready".to_owned(),
+            last_error: None,
+            last_failed_prompt: None,
+            last_turn_duration_s: None,
         })
     }
 
@@ -5523,6 +5639,10 @@ impl ShellSession {
             }
             "bg" => Ok(ShellAction::Continue(self.handle_bg_command(raw_args)?)),
             "agents" => Ok(ShellAction::Continue(self.handle_agents_command(raw_args)?)),
+            "distribute" => Ok(ShellAction::Continue(
+                self.handle_distribute_command(raw_args)?,
+            )),
+            "why" => Ok(ShellAction::Continue(self.handle_why_command())),
             "cost" => Ok(ShellAction::Continue(self.handle_cost_command())),
             "pin" => Ok(ShellAction::Continue(self.handle_pin_command(raw_args)?)),
             "unpin" => Ok(ShellAction::Continue(self.handle_unpin_command(raw_args)?)),
@@ -5832,6 +5952,24 @@ impl ShellSession {
                     .collect::<Result<Vec<_>, _>>()?;
                 let sub = words.first().map_or("list", String::as_str);
                 let root = self.current_root();
+                if sub == "status" {
+                    return Ok(ShellAction::Continue(self.handle_fleet_status_command()?));
+                }
+                if sub == "balance" {
+                    return Ok(ShellAction::Continue(self.handle_fleet_balance_command()?));
+                }
+                if sub == "assign" {
+                    let rest = raw_args.trim().strip_prefix("assign").unwrap_or("").trim();
+                    let Some((prof_id, task_ask)) = rest.split_once(char::is_whitespace) else {
+                        return Err(Error::type_error("Use /fleet assign <PROFILE_ID> <ASK>."));
+                    };
+                    let spawned = self.spawn_bg_agent_with_options(
+                        task_ask.trim(),
+                        Some(prof_id.trim()),
+                        "worker",
+                    )?;
+                    return Ok(ShellAction::Continue(spawned));
+                }
                 if sub == "list" {
                     if words.len() > 1 {
                         return Err(Error::type_error("Use /fleet or /fleet list."));
@@ -6319,6 +6457,29 @@ impl ShellSession {
                     return Ok(ShellAction::Continue(format!(
                         "Starting queued Ask: {next}\n{out}"
                     )));
+                }
+                if let Some(move_args) = raw_args.strip_prefix("move ").map(str::trim) {
+                    let mut nums = move_args.split_whitespace();
+                    let from_idx = nums
+                        .next()
+                        .and_then(|s| s.trim_start_matches('#').parse::<usize>().ok());
+                    let to_idx = nums
+                        .next()
+                        .and_then(|s| s.trim_start_matches('#').parse::<usize>().ok());
+                    if let (Some(f), Some(t)) = (from_idx, to_idx)
+                        && f >= 1
+                        && f <= self.ask_queue.len()
+                        && t >= 1
+                        && t <= self.ask_queue.len()
+                    {
+                        let item = self.ask_queue.remove(f - 1);
+                        self.ask_queue.insert(t - 1, item.clone());
+                        let _ = self.save_queue();
+                        return Ok(ShellAction::Continue(format!(
+                            "Moved queued Ask {f} -> {t}: {item}\n"
+                        )));
+                    }
+                    return Err(Error::type_error("Use /queue move <FROM> <TO>."));
                 }
                 if let Some(edit_args) = raw_args.strip_prefix("edit ").map(str::trim) {
                     if let Some((num_str, replacement)) = edit_args.split_once(char::is_whitespace)
@@ -7291,6 +7452,10 @@ impl ShellSession {
                     if !raw_args.is_empty() {
                         return Err(Error::type_error("Use /retry."));
                     }
+                    if let Some(failed) = self.last_failed_prompt.clone() {
+                        self.last_failed_prompt = None;
+                        return Box::pin(self.dispatch_line(&failed)).await;
+                    }
                     if self.last_ask_file.is_some() {
                         let out = self.execute_local_ask_delivery().await?;
                         return Ok(ShellAction::Continue(out));
@@ -8127,9 +8292,50 @@ impl ShellSession {
     }
 
     fn handle_bg_command(&mut self, raw_args: &str) -> Result<String, Error> {
-        let bg_prompt = raw_args.trim();
+        let mut rest = raw_args.trim();
+        let mut profile_opt: Option<String> = None;
+        let mut role = "worker".to_owned();
+        loop {
+            if let Some(after) = rest.strip_prefix("--profile ") {
+                let mut sp = after.trim_start().splitn(2, char::is_whitespace);
+                let val = sp.next().unwrap_or("").trim();
+                if val.is_empty() {
+                    return Err(Error::type_error(
+                        "Use /bg [--profile ID] [--role ROLE] <ASK>.",
+                    ));
+                }
+                profile_opt = Some(val.to_owned());
+                rest = sp.next().unwrap_or("").trim();
+                continue;
+            }
+            if let Some(after) = rest.strip_prefix("--role ") {
+                let mut sp = after.trim_start().splitn(2, char::is_whitespace);
+                let val = sp.next().unwrap_or("").trim();
+                if val.is_empty() {
+                    return Err(Error::type_error(
+                        "Use /bg [--profile ID] [--role ROLE] <ASK>.",
+                    ));
+                }
+                role = val.to_ascii_lowercase();
+                rest = sp.next().unwrap_or("").trim();
+                continue;
+            }
+            break;
+        }
+        self.spawn_bg_agent_with_options(rest, profile_opt.as_deref(), &role)
+    }
+
+    fn spawn_bg_agent_with_options(
+        &mut self,
+        bg_prompt: &str,
+        profile_override: Option<&str>,
+        role: &str,
+    ) -> Result<String, Error> {
+        let bg_prompt = bg_prompt.trim();
         if bg_prompt.is_empty() {
-            return Err(Error::type_error("Use /bg <ASK>."));
+            return Err(Error::type_error(
+                "Use /bg [--profile ID] [--role ROLE] <ASK>.",
+            ));
         }
         let bg_cwd = self
             .active_repo_root
@@ -8137,15 +8343,28 @@ impl ShellSession {
             .unwrap_or_else(|| self.cwd.clone());
         let bg_install = self.installation.clone();
         let bg_env = self.environment.clone();
-        let bg_cfg = self.config.clone();
-        let bg_model = self.active_model_label();
-        let bg_fleet = self.fleet_profile_id.clone();
+        let mut bg_cfg = self.config.clone();
+        let mut bg_model = self.active_model_label();
+        let mut bg_fleet = self.fleet_profile_id.clone();
+        if let Some(pid) = profile_override {
+            let root = self.current_root();
+            let loaded = crate::fleet::load_with_env(
+                &root,
+                Some(&self.installation),
+                Some(&self.environment),
+            )?;
+            let prof = crate::fleet::get_profile(&loaded, &Value::string(pid))?;
+            bg_cfg = crate::fleet::with_profile(&bg_cfg, prof.as_value())?;
+            bg_model = clean_display(prof.as_value().get("model"), pid);
+            bg_fleet = Some(clean_display(prof.as_value().get("id"), pid));
+        }
         let bg_verbosity = self.verbosity;
         let bg_pins = self.pinned_files.clone();
         let bg_steering: crate::seats::coder::SteeringInbox =
             std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
         let bg_cancel = crate::cancel::CancellationSource::default();
         let registry = std::sync::Arc::clone(&self.bg_agents);
+        let role_owned = role.to_owned();
         let agent_id = {
             let mut guard = match registry.lock() {
                 Ok(g) => g,
@@ -8156,12 +8375,15 @@ impl ShellSession {
                 id: next_id,
                 prompt: bg_prompt.to_owned(),
                 status: "running".to_owned(),
+                role: role_owned.clone(),
+                profile_id: bg_fleet.clone(),
                 model: bg_model.clone(),
                 cwd: bg_cwd.clone(),
                 started_at: std::time::Instant::now(),
                 finished_at: None,
                 output_lines: vec![format!(
-                    "[started] model={bg_model} workspace={}",
+                    "[started] role={role_owned} profile={} model={bg_model} workspace={}",
+                    bg_fleet.as_deref().unwrap_or("default"),
                     bg_cwd.display()
                 )],
                 tool_calls: 0,
@@ -8175,6 +8397,7 @@ impl ShellSession {
         let bg_cwd_thread = bg_cwd.clone();
         let registry_bg = std::sync::Arc::clone(&registry);
         let bg_steering_task = std::sync::Arc::clone(&bg_steering);
+        let profile_label = bg_fleet.clone().unwrap_or_else(|| "default".to_owned());
         std::thread::spawn(move || {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -8239,12 +8462,180 @@ impl ShellSession {
         });
         let active_total = ACTIVE_BG_AGENT_COUNT.load(std::sync::atomic::Ordering::Relaxed);
         self.record_event(format!(
-            "bg: spawned agent #{agent_id} ({active_total} active)"
+            "bg: spawned #{agent_id} [{role_owned}@{profile_label}] ({active_total} active)"
         ));
         Ok(format!(
-            "⚡ Spawned background agent #{agent_id} ({active_total} running) in {}\n  Prompt: {bg_prompt}\n  Inspect: /agents {agent_id} · Tail: /agents tail {agent_id} · Steer: /agents steer {agent_id} <msg> · Cancel: /agents cancel {agent_id}\n",
+            "⚡ Spawned sub-agent #{agent_id} [{role_owned} · {profile_label} · {bg_model}] ({active_total} running) in {}\n  Prompt: {bg_prompt}\n  Explore: /agents tree · Inspect: /agents {agent_id} · Steer: /agents steer {agent_id} <msg> · Cancel: /agents cancel {agent_id}\n",
             bg_cwd.display()
         ))
+    }
+
+    fn handle_fleet_status_command(&self) -> Result<String, Error> {
+        let root = self.current_root();
+        let loaded =
+            crate::fleet::load_with_env(&root, Some(&self.installation), Some(&self.environment))?;
+        if loaded.profiles().is_empty() {
+            return Ok(
+                "No fleet profiles configured. Run /fleet discover to scan endpoints.\n".to_owned(),
+            );
+        }
+        let benchmarks = self.load_fleet_benchmarks();
+        let bg_entries: Vec<BackgroundAgentEntry> = match self.bg_agents.lock() {
+            Ok(g) => g.clone(),
+            Err(p) => p.into_inner().clone(),
+        };
+        let mut total_slots = 0_usize;
+        let mut busy_slots = 0_usize;
+        let mut out = String::from("Fleet GPU & Worker Capacity Status:\n");
+        for (idx, prof) in loaded.profiles().iter().enumerate() {
+            let pv = prof.as_value();
+            let id = clean_display(pv.get("id"), "-");
+            let model = clean_display(pv.get("model"), "-");
+            let hw = clean_display(pv.get("hardware"), "-");
+            let ctx = domain::safe_integer(pv.get("context_max"))
+                .map(format_context_compact)
+                .unwrap_or_else(|| "-".to_owned());
+            let conc = domain::safe_integer(pv.get("concurrency"))
+                .unwrap_or(1)
+                .max(1) as usize;
+            let active_on = bg_entries
+                .iter()
+                .filter(|e| e.status == "running" && e.profile_id.as_deref() == Some(id.as_str()))
+                .count();
+            total_slots += conc;
+            busy_slots += active_on;
+            let bench = benchmarks.get(&id);
+            let tps = bench
+                .filter(|b| b.tok_per_sec > 0.1)
+                .map(|b| format!("{:.1} tok/s", b.tok_per_sec))
+                .unwrap_or_else(|| "unbench".to_owned());
+            let health = bench.map_or("READY", |b| b.status.as_str());
+            let active_mark = if self.fleet_profile_id.as_deref() == Some(id.as_str()) {
+                "★"
+            } else {
+                " "
+            };
+            out.push_str(&format!(
+                "  {active_mark} #{:<2} {:<22} │ {:<24} │ {:<14} │ {:<5} │ {:<10} │ slots {active_on}/{conc} │ {health}\n",
+                idx + 1,
+                id,
+                model,
+                hw,
+                ctx,
+                tps
+            ));
+        }
+        out.push_str(&format!(
+            "\nTotal Fleet Slots: {busy_slots}/{total_slots} busy · Commands: /fleet assign <ID> <ASK> · /distribute <ASK1> ; <ASK2> · /insight --bench\n"
+        ));
+        Ok(out)
+    }
+
+    fn handle_fleet_balance_command(&self) -> Result<String, Error> {
+        let root = self.current_root();
+        let loaded =
+            crate::fleet::load_with_env(&root, Some(&self.installation), Some(&self.environment))?;
+        let benchmarks = self.load_fleet_benchmarks();
+        let asks: Vec<String> = if self.ask_queue.is_empty() {
+            vec![
+                "Sample task 1 (Diff 2)".to_owned(),
+                "Sample task 2 (Diff 4)".to_owned(),
+            ]
+        } else {
+            self.ask_queue.clone()
+        };
+        Ok(build_parallel_fleet_plan(&loaded, &asks, &benchmarks))
+    }
+
+    fn handle_distribute_command(&mut self, raw_args: &str) -> Result<String, Error> {
+        let trimmed = raw_args.trim();
+        let tasks: Vec<String> = if trimmed.is_empty() || trimmed == "--queue" {
+            if self.ask_queue.is_empty() {
+                return Err(Error::type_error(
+                    "Use /distribute <ASK1> ; <ASK2> ... or queue Asks first and run /distribute --queue.",
+                ));
+            }
+            let drained = std::mem::take(&mut self.ask_queue);
+            let _ = self.save_queue();
+            drained
+        } else {
+            let sep = if trimmed.contains(';') { ';' } else { '|' };
+            trimmed
+                .split(sep)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect()
+        };
+        if tasks.is_empty() {
+            return Err(Error::type_error(
+                "Use /distribute <ASK1> ; <ASK2> ... (or /distribute --queue).",
+            ));
+        }
+        let root = self.current_root();
+        let loaded =
+            crate::fleet::load_with_env(&root, Some(&self.installation), Some(&self.environment))
+                .ok();
+        let benchmarks = self.load_fleet_benchmarks();
+        let mut ranked_profiles: Vec<(String, f64, usize)> = loaded
+            .as_ref()
+            .map(|fl| {
+                fl.profiles()
+                    .iter()
+                    .filter_map(|p| {
+                        let pv = p.as_value();
+                        let id = clean_display(pv.get("id"), "");
+                        if id.is_empty() {
+                            return None;
+                        }
+                        if benchmarks
+                            .get(&id)
+                            .is_some_and(|b| b.status.eq_ignore_ascii_case("DOWN"))
+                        {
+                            return None;
+                        }
+                        let tps = benchmarks.get(&id).map_or(20.0, |b| b.tok_per_sec.max(1.0));
+                        let slots = domain::safe_integer(pv.get("concurrency"))
+                            .unwrap_or(1)
+                            .max(1) as usize;
+                        Some((id, tps, slots))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        ranked_profiles.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let mut slot_pool: Vec<Option<String>> = Vec::new();
+        for (pid, _, slots) in &ranked_profiles {
+            for _ in 0..*slots {
+                slot_pool.push(Some(pid.clone()));
+            }
+        }
+        if slot_pool.is_empty() {
+            slot_pool.push(None);
+        }
+        let mut out = format!(
+            "⚡ Distributing {} task(s) across {} fleet worker slot(s):\n",
+            tasks.len(),
+            slot_pool.len()
+        );
+        for (idx, ask) in tasks.iter().enumerate() {
+            let target_prof = slot_pool[idx % slot_pool.len()].as_deref();
+            let spawned = self.spawn_bg_agent_with_options(ask, target_prof, "worker")?;
+            let first_line = spawned.lines().next().unwrap_or(&spawned);
+            out.push_str(&format!("  [{}/{}] {first_line}\n", idx + 1, tasks.len()));
+        }
+        out.push_str(
+            "Track live progress: /agents tree · Inspect: /agents <id> · Wait all: /agents wait all\n",
+        );
+        Ok(out)
+    }
+
+    fn handle_why_command(&self) -> String {
+        let Some((kind, ref msg)) = self.last_error else {
+            return "No errors recorded in this session. Current state: ready.\n".to_owned();
+        };
+        let synthetic = Error::new(kind, msg);
+        format_failure_panel(&synthetic, self.last_failed_prompt.as_deref(), self.color)
     }
 
     fn handle_agents_command(&mut self, raw_args: &str) -> Result<String, Error> {
@@ -8316,6 +8707,94 @@ impl ShellSession {
                 "\nCommands: /agents <id> · /agents tail <id> [N] · /agents steer <id> <msg> · /agents cancel <id> · /agents attach <id> · /agents clean\n",
             );
             return Ok(out);
+        }
+        if sub.eq_ignore_ascii_case("tree") {
+            let entries: Vec<BackgroundAgentEntry> = match self.bg_agents.lock() {
+                Ok(g) => g.clone(),
+                Err(p) => p.into_inner().clone(),
+            };
+            let running_n = entries.iter().filter(|e| e.status == "running").count();
+            let repo = self
+                .active_repo_root
+                .as_ref()
+                .unwrap_or(&self.cwd)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("workspace");
+            let mut out = format!(
+                "Roster Orchestration Tree ({running_n} sub-agent(s) running · {} queued · state: {}):\n",
+                self.ask_queue.len(),
+                self.last_turn_state
+            );
+            out.push_str(&format!(
+                "├─ [foreground] {repo} · model={} · mode={} · turns={}\n",
+                self.active_model_label(),
+                self.permission_mode,
+                self.turn_count
+            ));
+            if entries.is_empty() {
+                out.push_str("└─ [sub-agents] (none — spawn with /bg [--profile ID] <ASK> or /distribute ASK1 ; ASK2)\n");
+            } else {
+                for (idx, e) in entries.iter().enumerate() {
+                    let branch_char = if idx + 1 == entries.len() {
+                        "└─"
+                    } else {
+                        "├─"
+                    };
+                    let icon = match e.status.as_str() {
+                        "running" => "⚡",
+                        "done" => "✓",
+                        "cancelled" => "⊘",
+                        _ => "✗",
+                    };
+                    let elapsed = e
+                        .finished_at
+                        .map(|f| f.duration_since(e.started_at))
+                        .unwrap_or_else(|| e.started_at.elapsed())
+                        .as_secs_f64();
+                    let prof = e.profile_id.as_deref().unwrap_or("default");
+                    let preview: String = e.prompt.chars().take(54).collect();
+                    out.push_str(&format!(
+                        "{branch_char} #{:<2} {icon} {:<9} [{}@{prof}] {} · {} tool(s) — {preview}\n",
+                        e.id,
+                        e.status,
+                        e.role,
+                        format_elapsed_compact(elapsed),
+                        e.tool_calls
+                    ));
+                }
+            }
+            return Ok(out);
+        }
+        if sub.eq_ignore_ascii_case("wait") {
+            let target_all = arg1.is_empty() || arg1.eq_ignore_ascii_case("all");
+            let target_id = if target_all {
+                None
+            } else {
+                Some(
+                    arg1.trim_start_matches('#')
+                        .parse::<usize>()
+                        .map_err(|_| Error::type_error("Use /agents wait [ID|all]."))?,
+                )
+            };
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            loop {
+                let still_running = {
+                    let guard = match self.bg_agents.lock() {
+                        Ok(g) => g,
+                        Err(p) => p.into_inner(),
+                    };
+                    match target_id {
+                        Some(id) => guard.iter().any(|e| e.id == id && e.status == "running"),
+                        None => guard.iter().any(|e| e.status == "running"),
+                    }
+                };
+                if !still_running || std::time::Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(120));
+            }
+            return self.handle_agents_command("tree");
         }
         if sub.eq_ignore_ascii_case("clean") {
             let mut guard = match self.bg_agents.lock() {
@@ -8406,6 +8885,24 @@ impl ShellSession {
                     Error::new("Error", format!("Background agent #{target_id} not found."))
                 })?
         };
+        if action.eq_ignore_ascii_case("diff") {
+            let target_s = entry.cwd.display().to_string();
+            let st = StdCommand::new("git")
+                .args(["-c", "safe.directory=*", "-C", &target_s, "status", "-sb"])
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                .unwrap_or_default();
+            let df = StdCommand::new("git")
+                .args(["-c", "safe.directory=*", "-C", &target_s, "diff", "--stat"])
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                .unwrap_or_default();
+            return Ok(format!(
+                "--- Agent #{} git workspace ({}) ---\n{st}{df}",
+                entry.id,
+                entry.cwd.display()
+            ));
+        }
         if action.eq_ignore_ascii_case("tail") {
             let n = rest.parse::<usize>().unwrap_or(30).clamp(1, 200);
             let start = entry.output_lines.len().saturating_sub(n);
@@ -14614,6 +15111,7 @@ impl ShellSession {
         let credentials = crate::delivery::native_invocation_credentials(&env_with_tools, &loaded)?;
         let mut transport =
             crate::llm::http::HttpTransport::new().map_err(|failure| *failure.error)?;
+        let _ = ensure_git_repo_initialized(root);
         let mut delivery_indicator = LiveActivityIndicator::start(
             self.live_output,
             self.verbosity,
@@ -15277,6 +15775,37 @@ pub fn ensure_repo_git_exclude(repo_root: &Path) -> Result<bool, Error> {
     Ok(true)
 }
 
+pub fn ensure_git_repo_initialized(repo_root: &Path) -> Result<bool, Error> {
+    if !repo_root.is_dir() || repo_root.join("rust").join("shell.rs").is_file() {
+        return Ok(false);
+    }
+    let mut initialized = false;
+    if !repo_root.join(".git").exists() {
+        let root_s = repo_root.display().to_string();
+        let init_main = StdCommand::new("git")
+            .args([
+                "-c",
+                "safe.directory=*",
+                "-C",
+                &root_s,
+                "init",
+                "-b",
+                "main",
+            ])
+            .output();
+        let ok = init_main.is_ok_and(|o| o.status.success())
+            || StdCommand::new("git")
+                .args(["-c", "safe.directory=*", "-C", &root_s, "init"])
+                .output()
+                .is_ok_and(|o| o.status.success());
+        if ok {
+            initialized = true;
+        }
+    }
+    let bootstrapped = bootstrap_greenfield_repo(repo_root)?;
+    Ok(initialized || bootstrapped)
+}
+
 pub fn bootstrap_greenfield_repo(repo_root: &Path) -> Result<bool, Error> {
     if !repo_root.join(".git").exists() || repo_root.join("rust").join("shell.rs").is_file() {
         return Ok(false);
@@ -15284,6 +15813,8 @@ pub fn bootstrap_greenfield_repo(repo_root: &Path) -> Result<bool, Error> {
     let _ = ensure_repo_git_exclude(repo_root);
     let has_head = StdCommand::new("git")
         .args([
+            "-c",
+            "safe.directory=*",
             "-C",
             &repo_root.display().to_string(),
             "rev-parse",
@@ -20695,11 +21226,20 @@ fn subcommand_popup_items(cmd: &str, fleet_items: &[(String, String)]) -> Vec<Po
                 "List active & recent background agents and worktrees",
             ),
             make(
+                "tree",
+                "Hierarchical view of sub-agents, roles, worktrees & fleet slots",
+            ),
+            make(
                 "inspect",
                 "Deep inspect agent #<ID> (status, model, output)",
             ),
             make("tail", "Tail the last N output lines of agent #<ID>"),
+            make(
+                "diff",
+                "Show git status & diffstat in agent #<ID>'s workspace",
+            ),
             make("steer", "Send live steering directive to agent #<ID>"),
+            make("wait", "Wait for agent #<ID> (or 'all') to complete"),
             make("cancel", "Cancel running background agent #<ID>"),
             make(
                 "attach",
@@ -20707,7 +21247,28 @@ fn subcommand_popup_items(cmd: &str, fleet_items: &[(String, String)]) -> Vec<Po
             ),
             make("clean", "Prune completed/failed background agent records"),
         ],
-        "/bg" | "/spawn" => vec![],
+        "/fleet" => vec![
+            make("status", "Live GPU table with tok/s & active worker slots"),
+            make("list", "List configured fleet profiles"),
+            make("use", "Switch active session model to fleet profile <ID>"),
+            make("assign", "Spawn sub-agent pinned to <PROFILE> <ASK>"),
+            make(
+                "balance",
+                "Preview optimal 1-to-N GPU assignment for Ask queue",
+            ),
+            make("discover", "Scan local/LAN endpoints for OpenAI models"),
+        ],
+        "/distribute" | "/fanout" | "/parallel" => vec![make(
+            "--queue",
+            "Fan out all queued Asks across healthy fleet GPUs in parallel",
+        )],
+        "/bg" | "/spawn" => vec![
+            make(
+                "--profile",
+                "Pin background sub-agent to fleet profile <ID>",
+            ),
+            make("--role", "Assign role (planner|coder|reviewer|research)"),
+        ],
         "/copy" => vec![make("code", "Copy only the last fenced code block")],
         "/export" => vec![
             make("md", "Export session transcript as Markdown"),
@@ -20864,6 +21425,35 @@ pub fn render_bottom_dock_and_popup(
     prev_popup_rows: usize,
     color: bool,
 ) -> (String, usize) {
+    render_bottom_dock_with_accent(
+        cols,
+        rows,
+        status_line,
+        prompt_plain,
+        input_text,
+        cursor_idx,
+        popup_items,
+        popup_sel,
+        prev_popup_rows,
+        color,
+        "label",
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_bottom_dock_with_accent(
+    cols: usize,
+    rows: usize,
+    status_line: &str,
+    prompt_plain: &str,
+    input_text: &str,
+    cursor_idx: usize,
+    popup_items: &[PopupItem],
+    popup_sel: usize,
+    prev_popup_rows: usize,
+    color: bool,
+    accent: &str,
+) -> (String, usize) {
     let w = cols.max(24);
     let h = rows.max(8);
     let dock_top = h.saturating_sub(3);
@@ -20960,24 +21550,30 @@ pub fn render_bottom_dock_and_popup(
     };
 
     let status_clipped = truncate_display_width(status_line, w.saturating_sub(2));
+    let status_color = match accent {
+        "red" => "red",
+        "warn" => "warn",
+        "green" => "green",
+        _ => "white",
+    };
     out.push_str(&format!(
         "\x1b[{dock_top};1H\x1b[2K{}",
-        ansi_paint(&rule, "label", color)
+        ansi_paint(&rule, accent, color)
     ));
     out.push_str(&format!(
         "\x1b[{};1H\x1b[2K{}{rendered_input}",
         dock_top + 1,
-        ansi_paint(prompt_plain, "label", color)
+        ansi_paint(prompt_plain, accent, color)
     ));
     out.push_str(&format!(
         "\x1b[{};1H\x1b[2K{}",
         dock_top + 2,
-        ansi_paint(&rule, "label", color)
+        ansi_paint(&rule, accent, color)
     ));
     out.push_str(&format!(
         "\x1b[{};1H\x1b[2K{}",
         dock_top + 3,
-        ansi_paint(&status_clipped, "white", color)
+        ansi_paint(&status_clipped, status_color, color)
     ));
     out.push_str(&format!("\x1b[{};{cursor_col}H\x1b[?25h", dock_top + 1));
     (out, cur_popup_rows)
@@ -21945,6 +22541,41 @@ pub fn route_live_run_line(
         });
     }
     if let Some(num_str) = trimmed
+        .strip_prefix("/queue drop ")
+        .or_else(|| trimmed.strip_prefix("/q drop "))
+        .or_else(|| trimmed.strip_prefix("/queue rm "))
+        .or_else(|| trimmed.strip_prefix("/q rm "))
+        .map(str::trim)
+    {
+        let Ok(pos) = num_str.trim_start_matches('#').parse::<usize>() else {
+            return Some("Use /q drop <1-based-index>.\n".to_owned());
+        };
+        let removed = match live_queue.lock() {
+            Ok(mut guard) => {
+                if pos == 0 || pos > guard.len() {
+                    None
+                } else {
+                    Some(guard.remove(pos - 1))
+                }
+            }
+            Err(poisoned) => {
+                let mut guard = poisoned.into_inner();
+                if pos == 0 || pos > guard.len() {
+                    None
+                } else {
+                    Some(guard.remove(pos - 1))
+                }
+            }
+        };
+        return Some(match removed {
+            Some(ask) => {
+                let preview: String = ask.chars().take(80).collect();
+                format!("[Queue] Dropped Ask #{pos}: {preview}\n")
+            }
+            None => format!("[Queue] No live-queued Ask at position #{pos}.\n"),
+        });
+    }
+    if let Some(num_str) = trimmed
         .strip_prefix("/queue next ")
         .or_else(|| trimmed.strip_prefix("/q next "))
         .map(str::trim)
@@ -22881,8 +23512,17 @@ pub async fn start_repl(
                     .unwrap_or("workspace");
                 let sess_s =
                     format_elapsed_compact(session.session_started_at.elapsed().as_secs_f64());
+                let state_pill = match session.last_turn_state.as_str() {
+                    "failed" => "✗ FAILED (/retry · /why)".to_owned(),
+                    "cancelled" => "⊘ CANCELLED (/retry)".to_owned(),
+                    "passed" => match session.last_turn_duration_s {
+                        Some(s) if s >= 0.1 => format!("✓ PASSED ({})", format_elapsed_compact(s)),
+                        _ => "✓ PASSED".to_owned(),
+                    },
+                    _ => "● READY".to_owned(),
+                };
                 let mut parts = vec![
-                    format!("idle │ {repo_label} │ {model} ({effort})"),
+                    format!("{state_pill} │ {repo_label} │ {model} ({effort})"),
                     format!("mode:{}", session.permission_mode),
                     format!("{ctx_used} / {ctx_max}"),
                     session.verbosity.as_str().to_owned(),
@@ -22920,10 +23560,22 @@ pub async fn start_repl(
                     parts.push(format!("S:{steer_n}"));
                 }
                 if !session.ask_queue.is_empty() {
-                    parts.push(format!("Q:{}", session.ask_queue.len()));
+                    if session.queue_paused {
+                        parts.push(format!("⏸ Q:{} PAUSED", session.ask_queue.len()));
+                    } else {
+                        parts.push(format!("Q:{}", session.ask_queue.len()));
+                    }
                 }
                 parts.push("/ commands · Tab".to_owned());
                 parts.join(" │ ")
+            };
+
+            let dock_accent = match session.last_turn_state.as_str() {
+                "failed" => "red",
+                "cancelled" => "warn",
+                "passed" => "green",
+                _ if session.queue_paused && !session.ask_queue.is_empty() => "warn",
+                _ => "label",
             };
 
             let pastes_dir = session.session_storage_root().join("pastes");
@@ -22961,7 +23613,7 @@ pub async fn start_repl(
             let status_line = build_status(&session, fleet_popup_items.len());
             let init_text = editor.text();
             let init_cursor = editor.cursor();
-            let (dock_seq, mut prev_popup_rows) = render_bottom_dock_and_popup(
+            let (dock_seq, mut prev_popup_rows) = render_bottom_dock_with_accent(
                 cols,
                 rows,
                 &status_line,
@@ -22972,6 +23624,7 @@ pub async fn start_repl(
                 0,
                 0,
                 color,
+                dock_accent,
             );
             let _ = stdout
                 .write_all(dock_seq.as_bytes())
@@ -23007,7 +23660,7 @@ pub async fn start_repl(
                                 )
                             };
                             let st = build_status(&session, fleet_popup_items.len());
-                            let (seq, pr) = render_bottom_dock_and_popup(
+                            let (seq, pr) = render_bottom_dock_with_accent(
                                 cols,
                                 rows,
                                 &st,
@@ -23018,6 +23671,7 @@ pub async fn start_repl(
                                 popup_sel,
                                 prev_popup_rows,
                                 color,
+                                dock_accent,
                             );
                             prev_popup_rows = pr;
                             let _ = stdout
@@ -23074,7 +23728,7 @@ pub async fn start_repl(
                                 popup_sel = 0;
                             }
                             let st = build_status(&session, fleet_popup_items.len());
-                            let (seq, pr) = render_bottom_dock_and_popup(
+                            let (seq, pr) = render_bottom_dock_with_accent(
                                 cols,
                                 rows,
                                 &st,
@@ -23085,6 +23739,7 @@ pub async fn start_repl(
                                 popup_sel,
                                 prev_popup_rows,
                                 color,
+                                dock_accent,
                             );
                             prev_popup_rows = pr;
                             let _ = stdout
@@ -23108,7 +23763,7 @@ pub async fn start_repl(
                                 };
                                 popup_sel = 0;
                                 let st = build_status(&session, fleet_popup_items.len());
-                                let (seq, pr) = render_bottom_dock_and_popup(
+                                let (seq, pr) = render_bottom_dock_with_accent(
                                     cols,
                                     rows,
                                     &st,
@@ -23119,6 +23774,7 @@ pub async fn start_repl(
                                     popup_sel,
                                     prev_popup_rows,
                                     color,
+                                    dock_accent,
                                 );
                                 prev_popup_rows = pr;
                                 let _ = stdout
@@ -23129,7 +23785,7 @@ pub async fn start_repl(
                                 popup_dismissed = false;
                                 popup_sel = 0;
                                 let st = build_status(&session, fleet_popup_items.len());
-                                let (seq, pr) = render_bottom_dock_and_popup(
+                                let (seq, pr) = render_bottom_dock_with_accent(
                                     cols,
                                     rows,
                                     &st,
@@ -23140,6 +23796,7 @@ pub async fn start_repl(
                                     0,
                                     prev_popup_rows,
                                     color,
+                                    dock_accent,
                                 );
                                 prev_popup_rows = pr;
                                 let _ = stdout
@@ -23162,7 +23819,7 @@ pub async fn start_repl(
                                     .write_all(format!("\x1b[3J\x1b[H\x1b[J{b}").as_bytes())
                                     .and_then(|()| stdout.flush());
                                 let st = build_status(&session, fleet_popup_items.len());
-                                let (seq, pr) = render_bottom_dock_and_popup(
+                                let (seq, pr) = render_bottom_dock_with_accent(
                                     cols,
                                     rows,
                                     &st,
@@ -23173,6 +23830,7 @@ pub async fn start_repl(
                                     0,
                                     0,
                                     color,
+                                    dock_accent,
                                 );
                                 prev_popup_rows = pr;
                                 let _ = stdout
@@ -23305,7 +23963,7 @@ pub async fn start_repl(
                                         )
                                     };
                                 let st = build_status(&session, fleet_popup_items.len());
-                                let (seq, pr) = render_bottom_dock_and_popup(
+                                let (seq, pr) = render_bottom_dock_with_accent(
                                     cols,
                                     rows,
                                     &st,
@@ -23316,6 +23974,7 @@ pub async fn start_repl(
                                     popup_sel,
                                     0,
                                     color,
+                                    dock_accent,
                                 );
                                 prev_popup_rows = pr;
                                 let _ = stdout
@@ -23339,7 +23998,7 @@ pub async fn start_repl(
                                         )
                                     };
                                 let st = build_status(&session, fleet_popup_items.len());
-                                let (seq, pr) = render_bottom_dock_and_popup(
+                                let (seq, pr) = render_bottom_dock_with_accent(
                                     cols,
                                     rows,
                                     &st,
@@ -23350,6 +24009,7 @@ pub async fn start_repl(
                                     popup_sel,
                                     prev_popup_rows,
                                     color,
+                                    dock_accent,
                                 );
                                 prev_popup_rows = pr;
                                 let _ = stdout
@@ -23414,8 +24074,10 @@ pub async fn start_repl(
                 session.cwd.clone(),
             )
         };
+        let turn_wall_started = std::time::Instant::now();
         let dispatch_result = session.dispatch_line(&trimmed_line).await;
         drop(_exec_guard);
+        let turn_wall_secs = turn_wall_started.elapsed().as_secs_f64();
         let live_added = match live_queue.lock() {
             Ok(mut guard) => guard.drain(..).collect::<Vec<_>>(),
             Err(poisoned) => poisoned.into_inner().drain(..).collect::<Vec<_>>(),
@@ -23437,6 +24099,11 @@ pub async fn start_repl(
         match dispatch_result {
             Ok(ShellAction::Continue(out)) => {
                 run_succeeded = true;
+                let cmd_trim = trimmed_line.trim();
+                if !cmd_trim.starts_with("/why") && !cmd_trim.starts_with("/err") {
+                    session.last_turn_state = "passed".to_owned();
+                    session.last_turn_duration_s = Some(turn_wall_secs);
+                }
                 if !out.is_empty() {
                     if session.tray_visible {
                         let _ = stdout.write_all(b"\r\x1b[2K");
@@ -23515,9 +24182,44 @@ pub async fn start_repl(
                     }
                     session.tray_visible = false;
                 }
-                let mut stderr = std::io::stderr();
-                let _ = stderr.write_all(format!("{}\n", err.message).as_bytes());
-                let _ = stderr.flush();
+                let is_cancel = err.name.eq_ignore_ascii_case("Cancelled")
+                    || err.message.to_ascii_lowercase().contains("cancelled");
+                session.last_turn_state = if is_cancel {
+                    "cancelled".to_owned()
+                } else {
+                    "failed".to_owned()
+                };
+                session.last_turn_duration_s = Some(turn_wall_secs);
+                session.last_error = Some((err.name, err.message.clone()));
+                if !trimmed_line.trim().starts_with("/retry")
+                    && !trimmed_line.trim().starts_with("/why")
+                {
+                    session.last_failed_prompt = Some(trimmed_line.clone());
+                }
+                session.record_turn_telemetry(TurnTelemetry {
+                    turn_no: 0,
+                    prompt: trimmed_line.clone(),
+                    model: session.active_model_label(),
+                    duration_ms: (turn_wall_secs * 1000.0) as u64,
+                    tool_calls: 0,
+                    prompt_tokens: 0,
+                    completion_tokens: 0,
+                    status: session.last_turn_state.clone(),
+                });
+                let panel = format_failure_panel(&err, Some(&trimmed_line), color);
+                let _ = stdout
+                    .write_all(panel.as_bytes())
+                    .and_then(|()| stdout.flush());
+                #[cfg(not(unix))]
+                {
+                    for line in panel.lines() {
+                        transcript_lines.push(line.to_owned());
+                    }
+                    if transcript_lines.len() > 240 {
+                        let drain = transcript_lines.len() - 240;
+                        transcript_lines.drain(0..drain);
+                    }
+                }
             }
         }
         if exited {
@@ -25686,6 +26388,63 @@ mod tests {
         let r_short_q_add =
             route_live_run_line("/q add check CI", &steer_box, &q_box).unwrap_or_default();
         assert!(r_short_q_add.contains("[Queued Ask #2"));
+
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn wave31_32_failure_ux_git_auto_init_queue_move_and_fleet_distribution_work()
+    -> Result<(), Error> {
+        let root = std::env::temp_dir().join(format!(
+            "roster-wave31-test-{}-{}",
+            std::process::id(),
+            files::nonce()?
+        ));
+        files::create_private_directories(&root)?;
+        let env = Value::object(vec![(
+            "ROSTER_MACHINE_HOME",
+            Value::string(&root.display().to_string()),
+        )]);
+        let mut session = ShellSession::new(&root, &root, &env, false)?;
+
+        let git_err = Error::new(
+            "NativeGitError",
+            "Approved Git operation failed: Child process exited with code 128",
+        );
+        let (cat, hints) = diagnose_error_recovery(&git_err);
+        assert!(cat.contains("Git"));
+        assert!(!hints.is_empty());
+        let panel = format_failure_panel(&git_err, Some("Convert backend to Rust"), false);
+        assert!(panel.contains("✗ FAILED") && panel.contains("/retry") && panel.contains("/why"));
+
+        let steer_box =
+            std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
+        let q_box = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let _ = route_live_run_line("/q first item", &steer_box, &q_box);
+        let _ = route_live_run_line("/q second item", &steer_box, &q_box);
+        let dropped = route_live_run_line("/q drop 1", &steer_box, &q_box).unwrap_or_default();
+        assert!(dropped.contains("Dropped Ask #1"));
+
+        let _ = session.dispatch_line("/queue clear").await?;
+        let _ = session.dispatch_line("/queue alpha").await?;
+        let _ = session.dispatch_line("/queue beta").await?;
+        let moved = session.dispatch_line("/queue move 2 1").await?;
+        assert!(
+            matches!(moved, ShellAction::Continue(ref s) if s.contains("Moved queued Ask 2 -> 1"))
+        );
+        assert_eq!(session.ask_queue.first().map(String::as_str), Some("beta"));
+
+        let tree_out = session.dispatch_line("/agents tree").await?;
+        assert!(
+            matches!(tree_out, ShellAction::Continue(ref s) if s.contains("Roster Orchestration Tree"))
+        );
+
+        let no_git_dir = root.join("fresh_proj");
+        fs::create_dir_all(&no_git_dir).map_err(|e| Error::new("Error", e.to_string()))?;
+        let did_init = ensure_git_repo_initialized(&no_git_dir)?;
+        assert!(did_init);
+        assert!(no_git_dir.join(".git").exists());
 
         let _ = fs::remove_dir_all(&root);
         Ok(())
