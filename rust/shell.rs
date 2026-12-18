@@ -5090,16 +5090,20 @@ impl ShellSession {
         let text = expanded_line.trim();
         if let Some(perm) = self.pending_permission.take() {
             let ans = text.to_lowercase();
-            if matches!(ans.as_str(), "y" | "yes" | "approve") {
-                let act = Box::pin(self.dispatch_line(&perm.command)).await?;
+            if matches!(ans.as_str(), "y" | "yes" | "approve" | "once" | "1") {
+                let prev_mode = self.permission_mode.clone();
+                self.permission_mode = "auto".to_owned();
+                let res = Box::pin(self.dispatch_line(&perm.command)).await;
+                self.permission_mode = prev_mode;
+                let act = res?;
                 return match act {
                     ShellAction::Continue(out) => Ok(ShellAction::Continue(format!(
-                        "Permission approved for: {}\n{out}",
+                        "Permission approved (once) for: {}\n{out}",
                         perm.description
                     ))),
                     other => Ok(other),
                 };
-            } else if matches!(ans.as_str(), "always" | "all") {
+            } else if matches!(ans.as_str(), "a" | "always" | "all" | "2") {
                 self.permission_mode = "auto".to_owned();
                 let act = Box::pin(self.dispatch_line(&perm.command)).await?;
                 return match act {
@@ -5111,7 +5115,7 @@ impl ShellSession {
                 };
             }
             return Ok(ShellAction::Continue(format!(
-                "Cancelled sensitive action: {}\n",
+                "Denied permission for: {}\n",
                 perm.description
             )));
         }
@@ -5221,13 +5225,16 @@ impl ShellSession {
             .is_ok_and(|re| re.is_match(cmd_trimmed));
             let has_yes = cmd_trimmed.ends_with(" --yes");
             let effective_cmd = cmd_trimmed.strip_suffix(" --yes").unwrap_or(cmd_trimmed);
-            if is_destructive && self.permission_mode == "prompt" && !has_yes {
+            if is_destructive
+                && (self.permission_mode == "prompt" || self.permission_mode == "ask")
+                && !has_yes
+            {
                 self.pending_permission = Some(PendingPermission {
                     description: format!("Execute destructive shell command `!{effective_cmd}`"),
                     command: format!("!{effective_cmd} --yes"),
                 });
                 return Ok(ShellAction::Continue(format!(
-                    "[Permission Required] Destructive shell command `!{effective_cmd}` in {}. Approve? (y/n/always):\n",
+                    "⚠ [Permission Required] Execute destructive shell command `!{effective_cmd}` in {}.\n  Approve? [y] once · [a] always (session) · [n] deny:\n",
                     self.cwd.display()
                 )));
             }
@@ -9437,6 +9444,24 @@ impl ShellSession {
             .active_repo_root
             .clone()
             .unwrap_or_else(|| self.cwd.clone());
+        if matches!(self.permission_mode.as_str(), "ask" | "prompt") {
+            let cmd = if raw_args.trim().is_empty() {
+                "/test".to_owned()
+            } else {
+                format!("/test {}", raw_args.trim())
+            };
+            let desc = format!(
+                "Run repository verification tests (`{cmd}`) in {}",
+                run_dir.display()
+            );
+            self.pending_permission = Some(PendingPermission {
+                description: desc.clone(),
+                command: cmd,
+            });
+            return Ok(format!(
+                "⚠ [Permission Required] {desc}\n  Approve? [y] once · [a] always (session) · [n] deny:\n"
+            ));
+        }
         let filter = raw_args.trim();
         let cmd_str = if run_dir.join("Cargo.toml").is_file() {
             if filter.is_empty() {
@@ -16193,6 +16218,27 @@ impl ShellSession {
     }
 
     async fn execute_local_ask_delivery_in_root(&mut self, root: &Path) -> Result<String, Error> {
+        if matches!(self.permission_mode.as_str(), "ask" | "prompt") {
+            let root = self.resolve_target_repo_root(self.last_ask_text.as_deref().unwrap_or(""));
+            let desc = if !root.join(".git").exists() {
+                format!(
+                    "Initialize Git repository (`git init`) and run local multi-seat delivery in {}",
+                    root.display()
+                )
+            } else {
+                format!(
+                    "Create managed worktree/branch and run local multi-seat delivery in {}",
+                    root.display()
+                )
+            };
+            self.pending_permission = Some(PendingPermission {
+                description: desc.clone(),
+                command: "/run".to_owned(),
+            });
+            return Ok(format!(
+                "⚠ [Permission Required] {desc}\n  Approve? [y] once · [a] always (session) · [n] deny:\n"
+            ));
+        }
         let Some(ask_file) = self.last_ask_file.clone() else {
             return Err(Error::new(
                 "Error",
@@ -24710,14 +24756,20 @@ pub async fn start_repl(
                     .unwrap_or("workspace");
                 let sess_s =
                     format_elapsed_compact(session.session_started_at.elapsed().as_secs_f64());
-                let state_pill = match session.last_turn_state.as_str() {
-                    "failed" => "✗ FAILED (/retry · /why)".to_owned(),
-                    "cancelled" => "⊘ CANCELLED (/retry)".to_owned(),
-                    "passed" => match session.last_turn_duration_s {
-                        Some(s) if s >= 0.1 => format!("✓ PASSED ({})", format_elapsed_compact(s)),
-                        _ => "✓ PASSED".to_owned(),
-                    },
-                    _ => "● READY".to_owned(),
+                let state_pill = if session.pending_permission.is_some() {
+                    "⚠ APPROVAL NEEDED [y/a/n]".to_owned()
+                } else {
+                    match session.last_turn_state.as_str() {
+                        "failed" => "✗ FAILED (/retry · /why)".to_owned(),
+                        "cancelled" => "⊘ CANCELLED (/retry)".to_owned(),
+                        "passed" => match session.last_turn_duration_s {
+                            Some(s) if s >= 0.1 => {
+                                format!("✓ PASSED ({})", format_elapsed_compact(s))
+                            }
+                            _ => "✓ PASSED".to_owned(),
+                        },
+                        _ => "● READY".to_owned(),
+                    }
                 };
                 let mut parts = vec![format!("{state_pill} │ {repo_label} │ {model} ({effort})")];
                 let (bg_running, bg_done) = match session.bg_agents.lock() {
@@ -24772,12 +24824,16 @@ pub async fn start_repl(
                 parts.join(" │ ")
             };
 
-            let dock_accent = match session.last_turn_state.as_str() {
-                "failed" => "red",
-                "cancelled" => "warn",
-                "passed" => "green",
-                _ if session.queue_paused && !session.ask_queue.is_empty() => "warn",
-                _ => "label",
+            let dock_accent = if session.pending_permission.is_some() {
+                "warn"
+            } else {
+                match session.last_turn_state.as_str() {
+                    "failed" => "red",
+                    "cancelled" => "warn",
+                    "passed" => "green",
+                    _ if session.queue_paused && !session.ask_queue.is_empty() => "warn",
+                    _ => "label",
+                }
             };
 
             let pastes_dir = session.session_storage_root().join("pastes");
@@ -24810,6 +24866,8 @@ pub async fn start_repl(
             let mut last_empty_esc: Option<std::time::Instant> = None;
             let prompt_plain = if session.pending_secret.is_some() {
                 "Secret: "
+            } else if session.pending_permission.is_some() {
+                "Approve [y/a/n]> "
             } else if session.shell_mode {
                 "shell!> "
             } else {
@@ -28034,6 +28092,18 @@ mod tests {
         let _ = paste_ed.feed_bytes(&mut pbuf, b"\x1b[200~partial paste");
         let cancel_step = paste_ed.feed_bytes(&mut pbuf, b"\x03");
         assert_eq!(cancel_step, EditorStep::CancelLine);
+
+        session.permission_mode = "ask".to_owned();
+        let perm_req = session.dispatch_line("/test").await?;
+        assert!(
+            matches!(perm_req, ShellAction::Continue(ref s) if s.contains("[Permission Required]"))
+        );
+        assert!(session.pending_permission.is_some());
+        let perm_deny = session.dispatch_line("n").await?;
+        assert!(
+            matches!(perm_deny, ShellAction::Continue(ref s) if s.contains("Denied permission"))
+        );
+        assert!(session.pending_permission.is_none());
 
         let _ = fs::remove_dir_all(&root);
         Ok(())

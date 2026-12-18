@@ -234,8 +234,33 @@ pub fn append(
     let mut handle = options
         .open(file)
         .map_err(|error| secure::io_error("Open planner memory", file, error))?;
-    fs4::fs_std::FileExt::try_lock_exclusive(&handle)
-        .map_err(|error| secure::io_error("Lock planner memory", file, error))?;
+    let _fallback_mem_lock = match fs4::fs_std::FileExt::try_lock_exclusive(&handle) {
+        Ok(_) => None,
+        Err(error) if cfg!(windows) && matches!(error.raw_os_error(), Some(1) | Some(50)) => {
+            use sha2::{Digest, Sha256};
+            let mut hasher = Sha256::new();
+            hasher.update(file.to_string_lossy().as_bytes());
+            let hex: String = hasher
+                .finalize()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            let dir = std::env::temp_dir().join("roster-unc-locks");
+            let _ = fs::create_dir_all(&dir);
+            let lp = dir.join(format!("mem-{hex}.lock"));
+            let lf = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&lp)
+                .map_err(|e| secure::io_error("Open fallback planner memory lock", &lp, e))?;
+            fs4::fs_std::FileExt::try_lock_exclusive(&lf)
+                .map_err(|e| secure::io_error("Lock fallback planner memory", &lp, e))?;
+            Some(lf)
+        }
+        Err(error) => return Err(secure::io_error("Lock planner memory", file, error)),
+    };
     let information = paths::handle_information(&handle)?;
     if information.links != 1 || paths::file_information(file)?.identity != information.identity {
         return Err(secure::path_error(
@@ -274,6 +299,11 @@ pub fn append(
             "changed during planner memory append",
         ));
     }
-    fs4::fs_std::FileExt::unlock(&handle)
-        .map_err(|error| secure::io_error("Unlock planner memory", file, error))
+    if let Some(ref fallback) = _fallback_mem_lock {
+        fs4::fs_std::FileExt::unlock(fallback)
+            .map_err(|error| secure::io_error("Unlock fallback planner memory", file, error))
+    } else {
+        fs4::fs_std::FileExt::unlock(&handle)
+            .map_err(|error| secure::io_error("Unlock planner memory", file, error))
+    }
 }

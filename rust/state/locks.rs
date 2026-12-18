@@ -153,8 +153,38 @@ fn prepare_record(options: &Options) -> Result<PreparedRecord, Error> {
 
 pub struct Gate {
     file: File,
+    lock_file: Option<File>,
     path: PathBuf,
     identity: FileIdentity,
+}
+
+#[cfg(windows)]
+fn is_lock_unsupported(error: &std::io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(1) | Some(50))
+}
+
+#[cfg(not(windows))]
+fn is_lock_unsupported(_error: &std::io::Error) -> bool {
+    false
+}
+
+fn open_fallback_local_lock(path: &Path) -> Result<File, Error> {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(path.to_string_lossy().as_bytes());
+    let hex: String = hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let dir = std::env::temp_dir().join("roster-unc-locks");
+    fs::create_dir_all(&dir)
+        .map_err(|error| secure::io_error("Create fallback lock dir", &dir, error))?;
+    let local_path = dir.join(format!("{hex}.lock"));
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true).write(true).create(true).truncate(false);
+    opts.open(&local_path)
+        .map_err(|error| secure::io_error("Open fallback lock guard", &local_path, error))
 }
 
 impl Gate {
@@ -191,13 +221,23 @@ impl Gate {
                 "is not a regular single-link lock guard",
             ));
         }
-        if !FileExt::try_lock_exclusive(&file)
-            .map_err(|error| secure::io_error("Lock state guard", &path, error))?
-        {
-            return Ok(None);
-        }
+        let lock_file = match FileExt::try_lock_exclusive(&file) {
+            Ok(true) => None,
+            Ok(false) => return Ok(None),
+            Err(error) if is_lock_unsupported(&error) => {
+                let fallback = open_fallback_local_lock(&path)?;
+                if !FileExt::try_lock_exclusive(&fallback)
+                    .map_err(|e| secure::io_error("Lock fallback state guard", &path, e))?
+                {
+                    return Ok(None);
+                }
+                Some(fallback)
+            }
+            Err(error) => return Err(secure::io_error("Lock state guard", &path, error)),
+        };
         let guard = Self {
             file,
+            lock_file,
             path,
             identity: information.identity,
         };
@@ -215,8 +255,13 @@ impl Gate {
 
     pub fn finish(self) -> Result<(), Error> {
         self.check()?;
-        FileExt::unlock(&self.file)
-            .map_err(|error| secure::io_error("Unlock state guard", &self.path, error))
+        if let Some(ref fallback) = self.lock_file {
+            FileExt::unlock(fallback)
+                .map_err(|error| secure::io_error("Unlock fallback state guard", &self.path, error))
+        } else {
+            FileExt::unlock(&self.file)
+                .map_err(|error| secure::io_error("Unlock state guard", &self.path, error))
+        }
     }
 }
 
