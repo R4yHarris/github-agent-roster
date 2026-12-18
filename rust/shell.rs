@@ -15285,6 +15285,7 @@ impl ShellSession {
                 ask_file.parent().unwrap_or(&ask_file).display()
             ));
         };
+        let _ = ensure_git_repo_initialized(root);
         if !root.join(".git").exists() {
             let _ = domain::put(&mut self.display, "state", Value::string("passed"));
             return Ok(format!(
@@ -15300,7 +15301,6 @@ impl ShellSession {
         let credentials = crate::delivery::native_invocation_credentials(&env_with_tools, &loaded)?;
         let mut transport =
             crate::llm::http::HttpTransport::new().map_err(|failure| *failure.error)?;
-        let _ = ensure_git_repo_initialized(root);
         let mut delivery_indicator = LiveActivityIndicator::start(
             self.live_output,
             self.verbosity,
