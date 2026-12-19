@@ -960,11 +960,20 @@ pub fn commands() -> &'static [CommandPage] {
         CommandPage {
             name: "why",
             group: "Session",
-            usage: "/why",
-            description: "Inspect the root cause, error code, failed prompt, and concrete recovery steps for the most recent error.",
+            usage: "/why [INCIDENT_ID]",
+            description: "Inspect the root cause, category, failed prompt, and concrete recovery steps for the latest error or incident #N.",
             example: "/why",
             flags: &[],
             aliases: &["last-error", "err"],
+        },
+        CommandPage {
+            name: "incidents",
+            group: "Session",
+            usage: "/incidents [list|N|clear]",
+            description: "Inspect the bounded session incident ledger (Auth, Git, RateLimit, Timeout, LLM, Policy, Tool) with one-command recovery recipes.",
+            example: "/incidents",
+            flags: &[],
+            aliases: &["warnings", "errors", "failures"],
         },
         CommandPage {
             name: "bg",
@@ -1339,9 +1348,87 @@ pub struct BackgroundAgentEntry {
     pub tool_calls: usize,
     pub steering_inbox: crate::seats::coder::SteeringInbox,
     pub cancel: crate::cancel::CancellationSource,
+    pub depends_on: Option<usize>,
+}
+
+#[derive(Clone)]
+pub struct IncidentRecord {
+    pub id: usize,
+    pub timestamp: String,
+    pub category: &'static str,
+    pub phase: String,
+    pub error_name: String,
+    pub message: String,
+    pub prompt: String,
+    pub recovery_hint: String,
+    pub retried: bool,
 }
 
 pub type BackgroundAgentRegistry = std::sync::Arc<std::sync::Mutex<Vec<BackgroundAgentEntry>>>;
+
+pub fn classify_error_category(err: &Error) -> &'static str {
+    let msg = err.message.to_ascii_lowercase();
+    let name = err.name.to_ascii_lowercase();
+    if msg.contains("401")
+        || msg.contains("403")
+        || msg.contains("unauthorized")
+        || msg.contains("api key")
+        || msg.contains("token") && msg.contains("auth")
+    {
+        "Auth"
+    } else if msg.contains("429") || msg.contains("rate limit") || msg.contains("quota") {
+        "RateLimit"
+    } else if msg.contains("code 128")
+        || msg.contains("approved git operation failed")
+        || msg.contains("dubious ownership")
+        || msg.contains("not a git repository")
+        || msg.contains("worktree")
+    {
+        "Git"
+    } else if name.contains("cancel") || msg.contains("cancelled") || msg.contains("canceled") {
+        "Cancelled"
+    } else if msg.contains("timeout") || msg.contains("timed out") {
+        "Timeout"
+    } else if msg.contains("connection refused")
+        || msg.contains("503")
+        || msg.contains("502")
+        || msg.contains("endpoint")
+        || msg.contains("context")
+        || msg.contains("too long")
+    {
+        "LLM"
+    } else if msg.contains("permission") || msg.contains("denied") || msg.contains("blocked by") {
+        "Policy"
+    } else if msg.contains("sandbox") || msg.contains("lock") {
+        "Sandbox"
+    } else if name.contains("typeerror") || msg.contains("use /") {
+        "Validation"
+    } else {
+        "Tool"
+    }
+}
+
+pub fn format_phase_pipeline(cur_state: &str) -> &'static str {
+    let lower = cur_state.to_ascii_lowercase();
+    if lower.contains("verify")
+        || lower.contains("review")
+        || lower.contains("test")
+        || lower.contains("check")
+        || lower.contains("deliver")
+    {
+        "✓ PLAN › ✓ RUN › ● VERIFY"
+    } else if lower.contains("tool")
+        || lower.contains("run")
+        || lower.contains("cod")
+        || lower.contains("exec")
+        || lower.contains("edit")
+        || lower.contains("read")
+    {
+        "✓ PLAN › ● RUN › ○ VERIFY"
+    } else {
+        "● PLAN › ○ RUN › ○ VERIFY"
+    }
+}
 
 pub fn diagnose_error_recovery(err: &Error) -> (&'static str, Vec<&'static str>) {
     let msg = err.message.to_ascii_lowercase();
@@ -1419,19 +1506,48 @@ pub fn is_substantive_engineering_ask(text: &str) -> bool {
     .is_ok_and(|re| re.is_match(trimmed))
 }
 
+pub fn strip_queue_priority_tag(item: &str) -> &str {
+    let trimmed = item.trim();
+    trimmed
+        .strip_prefix("[HIGH] ")
+        .or_else(|| trimmed.strip_prefix("[LOW] "))
+        .or_else(|| trimmed.strip_prefix("[NORMAL] "))
+        .unwrap_or(trimmed)
+}
+
+pub fn queue_priority_rank(item: &str) -> u8 {
+    let trimmed = item.trim();
+    if trimmed.starts_with("[HIGH] ") {
+        0
+    } else if trimmed.starts_with("[LOW] ") {
+        2
+    } else {
+        1
+    }
+}
+
+pub fn sort_ask_queue_by_priority(queue: &mut [String]) {
+    queue.sort_by_key(|item| queue_priority_rank(item));
+}
+
 pub fn output_indicates_failure_or_unverified(out: &str) -> bool {
     out.contains("✗ Delivery UNVERIFIED")
         || out.contains("Mode: unverified")
         || out.contains("✗ FAILED")
 }
 
+pub fn output_indicates_partial_success(out: &str) -> bool {
+    out.contains("◐ PARTIAL") || out.contains("Partial success:")
+}
+
 pub fn format_failure_panel(err: &Error, prompt: Option<&str>, color: bool) -> String {
     let (category, hints) = diagnose_error_recovery(err);
+    let tax = classify_error_category(err);
     let code_tag = err.code.map(|c| format!(" [{c}]")).unwrap_or_default();
     let mut out = String::new();
     out.push('\n');
     out.push_str(&ansi_paint(
-        &format!("✗ FAILED · {category} ({}{code_tag})", err.name),
+        &format!("✗ FAILED [{tax}] · {category} ({}{code_tag})", err.name),
         "red",
         color,
     ));
@@ -1444,7 +1560,9 @@ pub fn format_failure_panel(err: &Error, prompt: Option<&str>, color: bool) -> S
     for hint in hints {
         out.push_str(&format!("  → {hint}\n"));
     }
-    out.push_str("  Quick actions: /retry (replay) · /why (RCA) · /doctor (check env)\n");
+    out.push_str(
+        "  Recovery: /retry · /retry --model <M> · /retry --with \"<hint>\" · /why · /incidents · /doctor\n",
+    );
     out
 }
 
@@ -1799,6 +1917,54 @@ pub fn format_spinner_clear_seq(prev_written_chars: usize, cur_cols: usize) -> S
     }
 }
 
+pub fn format_spinner_line_with_idle(
+    frame: &str,
+    cur_state: &str,
+    turn_and_sess: (&str, &str),
+    model: &str,
+    cols: usize,
+    color: bool,
+    idle_secs: u64,
+) -> (String, usize) {
+    let (turn_s, sess_s) = turn_and_sess;
+    let clean_state = cur_state
+        .replace(&format!(" ({model})"), "")
+        .replace(&format!(" with {model}"), "");
+    let pipeline = format_phase_pipeline(&clean_state);
+    let stall_tag = if idle_secs >= 25 {
+        format!(" · ⏳ waiting {idle_secs}s (Ctrl+C)")
+    } else {
+        String::new()
+    };
+    let plain = if cols >= 106 {
+        format!(
+            "{frame} {pipeline} │ {clean_state} · {turn_s} ({sess_s}){stall_tag} · {model} · /steer | /q"
+        )
+    } else if cols >= 78 {
+        format!("{frame} [{clean_state}] · {turn_s} ({sess_s}){stall_tag} · {model} · /steer | /q")
+    } else {
+        format!("{frame} [{clean_state}] · {turn_s}{stall_tag} · /steer")
+    };
+    let max_chars = cols.saturating_sub(2).clamp(16, 132);
+    let clipped = truncate_display_width(&plain, max_chars);
+    let vis_len = display_str_width(&clipped);
+    let rendered = if color {
+        let accent = if idle_secs >= 25 {
+            "\x1b[33m"
+        } else {
+            "\x1b[36m"
+        };
+        if let Some(rest) = clipped.strip_prefix(frame) {
+            format!("{accent}{frame}\x1b[0m{rest}")
+        } else {
+            clipped
+        }
+    } else {
+        clipped
+    };
+    (rendered, vis_len)
+}
+
 pub fn format_spinner_line(
     frame: &str,
     cur_state: &str,
@@ -1812,13 +1978,13 @@ pub fn format_spinner_line(
         .replace(&format!(" ({model})"), "")
         .replace(&format!(" with {model}"), "");
     let plain = if cols >= 78 {
-        format!("{frame} [{clean_state}] · {turn_s} ({sess_s}) · {model} · /steer | /queue")
+        format!("{frame} [{clean_state}] · {turn_s} ({sess_s}) · {model} · /steer | /q")
     } else {
         format!("{frame} [{clean_state}] · {turn_s} · /steer")
     };
-    let max_chars = cols.saturating_sub(2).clamp(16, 92);
-    let clipped: String = plain.chars().take(max_chars).collect();
-    let vis_len = clipped.chars().count();
+    let max_chars = cols.saturating_sub(2).clamp(16, 78);
+    let clipped = truncate_display_width(&plain, max_chars);
+    let vis_len = display_str_width(&clipped);
     let rendered = if color {
         if let Some(rest) = clipped.strip_prefix(frame) {
             format!("\x1b[36m{frame}\x1b[0m{rest}")
@@ -1840,6 +2006,7 @@ struct LiveActivityIndicator {
     turn_started: std::time::Instant,
     session_started: std::time::Instant,
     state: std::sync::Arc<std::sync::Mutex<String>>,
+    last_event_at: std::sync::Arc<std::sync::Mutex<std::time::Instant>>,
     prev_len: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
@@ -1857,10 +2024,12 @@ impl LiveActivityIndicator {
     ) -> Self {
         let turn_started = std::time::Instant::now();
         let state = std::sync::Arc::new(std::sync::Mutex::new(initial_state.to_owned()));
+        let last_event_at = std::sync::Arc::new(std::sync::Mutex::new(turn_started));
         let prev_len = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let handle = if live_output && verbosity != Verbosity::Quiet {
             let st_c = std::sync::Arc::clone(&state);
+            let ev_c = std::sync::Arc::clone(&last_event_at);
             let prev_c = std::sync::Arc::clone(&prev_len);
             let stop_c = std::sync::Arc::clone(&stop);
             let model_c = model.clone();
@@ -1878,11 +2047,21 @@ impl LiveActivityIndicator {
                         Ok(g) => g.clone(),
                         Err(p) => p.into_inner().clone(),
                     };
+                    let idle_secs = match ev_c.lock() {
+                        Ok(g) => g.elapsed().as_secs(),
+                        Err(p) => p.into_inner().elapsed().as_secs(),
+                    };
                     let turn_s = format_elapsed_compact(turn_started.elapsed().as_secs_f64());
                     let sess_s = format_elapsed_compact(session_started.elapsed().as_secs_f64());
                     let cols = terminal_columns();
-                    let (rendered, vis_len) = format_spinner_line(
-                        frame, &cur_state, &turn_s, &sess_s, &model_c, cols, color,
+                    let (rendered, vis_len) = format_spinner_line_with_idle(
+                        frame,
+                        &cur_state,
+                        (&turn_s, &sess_s),
+                        &model_c,
+                        cols,
+                        color,
+                        idle_secs,
                     );
                     {
                         let _guard = stdout_draw_lock().lock();
@@ -1919,6 +2098,7 @@ impl LiveActivityIndicator {
             turn_started,
             session_started,
             state,
+            last_event_at,
             prev_len,
             stop,
             handle,
@@ -1930,9 +2110,17 @@ impl LiveActivityIndicator {
             Ok(mut g) => *g = next_state.to_owned(),
             Err(p) => *p.into_inner() = next_state.to_owned(),
         }
+        match self.last_event_at.lock() {
+            Ok(mut g) => *g = std::time::Instant::now(),
+            Err(p) => *p.into_inner() = std::time::Instant::now(),
+        }
     }
 
     fn log_event(&self, min_level: Verbosity, tag: &str, detail: &str) {
+        match self.last_event_at.lock() {
+            Ok(mut g) => *g = std::time::Instant::now(),
+            Err(p) => *p.into_inner() = std::time::Instant::now(),
+        }
         if !self.live_output || self.verbosity < min_level {
             return;
         }
@@ -4526,6 +4714,9 @@ pub struct ShellSession {
     pub session_title: Option<String>,
     pub allow_rules: Vec<String>,
     pub deny_rules: Vec<String>,
+    pub incidents: Vec<IncidentRecord>,
+    pub fleet_routes: std::collections::BTreeMap<String, String>,
+    pub fleet_failures: std::collections::BTreeMap<String, usize>,
 }
 
 impl ShellSession {
@@ -4748,6 +4939,9 @@ impl ShellSession {
             session_title: None,
             allow_rules: Vec::new(),
             deny_rules: Vec::new(),
+            incidents: Vec::new(),
+            fleet_routes: std::collections::BTreeMap::new(),
+            fleet_failures: std::collections::BTreeMap::new(),
         };
         session.load_ui_prefs();
         Ok(session)
@@ -6097,7 +6291,10 @@ impl ShellSession {
             "distribute" => Ok(ShellAction::Continue(
                 self.handle_distribute_command(raw_args)?,
             )),
-            "why" => Ok(ShellAction::Continue(self.handle_why_command())),
+            "why" => Ok(ShellAction::Continue(self.handle_why_command(raw_args))),
+            "incidents" => Ok(ShellAction::Continue(
+                self.handle_incidents_command(raw_args),
+            )),
             "cost" => Ok(ShellAction::Continue(self.handle_cost_command())),
             "pin" => Ok(ShellAction::Continue(self.handle_pin_command(raw_args)?)),
             "unpin" => Ok(ShellAction::Continue(self.handle_unpin_command(raw_args)?)),
@@ -6409,6 +6606,18 @@ impl ShellSession {
                 let root = self.current_root();
                 if sub == "status" {
                     return Ok(ShellAction::Continue(self.handle_fleet_status_command()?));
+                }
+                if sub == "health" {
+                    return Ok(ShellAction::Continue(self.handle_fleet_health_command()?));
+                }
+                if sub == "board" {
+                    return Ok(ShellAction::Continue(self.handle_fleet_board_command()?));
+                }
+                if sub == "route" {
+                    let rest = raw_args.trim().strip_prefix("route").unwrap_or("").trim();
+                    return Ok(ShellAction::Continue(
+                        self.handle_fleet_route_command(rest)?,
+                    ));
                 }
                 if sub == "balance" {
                     return Ok(ShellAction::Continue(self.handle_fleet_balance_command()?));
@@ -6902,16 +7111,108 @@ impl ShellSession {
                         self.ask_queue.len()
                     )));
                 }
+                if raw_args == "step" {
+                    if self.ask_queue.is_empty() {
+                        return Ok(ShellAction::Continue("No Asks queued.\n".to_owned()));
+                    }
+                    let next = self.ask_queue.remove(0);
+                    let _ = self.save_queue();
+                    self.queue_paused = true;
+                    let clean_ask = strip_queue_priority_tag(&next);
+                    let out = self.run_ask_text(clean_ask).await?;
+                    return Ok(ShellAction::Continue(format!(
+                        "[Queue step] Executed 1 Ask ({} remaining, queue kept paused): {next}\n{out}",
+                        self.ask_queue.len()
+                    )));
+                }
                 if raw_args == "run" {
                     if self.ask_queue.is_empty() {
                         return Ok(ShellAction::Continue("No Asks queued.\n".to_owned()));
                     }
                     let next = self.ask_queue.remove(0);
                     let _ = self.save_queue();
-                    let out = self.run_ask_text(&next).await?;
+                    let clean_ask = strip_queue_priority_tag(&next);
+                    let out = self.run_ask_text(clean_ask).await?;
                     return Ok(ShellAction::Continue(format!(
                         "Starting queued Ask: {next}\n{out}"
                     )));
+                }
+                if raw_args == "run-all" || raw_args.starts_with("run-all ") {
+                    if self.ask_queue.is_empty() {
+                        return Ok(ShellAction::Continue("No Asks queued.\n".to_owned()));
+                    }
+                    let max_par = raw_args
+                        .split_whitespace()
+                        .skip_while(|t| *t != "--parallel")
+                        .nth(1)
+                        .and_then(|n| n.parse::<usize>().ok())
+                        .unwrap_or(4)
+                        .clamp(1, 8);
+                    let count = self.ask_queue.len().min(max_par);
+                    let batch: Vec<String> = self.ask_queue.drain(0..count).collect();
+                    let _ = self.save_queue();
+                    let mut out = format!(
+                        "⚡ Launching {} queued Ask(s) in parallel (cap {max_par}, {} still queued):\n",
+                        batch.len(),
+                        self.ask_queue.len()
+                    );
+                    for (i, item) in batch.iter().enumerate() {
+                        let clean_ask = strip_queue_priority_tag(item);
+                        let spawned =
+                            self.spawn_bg_agent_with_options(clean_ask, None, "worker")?;
+                        let first = spawned.lines().next().unwrap_or(&spawned);
+                        out.push_str(&format!("  [{}/{}] {first}\n", i + 1, batch.len()));
+                    }
+                    out.push_str("Monitor live: /agents top · Wait all: /agents wait all\n");
+                    return Ok(ShellAction::Continue(out));
+                }
+                if let Some(prio_args) = raw_args.strip_prefix("priority ").map(str::trim) {
+                    let mut sp = prio_args.split_whitespace();
+                    let idx_opt = sp
+                        .next()
+                        .and_then(|s| s.trim_start_matches('#').parse::<usize>().ok());
+                    let tier_opt = sp.next().map(str::to_ascii_lowercase);
+                    if let (Some(idx), Some(tier)) = (idx_opt, tier_opt)
+                        && idx >= 1
+                        && idx <= self.ask_queue.len()
+                        && matches!(tier.as_str(), "high" | "normal" | "low")
+                    {
+                        let base = strip_queue_priority_tag(&self.ask_queue[idx - 1]).to_owned();
+                        let tagged = match tier.as_str() {
+                            "high" => format!("[HIGH] {base}"),
+                            "low" => format!("[LOW] {base}"),
+                            _ => base,
+                        };
+                        self.ask_queue[idx - 1] = tagged.clone();
+                        sort_ask_queue_by_priority(&mut self.ask_queue);
+                        let _ = self.save_queue();
+                        return Ok(ShellAction::Continue(format!(
+                            "Set queued Ask #{idx} priority -> {tier}: {tagged}\n"
+                        )));
+                    }
+                    return Err(Error::type_error(
+                        "Use /queue priority <N> <high|normal|low>.",
+                    ));
+                }
+                if let Some(num_str) = raw_args
+                    .strip_prefix("promote ")
+                    .or_else(|| raw_args.strip_prefix("next "))
+                    .map(str::trim)
+                {
+                    if let Ok(idx) = num_str.trim_start_matches('#').parse::<usize>()
+                        && idx >= 1
+                        && idx <= self.ask_queue.len()
+                    {
+                        let item = self.ask_queue.remove(idx - 1);
+                        self.ask_queue.insert(0, item.clone());
+                        let _ = self.save_queue();
+                        return Ok(ShellAction::Continue(format!(
+                            "Promoted queued Ask {idx} -> 1: {item}\n"
+                        )));
+                    }
+                    return Err(Error::type_error(
+                        "Use /queue promote <N> with a valid queue position. Use /queue list.",
+                    ));
                 }
                 if let Some(move_args) = raw_args.strip_prefix("move ").map(str::trim) {
                     let mut nums = move_args.split_whitespace();
@@ -8002,22 +8303,132 @@ impl ShellSession {
             }
             "run" | "review" | "retry" => {
                 if command == "retry" {
-                    if !raw_args.is_empty() {
-                        return Err(Error::type_error("Use /retry."));
+                    let mut rest = raw_args.trim();
+                    let mut incident_id: Option<usize> = None;
+                    let mut model_override: Option<String> = None;
+                    let mut hint_override: Option<String> = None;
+                    while !rest.is_empty() {
+                        if let Some(after) = rest.strip_prefix("--model ") {
+                            let mut sp = after.trim_start().splitn(2, char::is_whitespace);
+                            let val = sp.next().unwrap_or("").trim();
+                            if val.is_empty() {
+                                return Err(Error::type_error(
+                                    "Use /retry [#N] [--model MODEL_OR_PROFILE] [--with HINT].",
+                                ));
+                            }
+                            model_override = Some(val.to_owned());
+                            rest = sp.next().unwrap_or("").trim();
+                            continue;
+                        }
+                        if let Some(after) = rest.strip_prefix("--with ") {
+                            let hint_val = after.trim().trim_matches('"').trim_matches('\'');
+                            if hint_val.is_empty() {
+                                return Err(Error::type_error(
+                                    "Use /retry [--model M] --with \"<HINT>\".",
+                                ));
+                            }
+                            hint_override = Some(hint_val.to_owned());
+                            break;
+                        }
+                        let mut sp = rest.splitn(2, char::is_whitespace);
+                        let tok = sp.next().unwrap_or("").trim();
+                        if let Ok(id) = tok.trim_start_matches('#').parse::<usize>()
+                            && incident_id.is_none()
+                        {
+                            incident_id = Some(id);
+                            rest = sp.next().unwrap_or("").trim();
+                            continue;
+                        }
+                        return Err(Error::type_error(
+                            "Use /retry [#N] [--model MODEL_OR_PROFILE] [--with \"<HINT>\"].",
+                        ));
                     }
-                    if let Some(failed) = self.last_failed_prompt.clone() {
+                    let target_prompt = if let Some(inc_id) = incident_id {
+                        let inc = self
+                            .incidents
+                            .iter_mut()
+                            .find(|i| i.id == inc_id)
+                            .ok_or_else(|| {
+                                Error::new("Error", format!("Incident #{inc_id} not found."))
+                            })?;
+                        inc.retried = true;
+                        Some(inc.prompt.clone())
+                    } else if let Some(failed) = self.last_failed_prompt.clone() {
+                        if let Some(last_inc) = self.incidents.last_mut() {
+                            last_inc.retried = true;
+                        }
                         self.last_failed_prompt = None;
-                        return Box::pin(self.dispatch_line(&failed)).await;
+                        Some(failed)
+                    } else {
+                        None
+                    };
+                    let prev_cfg = self.config.clone();
+                    let prev_prof = self.fleet_profile_id.clone();
+                    let mut switched_note = String::new();
+                    if let Some(ref target_m) = model_override {
+                        let root = self.current_root();
+                        let loaded = crate::fleet::load_with_env(
+                            &root,
+                            Some(&self.installation),
+                            Some(&self.environment),
+                        )
+                        .ok();
+                        if let Some(ref fl) = loaded
+                            && let Ok(prof) =
+                                crate::fleet::get_profile(fl, &Value::string(target_m))
+                            && let Ok(next_cfg) =
+                                crate::fleet::with_profile(&self.config, prof.as_value())
+                        {
+                            self.config = next_cfg;
+                            self.fleet_profile_id = Some(target_m.clone());
+                            self.sync_model_display();
+                            switched_note = format!("[Retry profile override: {target_m}]\n");
+                        } else {
+                            let mut llm = self
+                                .config
+                                .get("llm")
+                                .cloned()
+                                .unwrap_or_else(|| Value::object(Vec::new()));
+                            let _ = domain::put(&mut llm, "model", Value::string(target_m));
+                            let _ = domain::put(&mut self.config, "llm", llm);
+                            self.sync_model_display();
+                            switched_note = format!("[Retry model override: {target_m}]\n");
+                        }
                     }
-                    if self.last_ask_file.is_some() {
-                        let out = self.execute_local_ask_delivery().await?;
-                        return Ok(ShellAction::Continue(out));
+                    let res = if let Some(mut prompt) = target_prompt {
+                        if let Some(ref hint) = hint_override
+                            && !prompt.trim_start().starts_with('/')
+                            && !prompt.trim_start().starts_with('!')
+                        {
+                            prompt = format!("{prompt}\n\nAdditional recovery guidance: {hint}");
+                        }
+                        Box::pin(self.dispatch_line(&prompt)).await
+                    } else if self.last_ask_file.is_some() {
+                        self.execute_local_ask_delivery()
+                            .await
+                            .map(ShellAction::Continue)
+                    } else if let Some(mut ask_text) = self.last_ask_text.clone() {
+                        if let Some(ref hint) = hint_override {
+                            ask_text =
+                                format!("{ask_text}\n\nAdditional recovery guidance: {hint}");
+                        }
+                        self.run_ask_text(&ask_text)
+                            .await
+                            .map(ShellAction::Continue)
+                    } else {
+                        Err(Error::new("Error", "No previous command to retry."))
+                    };
+                    if model_override.is_some() {
+                        self.config = prev_cfg;
+                        self.fleet_profile_id = prev_prof;
+                        self.sync_model_display();
                     }
-                    if let Some(ask_text) = self.last_ask_text.clone() {
-                        let out = self.run_ask_text(&ask_text).await?;
-                        return Ok(ShellAction::Continue(out));
-                    }
-                    return Err(Error::new("Error", "No previous command to retry."));
+                    return match res? {
+                        ShellAction::Continue(out) => {
+                            Ok(ShellAction::Continue(format!("{switched_note}{out}")))
+                        }
+                        other => Ok(other),
+                    };
                 }
                 if command == "review" {
                     let out = self.handle_review_command(raw_args)?;
@@ -8847,17 +9258,30 @@ impl ShellSession {
     fn handle_bg_command(&mut self, raw_args: &str) -> Result<String, Error> {
         let mut rest = raw_args.trim();
         let mut profile_opt: Option<String> = None;
+        let mut model_opt: Option<String> = None;
         let mut role = "worker".to_owned();
+        let mut after_id: Option<usize> = None;
+        let mut repo_override: Option<PathBuf> = None;
         loop {
             if let Some(after) = rest.strip_prefix("--profile ") {
                 let mut sp = after.trim_start().splitn(2, char::is_whitespace);
                 let val = sp.next().unwrap_or("").trim();
                 if val.is_empty() {
                     return Err(Error::type_error(
-                        "Use /bg [--profile ID] [--role ROLE] <ASK>.",
+                        "Use /bg [--profile ID] [--model M] [--role ROLE] [--repo PATH] [--after ID] <ASK>.",
                     ));
                 }
                 profile_opt = Some(val.to_owned());
+                rest = sp.next().unwrap_or("").trim();
+                continue;
+            }
+            if let Some(after) = rest.strip_prefix("--model ") {
+                let mut sp = after.trim_start().splitn(2, char::is_whitespace);
+                let val = sp.next().unwrap_or("").trim();
+                if val.is_empty() {
+                    return Err(Error::type_error("Use --model <MODEL_OR_PROFILE>."));
+                }
+                model_opt = Some(val.to_owned());
                 rest = sp.next().unwrap_or("").trim();
                 continue;
             }
@@ -8866,16 +9290,51 @@ impl ShellSession {
                 let val = sp.next().unwrap_or("").trim();
                 if val.is_empty() {
                     return Err(Error::type_error(
-                        "Use /bg [--profile ID] [--role ROLE] <ASK>.",
+                        "Use /bg [--profile ID] [--role ROLE] [--repo PATH] [--after ID] <ASK>.",
                     ));
                 }
                 role = val.to_ascii_lowercase();
                 rest = sp.next().unwrap_or("").trim();
                 continue;
             }
+            if let Some(after) = rest.strip_prefix("--after ") {
+                let mut sp = after.trim_start().splitn(2, char::is_whitespace);
+                let val = sp.next().unwrap_or("").trim();
+                let dep = val.trim_start_matches('#').parse::<usize>().map_err(|_| {
+                    Error::type_error("Use --after <SUBAGENT_ID> with a numeric agent ID.")
+                })?;
+                after_id = Some(dep);
+                rest = sp.next().unwrap_or("").trim();
+                continue;
+            }
+            if let Some(after) = rest.strip_prefix("--repo ") {
+                let mut sp = after.trim_start().splitn(2, char::is_whitespace);
+                let val = sp.next().unwrap_or("").trim();
+                if val.is_empty() {
+                    return Err(Error::type_error("Use --repo <PATH_OR_REPO_NAME>."));
+                }
+                repo_override = Some(self.resolve_target_repo_root(val));
+                rest = sp.next().unwrap_or("").trim();
+                continue;
+            }
             break;
         }
-        self.spawn_bg_agent_with_options(rest, profile_opt.as_deref(), &role)
+        let prev_cfg = self.config.clone();
+        if let Some(ref m) = model_opt {
+            let mut llm = self
+                .config
+                .get("llm")
+                .cloned()
+                .unwrap_or_else(|| Value::object(Vec::new()));
+            let _ = domain::put(&mut llm, "model", Value::string(m));
+            let _ = domain::put(&mut self.config, "llm", llm);
+        }
+        let res =
+            self.spawn_bg_agent_full(rest, profile_opt.as_deref(), &role, after_id, repo_override);
+        if model_opt.is_some() {
+            self.config = prev_cfg;
+        }
+        res
     }
 
     fn spawn_bg_agent_with_options(
@@ -8884,15 +9343,25 @@ impl ShellSession {
         profile_override: Option<&str>,
         role: &str,
     ) -> Result<String, Error> {
+        self.spawn_bg_agent_full(bg_prompt, profile_override, role, None, None)
+    }
+
+    fn spawn_bg_agent_full(
+        &mut self,
+        bg_prompt: &str,
+        profile_override: Option<&str>,
+        role: &str,
+        depends_on: Option<usize>,
+        repo_override: Option<PathBuf>,
+    ) -> Result<String, Error> {
         let bg_prompt = bg_prompt.trim();
         if bg_prompt.is_empty() {
             return Err(Error::type_error(
-                "Use /bg [--profile ID] [--role ROLE] <ASK>.",
+                "Use /bg [--profile ID] [--role ROLE] [--repo PATH] [--after ID] <ASK>.",
             ));
         }
-        let bg_cwd = self
-            .active_repo_root
-            .clone()
+        let bg_cwd = repo_override
+            .or_else(|| self.active_repo_root.clone())
             .unwrap_or_else(|| self.cwd.clone());
         let bg_install = self.installation.clone();
         let bg_env = self.environment.clone();
@@ -8920,16 +9389,24 @@ impl ShellSession {
         let bg_cancel = crate::cancel::CancellationSource::default();
         let registry = std::sync::Arc::clone(&self.bg_agents);
         let role_owned = role.to_owned();
+        let initial_status = if depends_on.is_some() {
+            "waiting".to_owned()
+        } else {
+            "running".to_owned()
+        };
         let agent_id = {
             let mut guard = match registry.lock() {
                 Ok(g) => g,
                 Err(p) => p.into_inner(),
             };
             let next_id = guard.iter().map(|e| e.id).max().unwrap_or(0) + 1;
+            let dep_note = depends_on
+                .map(|d| format!(" after=#{d}"))
+                .unwrap_or_default();
             guard.push(BackgroundAgentEntry {
                 id: next_id,
                 prompt: bg_prompt.to_owned(),
-                status: "running".to_owned(),
+                status: initial_status,
                 role: role_owned.clone(),
                 profile_id: bg_fleet.clone(),
                 model: bg_model.clone(),
@@ -8937,13 +9414,14 @@ impl ShellSession {
                 started_at: std::time::Instant::now(),
                 finished_at: None,
                 output_lines: vec![format!(
-                    "[started] role={role_owned} profile={} model={bg_model} workspace={}",
+                    "[started] role={role_owned} profile={} model={bg_model}{dep_note} workspace={}",
                     bg_fleet.as_deref().unwrap_or("default"),
                     bg_cwd.display()
                 )],
                 tool_calls: 0,
                 steering_inbox: std::sync::Arc::clone(&bg_steering),
                 cancel: bg_cancel.clone(),
+                depends_on,
             });
             next_id
         };
@@ -8954,6 +9432,82 @@ impl ShellSession {
         let bg_steering_task = std::sync::Arc::clone(&bg_steering);
         let profile_label = bg_fleet.clone().unwrap_or_else(|| "default".to_owned());
         std::thread::spawn(move || {
+            let mut effective_prompt = prompt_owned;
+            if let Some(dep_id) = depends_on {
+                let mut dep_ok = false;
+                let mut dep_output = String::new();
+                loop {
+                    if bg_cancel.token().reason().ok().flatten().is_some() {
+                        break;
+                    }
+                    let dep_state = {
+                        let guard = match registry_bg.lock() {
+                            Ok(g) => g,
+                            Err(p) => p.into_inner(),
+                        };
+                        guard
+                            .iter()
+                            .find(|e| e.id == dep_id)
+                            .map(|e| (e.status.clone(), e.output_lines.clone()))
+                    };
+                    match dep_state {
+                        Some((st, lines)) if st == "done" => {
+                            dep_ok = true;
+                            let start = lines.len().saturating_sub(30);
+                            dep_output = lines[start..].join("\n");
+                            break;
+                        }
+                        Some((st, _)) if st == "failed" || st == "cancelled" => {
+                            break;
+                        }
+                        None => {
+                            break;
+                        }
+                        _ => {
+                            std::thread::sleep(std::time::Duration::from_millis(80));
+                        }
+                    }
+                }
+                if !dep_ok {
+                    ACTIVE_BG_AGENT_COUNT.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                    let mut guard = match registry_bg.lock() {
+                        Ok(g) => g,
+                        Err(p) => p.into_inner(),
+                    };
+                    if let Some(entry) = guard.iter_mut().find(|e| e.id == agent_id) {
+                        entry.finished_at = Some(std::time::Instant::now());
+                        entry.status = if bg_cancel.token().reason().ok().flatten().is_some() {
+                            "cancelled".to_owned()
+                        } else {
+                            "failed".to_owned()
+                        };
+                        entry.output_lines.push(format!(
+                            "[blocked] Upstream dependency sub-agent #{dep_id} did not succeed."
+                        ));
+                    }
+                    return;
+                }
+                {
+                    let mut guard = match registry_bg.lock() {
+                        Ok(g) => g,
+                        Err(p) => p.into_inner(),
+                    };
+                    if let Some(entry) = guard.iter_mut().find(|e| e.id == agent_id) {
+                        entry.status = "running".to_owned();
+                        entry.output_lines.push(format!(
+                            "[unblocked] Dependency #{dep_id} completed; starting execution."
+                        ));
+                    }
+                }
+                if !effective_prompt.trim_start().starts_with('/')
+                    && !effective_prompt.trim_start().starts_with('!')
+                    && !dep_output.trim().is_empty()
+                {
+                    effective_prompt = format!(
+                        "Upstream sub-agent #{dep_id} output:\n{dep_output}\n\nNext stage task:\n{effective_prompt}"
+                    );
+                }
+            }
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build();
@@ -8976,7 +9530,7 @@ impl ShellSession {
                                 _ = bg_tok.cancelled() => {
                                     Err(Error::new("Cancelled", "Background agent cancelled by user."))
                                 }
-                                r = child.dispatch_line(&prompt_owned) => r,
+                                r = child.dispatch_line(&effective_prompt) => r,
                             };
                             (res, child.session_tool_calls)
                         }
@@ -9018,11 +9572,14 @@ impl ShellSession {
             }
         });
         let active_total = ACTIVE_BG_AGENT_COUNT.load(std::sync::atomic::Ordering::Relaxed);
+        let dep_banner = depends_on
+            .map(|d| format!(" · waits for #{d}"))
+            .unwrap_or_default();
         self.record_event(format!(
-            "bg: spawned #{agent_id} [{role_owned}@{profile_label}] ({active_total} active)"
+            "bg: spawned #{agent_id} [{role_owned}@{profile_label}{dep_banner}] ({active_total} active)"
         ));
         Ok(format!(
-            "⚡ Spawned sub-agent #{agent_id} [{role_owned} · {profile_label} · {bg_model}] ({active_total} running) in {}\n  Prompt: {bg_prompt}\n  Explore: /agents tree · Inspect: /agents {agent_id} · Steer: /agents steer {agent_id} <msg> · Cancel: /agents cancel {agent_id}\n",
+            "⚡ Spawned sub-agent #{agent_id} [{role_owned} · {profile_label} · {bg_model}{dep_banner}] ({active_total} running) in {}\n  Prompt: {bg_prompt}\n  Dashboard: /agents top · Tree: /agents tree · Logs: /agents logs {agent_id} · Cancel: /agents kill {agent_id}\n",
             bg_cwd.display()
         ))
     }
@@ -9104,17 +9661,211 @@ impl ShellSession {
         Ok(build_parallel_fleet_plan(&loaded, &asks, &benchmarks))
     }
 
-    fn handle_distribute_command(&mut self, raw_args: &str) -> Result<String, Error> {
+    fn handle_fleet_health_command(&self) -> Result<String, Error> {
+        let root = self.current_root();
+        let loaded =
+            crate::fleet::load_with_env(&root, Some(&self.installation), Some(&self.environment))?;
+        if loaded.profiles().is_empty() {
+            return Ok(
+                "No fleet profiles configured. Run /fleet discover to scan endpoints.\n".to_owned(),
+            );
+        }
+        let benchmarks = self.load_fleet_benchmarks();
+        let bg_entries: Vec<BackgroundAgentEntry> = match self.bg_agents.lock() {
+            Ok(g) => g.clone(),
+            Err(p) => p.into_inner().clone(),
+        };
+        let mut out = String::from("Fleet Health & Circuit-Breaker Matrix:\n");
+        for prof in loaded.profiles() {
+            let pv = prof.as_value();
+            let id = clean_display(pv.get("id"), "-");
+            let model = clean_display(pv.get("model"), "-");
+            let conc = domain::safe_integer(pv.get("concurrency"))
+                .unwrap_or(1)
+                .max(1) as usize;
+            let active_on = bg_entries
+                .iter()
+                .filter(|e| e.status == "running" && e.profile_id.as_deref() == Some(id.as_str()))
+                .count();
+            let fails = self.fleet_failures.get(&id).copied().unwrap_or(0);
+            let bench = benchmarks.get(&id);
+            let (state, cb) =
+                if bench.is_some_and(|b| b.status.eq_ignore_ascii_case("DOWN")) || fails >= 3 {
+                    ("✗ DEGRADED", "OPEN")
+                } else if fails > 0 {
+                    ("⚠ WARN", "HALF-OPEN")
+                } else if bench.is_some() {
+                    ("✓ HEALTHY", "CLOSED")
+                } else {
+                    ("● UNPROBED", "CLOSED")
+                };
+            let tps = bench
+                .filter(|b| b.tok_per_sec > 0.1)
+                .map(|b| format!("{:.1} tok/s", b.tok_per_sec))
+                .unwrap_or_else(|| "--".to_owned());
+            let lat = bench
+                .filter(|b| b.latency_ms > 0)
+                .map(|b| format!("{}ms", b.latency_ms))
+                .unwrap_or_else(|| "--".to_owned());
+            out.push_str(&format!(
+                "  {:<20} │ {:<11} │ breaker:{:<9} │ fails:{:<2} │ ttft:{:<7} │ {:<10} │ slots {active_on}/{conc} │ {model}\n",
+                id, state, cb, fails, lat, tps
+            ));
+        }
+        out.push_str(
+            "\nCommands: /fleet probe · /fleet route <class> <profile> · /fleet board · /distribute --strategy <race|consensus|pipeline|map-reduce> ...\n",
+        );
+        Ok(out)
+    }
+
+    fn handle_fleet_route_command(&mut self, raw_args: &str) -> Result<String, Error> {
         let trimmed = raw_args.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("list") {
+            if self.fleet_routes.is_empty() {
+                return Ok(
+                    "No sticky task-class fleet routes configured.\nUse `/fleet route <code|plan|review|research|test|docs|fast> <PROFILE_ID>` to pin one.\n"
+                        .to_owned(),
+                );
+            }
+            let mut out = String::from("Sticky Fleet Task-Class Routes:\n");
+            for (cls, prof) in &self.fleet_routes {
+                out.push_str(&format!("  {:<12} -> {prof}\n", cls));
+            }
+            out.push_str("Clear: /fleet route clear [<CLASS>]\n");
+            return Ok(out);
+        }
+        if trimmed.eq_ignore_ascii_case("clear") {
+            let n = self.fleet_routes.len();
+            self.fleet_routes.clear();
+            self.save_ui_prefs();
+            return Ok(format!("Cleared {n} sticky fleet route(s).\n"));
+        }
+        if let Some(cls) = trimmed.strip_prefix("clear ").map(str::trim) {
+            let key = cls.to_ascii_lowercase();
+            let removed = self.fleet_routes.remove(&key).is_some();
+            self.save_ui_prefs();
+            return Ok(if removed {
+                format!("Cleared sticky fleet route for `{key}`.\n")
+            } else {
+                format!("No sticky fleet route found for `{key}`.\n")
+            });
+        }
+        let mut sp = trimmed.split_whitespace();
+        let Some(cls_raw) = sp.next() else {
+            return Err(Error::type_error("Use /fleet route <CLASS> <PROFILE_ID>."));
+        };
+        let Some(prof_raw) = sp.next() else {
+            return Err(Error::type_error("Use /fleet route <CLASS> <PROFILE_ID>."));
+        };
+        let cls = cls_raw.to_ascii_lowercase();
+        let prof = prof_raw.trim().to_owned();
+        self.fleet_routes.insert(cls.clone(), prof.clone());
+        self.save_ui_prefs();
+        Ok(format!(
+            "Pinned sticky fleet route: `{cls}` -> `{prof}` (persisted in .roster/ui-prefs.json).\n"
+        ))
+    }
+
+    fn handle_fleet_board_command(&self) -> Result<String, Error> {
+        let repo = self
+            .active_repo_root
+            .as_ref()
+            .unwrap_or(&self.cwd)
+            .display()
+            .to_string();
+        let (running, waiting, done, failed) = match self.bg_agents.lock() {
+            Ok(g) => (
+                g.iter().filter(|e| e.status == "running").count(),
+                g.iter().filter(|e| e.status == "waiting").count(),
+                g.iter().filter(|e| e.status == "done").count(),
+                g.iter().filter(|e| e.status == "failed").count(),
+            ),
+            Err(p) => {
+                let g = p.into_inner();
+                (
+                    g.iter().filter(|e| e.status == "running").count(),
+                    g.iter().filter(|e| e.status == "waiting").count(),
+                    g.iter().filter(|e| e.status == "done").count(),
+                    g.iter().filter(|e| e.status == "failed").count(),
+                )
+            }
+        };
+        let health = self.handle_fleet_health_command().unwrap_or_default();
+        let mut out = format!(
+            "══ Fleet Command Board ══════════════════════════════════════════════════\n  Workspace: {repo}\n  Active:    model={} · mode={} · state={}\n  Agents:    ⚡ {running} running · ⏳ {waiting} waiting · ✓ {done} done · ✗ {failed} failed\n  Queue:     {} pending ({}) · Incidents: {}\n",
+            self.active_model_label(),
+            self.permission_mode,
+            self.last_turn_state,
+            self.ask_queue.len(),
+            if self.queue_paused {
+                "PAUSED"
+            } else {
+                "active"
+            },
+            self.incidents.len()
+        );
+        if !self.fleet_routes.is_empty() {
+            let pairs: Vec<String> = self
+                .fleet_routes
+                .iter()
+                .map(|(k, v)| format!("{k}->{v}"))
+                .collect();
+            out.push_str(&format!("  Routes:    {}\n", pairs.join(" · ")));
+        }
+        out.push('\n');
+        out.push_str(&health);
+        Ok(out)
+    }
+
+    fn handle_distribute_command(&mut self, raw_args: &str) -> Result<String, Error> {
+        let mut rest = raw_args.trim();
+        let mut strategy = "fanout".to_owned();
+        let mut explicit_profiles: Vec<String> = Vec::new();
+        loop {
+            if let Some(after) = rest.strip_prefix("--strategy ") {
+                let mut sp = after.trim_start().splitn(2, char::is_whitespace);
+                let val = sp.next().unwrap_or("").trim().to_ascii_lowercase();
+                if !matches!(
+                    val.as_str(),
+                    "fanout" | "race" | "consensus" | "pipeline" | "map-reduce"
+                ) {
+                    return Err(Error::type_error(
+                        "Use --strategy <fanout|race|consensus|pipeline|map-reduce>.",
+                    ));
+                }
+                strategy = val;
+                rest = sp.next().unwrap_or("").trim();
+                continue;
+            }
+            if let Some(after) = rest.strip_prefix("--profiles ") {
+                let mut sp = after.trim_start().splitn(2, char::is_whitespace);
+                let val = sp.next().unwrap_or("").trim();
+                explicit_profiles = val
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect();
+                rest = sp.next().unwrap_or("").trim();
+                continue;
+            }
+            break;
+        }
+        let trimmed = rest.trim();
         let tasks: Vec<String> = if trimmed.is_empty() || trimmed == "--queue" {
             if self.ask_queue.is_empty() {
                 return Err(Error::type_error(
-                    "Use /distribute <ASK1> ; <ASK2> ... or queue Asks first and run /distribute --queue.",
+                    "Use /distribute [--strategy fanout|race|consensus|pipeline|map-reduce] [--profiles p1,p2] <ASK1> ; <ASK2> (or --queue).",
                 ));
             }
             let drained = std::mem::take(&mut self.ask_queue);
             let _ = self.save_queue();
             drained
+                .into_iter()
+                .map(|s| strip_queue_priority_tag(&s).to_owned())
+                .collect()
+        } else if strategy == "race" || strategy == "consensus" {
+            vec![trimmed.to_owned()]
         } else {
             let sep = if trimmed.contains(';') { ';' } else { '|' };
             trimmed
@@ -9126,7 +9877,7 @@ impl ShellSession {
         };
         if tasks.is_empty() {
             return Err(Error::type_error(
-                "Use /distribute <ASK1> ; <ASK2> ... (or /distribute --queue).",
+                "Use /distribute [--strategy MODE] <ASK1> ; <ASK2> ... (or /distribute --queue).",
             ));
         }
         let root = self.current_root();
@@ -9145,9 +9896,13 @@ impl ShellSession {
                         if id.is_empty() {
                             return None;
                         }
+                        if !explicit_profiles.is_empty() && !explicit_profiles.contains(&id) {
+                            return None;
+                        }
                         if benchmarks
                             .get(&id)
                             .is_some_and(|b| b.status.eq_ignore_ascii_case("DOWN"))
+                            || self.fleet_failures.get(&id).copied().unwrap_or(0) >= 3
                         {
                             return None;
                         }
@@ -9170,8 +9925,220 @@ impl ShellSession {
         if slot_pool.is_empty() {
             slot_pool.push(None);
         }
+        if strategy == "pipeline" {
+            let mut out = format!("⛓ Launching {}-stage pipeline across fleet:\n", tasks.len());
+            let mut prev_id: Option<usize> = None;
+            for (idx, ask) in tasks.iter().enumerate() {
+                let target_prof = slot_pool[idx % slot_pool.len()].as_deref();
+                let spawned = self.spawn_bg_agent_full(
+                    ask,
+                    target_prof,
+                    &format!("stage-{}", idx + 1),
+                    prev_id,
+                    None,
+                )?;
+                let created_id = {
+                    let g = match self.bg_agents.lock() {
+                        Ok(g) => g,
+                        Err(p) => p.into_inner(),
+                    };
+                    g.last().map(|e| e.id)
+                };
+                prev_id = created_id;
+                let first_line = spawned.lines().next().unwrap_or(&spawned);
+                out.push_str(&format!(
+                    "  [stage {}/{}] {first_line}\n",
+                    idx + 1,
+                    tasks.len()
+                ));
+            }
+            out.push_str("Monitor pipeline: /agents top · Wait: /agents wait all\n");
+            return Ok(out);
+        }
+        if strategy == "race" || strategy == "consensus" {
+            let ask = &tasks[0];
+            let targets: Vec<Option<String>> = if ranked_profiles.len() >= 2 {
+                ranked_profiles
+                    .iter()
+                    .take(if explicit_profiles.is_empty() {
+                        2
+                    } else {
+                        explicit_profiles.len().min(6)
+                    })
+                    .map(|(id, _, _)| Some(id.clone()))
+                    .collect()
+            } else {
+                vec![slot_pool[0].clone(), slot_pool[0].clone()]
+            };
+            let mut ids = Vec::new();
+            let role_name = if strategy == "race" {
+                "racer"
+            } else {
+                "advisor"
+            };
+            for target in &targets {
+                let _ = self.spawn_bg_agent_with_options(ask, target.as_deref(), role_name)?;
+                let id = {
+                    let g = match self.bg_agents.lock() {
+                        Ok(g) => g,
+                        Err(p) => p.into_inner(),
+                    };
+                    g.last().map(|e| e.id).unwrap_or(0)
+                };
+                if id > 0 {
+                    ids.push(id);
+                }
+            }
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            if strategy == "race" {
+                let mut winner: Option<BackgroundAgentEntry> = None;
+                loop {
+                    {
+                        let g = match self.bg_agents.lock() {
+                            Ok(g) => g,
+                            Err(p) => p.into_inner(),
+                        };
+                        if let Some(w) =
+                            g.iter().find(|e| ids.contains(&e.id) && e.status == "done")
+                        {
+                            winner = Some(w.clone());
+                            for other in g.iter().filter(|e| {
+                                ids.contains(&e.id) && e.id != w.id && e.status == "running"
+                            }) {
+                                let _ = other.cancel.cancel(crate::cancel::Reason::Cancelled);
+                            }
+                            break;
+                        }
+                        if g.iter()
+                            .filter(|e| ids.contains(&e.id))
+                            .all(|e| e.status != "running")
+                        {
+                            break;
+                        }
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(80));
+                }
+                return Ok(match winner {
+                    Some(w) => {
+                        let elapsed = w
+                            .finished_at
+                            .map(|f| f.duration_since(w.started_at))
+                            .unwrap_or_else(|| w.started_at.elapsed())
+                            .as_secs_f64();
+                        let body = w
+                            .output_lines
+                            .iter()
+                            .skip(1)
+                            .cloned()
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        format!(
+                            "🏁 Race Winner: sub-agent #{} [{}] in {} (cancelled slower racers)\n{}\n",
+                            w.id,
+                            w.model,
+                            format_elapsed_compact(elapsed),
+                            body
+                        )
+                    }
+                    None => format!(
+                        "◐ PARTIAL Race timed out or all racers failed (agents: {:?}). Inspect with /agents top.\n",
+                        ids
+                    ),
+                });
+            }
+            loop {
+                let done_all = {
+                    let g = match self.bg_agents.lock() {
+                        Ok(g) => g,
+                        Err(p) => p.into_inner(),
+                    };
+                    g.iter()
+                        .filter(|e| ids.contains(&e.id))
+                        .all(|e| e.status != "running")
+                };
+                if done_all || std::time::Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(80));
+            }
+            let snapshots: Vec<BackgroundAgentEntry> = {
+                let g = match self.bg_agents.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                g.iter().filter(|e| ids.contains(&e.id)).cloned().collect()
+            };
+            let ok_n = snapshots.iter().filter(|e| e.status == "done").count();
+            let fail_n = snapshots.len().saturating_sub(ok_n);
+            let mut out = if fail_n > 0 && ok_n > 0 {
+                format!(
+                    "◐ PARTIAL Consensus Comparison ({ok_n}/{} advisers completed):\n",
+                    snapshots.len()
+                )
+            } else {
+                format!(
+                    "⚖ Consensus Comparison ({ok_n}/{} advisers completed):\n",
+                    snapshots.len()
+                )
+            };
+            for e in &snapshots {
+                let snippet = e
+                    .output_lines
+                    .iter()
+                    .skip(1)
+                    .take(8)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join("\n    ");
+                out.push_str(&format!(
+                    "  ─ Agent #{} [{} · {}]:\n    {}\n",
+                    e.id, e.model, e.status, snippet
+                ));
+            }
+            return Ok(out);
+        }
+        if strategy == "map-reduce" {
+            let mut out = format!(
+                "🗺 Map-Reduce: spawning {} map worker(s) + 1 chained reducer:\n",
+                tasks.len()
+            );
+            let mut last_map_id: Option<usize> = None;
+            for (idx, ask) in tasks.iter().enumerate() {
+                let target_prof = slot_pool[idx % slot_pool.len()].as_deref();
+                let spawned = self.spawn_bg_agent_with_options(ask, target_prof, "mapper")?;
+                let first_line = spawned.lines().next().unwrap_or(&spawned);
+                out.push_str(&format!(
+                    "  [map {}/{}] {first_line}\n",
+                    idx + 1,
+                    tasks.len()
+                ));
+                let g = match self.bg_agents.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                last_map_id = g.last().map(|e| e.id);
+            }
+            let reducer_prompt = format!(
+                "Synthesize the results from the {} parallel map workers into one unified concise summary.",
+                tasks.len()
+            );
+            let red = self.spawn_bg_agent_full(
+                &reducer_prompt,
+                slot_pool[0].as_deref(),
+                "reducer",
+                last_map_id,
+                None,
+            )?;
+            let red_line = red.lines().next().unwrap_or(&red);
+            out.push_str(&format!("  [reduce]  {red_line}\n"));
+            out.push_str("Monitor live: /agents top · Summary: /agents summary\n");
+            return Ok(out);
+        }
         let mut out = format!(
-            "⚡ Distributing {} task(s) across {} fleet worker slot(s):\n",
+            "⚡ Distributing {} task(s) across {} fleet worker slot(s) (strategy: {strategy}):\n",
             tasks.len(),
             slot_pool.len()
         );
@@ -9182,17 +10149,105 @@ impl ShellSession {
             out.push_str(&format!("  [{}/{}] {first_line}\n", idx + 1, tasks.len()));
         }
         out.push_str(
-            "Track live progress: /agents tree · Inspect: /agents <id> · Wait all: /agents wait all\n",
+            "Track live progress: /agents top · Tree: /agents tree · Summary: /agents summary · Wait all: /agents wait all\n",
         );
         Ok(out)
     }
 
-    fn handle_why_command(&self) -> String {
+    pub fn record_incident(&mut self, err: &Error, phase: &str, prompt: &str) {
+        let category = classify_error_category(err);
+        let (_, hints) = diagnose_error_recovery(err);
+        let recovery_hint = hints
+            .first()
+            .copied()
+            .unwrap_or("Run /retry or /why")
+            .to_owned();
+        let next_id = self.incidents.iter().map(|i| i.id).max().unwrap_or(0) + 1;
+        let ts = format_elapsed_compact(self.session_started_at.elapsed().as_secs_f64());
+        self.incidents.push(IncidentRecord {
+            id: next_id,
+            timestamp: format!("+{ts}"),
+            category,
+            phase: phase.to_owned(),
+            error_name: err.name.to_owned(),
+            message: err.message.trim().to_owned(),
+            prompt: prompt.trim().to_owned(),
+            recovery_hint,
+            retried: false,
+        });
+        if self.incidents.len() > 64 {
+            let drain = self.incidents.len() - 64;
+            self.incidents.drain(0..drain);
+        }
+        if matches!(category, "LLM" | "Timeout" | "RateLimit")
+            && let Some(ref pid) = self.fleet_profile_id
+        {
+            *self.fleet_failures.entry(pid.clone()).or_insert(0) += 1;
+        }
+    }
+
+    fn handle_why_command(&self, raw_args: &str) -> String {
+        let trimmed = raw_args.trim();
+        if !trimmed.is_empty()
+            && let Ok(inc_id) = trimmed.trim_start_matches('#').parse::<usize>()
+        {
+            if let Some(inc) = self.incidents.iter().find(|i| i.id == inc_id) {
+                let synthetic = Error::new("Error", &inc.message);
+                return format!(
+                    "Incident #{} [{}] at {} (phase: {}, retried: {})\n{}",
+                    inc.id,
+                    inc.category,
+                    inc.timestamp,
+                    inc.phase,
+                    inc.retried,
+                    format_failure_panel(&synthetic, Some(&inc.prompt), self.color)
+                );
+            }
+            return format!(
+                "Incident #{inc_id} not found. Run /incidents to list recorded failures.\n"
+            );
+        }
         let Some((kind, ref msg)) = self.last_error else {
             return "No errors recorded in this session. Current state: ready.\n".to_owned();
         };
         let synthetic = Error::new(kind, msg);
         format_failure_panel(&synthetic, self.last_failed_prompt.as_deref(), self.color)
+    }
+
+    fn handle_incidents_command(&mut self, raw_args: &str) -> String {
+        let trimmed = raw_args.trim();
+        if trimmed.eq_ignore_ascii_case("clear") {
+            let n = self.incidents.len();
+            self.incidents.clear();
+            self.last_error = None;
+            return format!("Cleared {n} recorded incident(s).\n");
+        }
+        if !trimmed.is_empty()
+            && !trimmed.eq_ignore_ascii_case("list")
+            && let Ok(id) = trimmed.trim_start_matches('#').parse::<usize>()
+        {
+            return self.handle_why_command(&id.to_string());
+        }
+        if self.incidents.is_empty() {
+            return "No incidents recorded in this session. All operations healthy.\n".to_owned();
+        }
+        let mut out = format!(
+            "Session Incidents Ledger ({} recorded):\n",
+            self.incidents.len()
+        );
+        for inc in &self.incidents {
+            let retried_tag = if inc.retried { " [retried]" } else { "" };
+            let msg_preview: String = inc.message.chars().take(74).collect();
+            let ask_preview: String = inc.prompt.chars().take(48).collect();
+            out.push_str(&format!(
+                "  #{:<2} {:<6} [{:<10}] {:<8} │ {msg_preview}{retried_tag}\n      Ask: {ask_preview}  ·  Recovery: /retry #{} · /why #{}\n",
+                inc.id, inc.timestamp, inc.category, inc.phase, inc.id, inc.id
+            ));
+        }
+        out.push_str(
+            "\nCommands: /why <ID> · /retry #<ID> [--model M] [--with \"<hint>\"] · /incidents clear\n",
+        );
+        out
     }
 
     fn handle_chat_command(&mut self, raw_args: &str) -> Result<String, Error> {
@@ -9417,11 +10472,27 @@ impl ShellSession {
                 .filter_map(|v| v.as_string().and_then(|t| t.to_utf8().ok()))
                 .collect();
         }
+        if let Some(Value::Object(routes_obj)) = val.get("fleet_routes") {
+            self.fleet_routes.clear();
+            for (k, v) in routes_obj {
+                if let Ok(k_str) = k.to_utf8()
+                    && let Some(prof) = v.as_string().and_then(|t| t.to_utf8().ok())
+                    && !prof.trim().is_empty()
+                {
+                    self.fleet_routes.insert(k_str, prof);
+                }
+            }
+        }
     }
 
     fn save_ui_prefs(&self) {
         let dir = self.session_storage_root();
         let _ = fs::create_dir_all(&dir);
+        let route_entries: Vec<(Text, Value)> = self
+            .fleet_routes
+            .iter()
+            .map(|(k, v)| (Text::from(k.as_str()), Value::string(v)))
+            .collect();
         let doc = Value::object(vec![
             ("theme", Value::string(&self.theme)),
             (
@@ -9444,6 +10515,7 @@ impl ShellSession {
                 "deny_rules",
                 Value::Array(self.deny_rules.iter().map(|s| Value::string(s)).collect()),
             ),
+            ("fleet_routes", Value::Object(route_entries)),
         ]);
         let _ = fs::write(self.ui_prefs_path(), doc.pretty().as_bytes());
     }
@@ -10452,6 +11524,157 @@ impl ShellSession {
             );
             return Ok(out);
         }
+        if sub.eq_ignore_ascii_case("top") || sub.eq_ignore_ascii_case("dashboard") {
+            let entries: Vec<BackgroundAgentEntry> = match self.bg_agents.lock() {
+                Ok(g) => g.clone(),
+                Err(p) => p.into_inner().clone(),
+            };
+            let working: Vec<&BackgroundAgentEntry> = entries
+                .iter()
+                .filter(|e| e.status == "running" || e.status == "waiting")
+                .collect();
+            let done: Vec<&BackgroundAgentEntry> =
+                entries.iter().filter(|e| e.status == "done").collect();
+            let failed: Vec<&BackgroundAgentEntry> =
+                entries.iter().filter(|e| e.status == "failed").collect();
+            let cancelled: Vec<&BackgroundAgentEntry> =
+                entries.iter().filter(|e| e.status == "cancelled").collect();
+            let mut out = format!(
+                "Sub-Agents Command Center — {} working · {} done · {} failed · {} cancelled\n",
+                working.len(),
+                done.len(),
+                failed.len(),
+                cancelled.len()
+            );
+            let append_bucket = |buf: &mut String, title: &str, items: &[&BackgroundAgentEntry]| {
+                if items.is_empty() {
+                    return;
+                }
+                buf.push_str(&format!("\n{title} ({}):\n", items.len()));
+                for e in items {
+                    let elapsed = e
+                        .finished_at
+                        .map(|f| f.duration_since(e.started_at))
+                        .unwrap_or_else(|| e.started_at.elapsed())
+                        .as_secs_f64();
+                    let dep = e
+                        .depends_on
+                        .map(|d| format!(" after:#{d}"))
+                        .unwrap_or_default();
+                    let prof = e.profile_id.as_deref().unwrap_or("default");
+                    let last_line = e
+                        .output_lines
+                        .last()
+                        .map(|l| l.chars().take(68).collect::<String>())
+                        .unwrap_or_default();
+                    let ask_prev: String = e.prompt.chars().take(54).collect();
+                    buf.push_str(&format!(
+                        "  #{:<2} [{:<8}@{:<14}{dep}] {:<6} │ {ask_prev}\n      last: {last_line}\n",
+                        e.id,
+                        e.role,
+                        prof,
+                        format_elapsed_compact(elapsed),
+                    ));
+                }
+            };
+            append_bucket(&mut out, "● WORKING / WAITING", &working);
+            append_bucket(&mut out, "✗ FAILED (recover: /agents retry <ID>)", &failed);
+            append_bucket(&mut out, "✓ COMPLETED", &done);
+            append_bucket(&mut out, "⊘ CANCELLED", &cancelled);
+            if entries.is_empty() {
+                out.push_str(
+                    "\n  (no sub-agents yet — run /agents spawn [--role R] [--profile P] [--after ID] <ASK>)\n",
+                );
+            }
+            out.push_str(
+                "\nActions: /agents spawn ... · /agents after <ID> <ASK> · /agents logs <ID> [N] · /agents summary · /agents kill <ID|all>\n",
+            );
+            return Ok(out);
+        }
+        if sub.eq_ignore_ascii_case("spawn") {
+            let rest = raw_args.trim().strip_prefix(sub).unwrap_or("").trim();
+            return self.handle_bg_command(rest);
+        }
+        if sub.eq_ignore_ascii_case("after") {
+            let dep_id = arg1
+                .trim_start_matches('#')
+                .parse::<usize>()
+                .map_err(|_| Error::type_error("Use /agents after <ID> <ASK>."))?;
+            if arg2.is_empty() {
+                return Err(Error::type_error("Use /agents after <ID> <ASK>."));
+            }
+            return self.spawn_bg_agent_full(arg2, None, "worker", Some(dep_id), None);
+        }
+        if sub.eq_ignore_ascii_case("summary") {
+            let entries: Vec<BackgroundAgentEntry> = match self.bg_agents.lock() {
+                Ok(g) => g.clone(),
+                Err(p) => p.into_inner().clone(),
+            };
+            if entries.is_empty() {
+                return Ok("No sub-agents in this session to summarize.\n".to_owned());
+            }
+            let done_n = entries.iter().filter(|e| e.status == "done").count();
+            let fail_n = entries.iter().filter(|e| e.status == "failed").count();
+            let run_n = entries
+                .iter()
+                .filter(|e| e.status == "running" || e.status == "waiting")
+                .count();
+            let header = if fail_n > 0 && done_n > 0 {
+                format!(
+                    "◐ PARTIAL Sub-Agent Rollup: {done_n} done · {fail_n} failed · {run_n} active\n"
+                )
+            } else {
+                format!("Sub-Agent Rollup: {done_n} done · {fail_n} failed · {run_n} active\n")
+            };
+            let mut out = header;
+            for e in &entries {
+                let elapsed = e
+                    .finished_at
+                    .map(|f| f.duration_since(e.started_at))
+                    .unwrap_or_else(|| e.started_at.elapsed())
+                    .as_secs_f64();
+                let icon = match e.status.as_str() {
+                    "running" | "waiting" => "⚡",
+                    "done" => "✓",
+                    "cancelled" => "⊘",
+                    _ => "✗",
+                };
+                let snippet = e
+                    .output_lines
+                    .iter()
+                    .rev()
+                    .find(|l| !l.trim().is_empty() && !l.starts_with("[started]"))
+                    .map(|l| l.chars().take(90).collect::<String>())
+                    .unwrap_or_else(|| "(no output yet)".to_owned());
+                out.push_str(&format!(
+                    "  #{:<2} {icon} {:<9} ({:<6}) [{}] -> {snippet}\n",
+                    e.id,
+                    e.status,
+                    format_elapsed_compact(elapsed),
+                    e.role
+                ));
+            }
+            return Ok(out);
+        }
+        if (sub.eq_ignore_ascii_case("kill") || sub.eq_ignore_ascii_case("cancel"))
+            && arg1.eq_ignore_ascii_case("all")
+        {
+            let guard = match self.bg_agents.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            let mut count = 0_usize;
+            for e in guard
+                .iter()
+                .filter(|e| e.status == "running" || e.status == "waiting")
+            {
+                let _ = e.cancel.cancel(crate::cancel::Reason::Cancelled);
+                count += 1;
+            }
+            return Ok(format!(
+                "Sent cancel signal to {count} active sub-agent(s).\n"
+            ));
+        }
         if sub.eq_ignore_ascii_case("tree") {
             let entries: Vec<BackgroundAgentEntry> = match self.bg_agents.lock() {
                 Ok(g) => g.clone(),
@@ -10699,7 +11922,7 @@ impl ShellSession {
                 entry.cwd.display()
             ));
         }
-        if action.eq_ignore_ascii_case("tail") {
+        if action.eq_ignore_ascii_case("tail") || action.eq_ignore_ascii_case("logs") {
             let n = rest.parse::<usize>().unwrap_or(30).clamp(1, 200);
             let start = entry.output_lines.len().saturating_sub(n);
             let body = entry.output_lines[start..].join("\n");
@@ -23219,8 +24442,14 @@ fn subcommand_popup_items(cmd: &str, fleet_items: &[(String, String)]) -> Vec<Po
         "/queue" | "/q" => vec![
             make("list", "List all durable queued Asks (.roster/queue.json)"),
             make("add", "Append a new Ask to the durable queue"),
-            make("next", "Promote Ask #N to run next"),
-            make("pop", "Remove the last queued Ask"),
+            make(
+                "priority",
+                "Set priority tier: /queue priority <N> <high|normal|low>",
+            ),
+            make("promote", "Promote Ask #N to #1 (next up)"),
+            make("edit", "Edit Ask #N in place: /queue edit <N> <NEW_ASK>"),
+            make("step", "Execute exactly 1 queued Ask and keep queue paused"),
+            make("run-all", "Launch queued Asks concurrently (--parallel N)"),
             make("pause", "Pause automatic queue draining"),
             make("resume", "Resume automatic queue draining"),
             make("clear", "Clear all queued Asks"),
@@ -23370,8 +24599,8 @@ fn subcommand_popup_items(cmd: &str, fleet_items: &[(String, String)]) -> Vec<Po
         "/agents" | "/agent" | "/ps" | "/sessions" | "/subagents" | "/workers" | "/procs"
         | "/tasks" => vec![
             make(
-                "list",
-                "List active & recent background agents and worktrees",
+                "top",
+                "Live grouped dashboard (Working / Failed / Completed / Cancelled)",
             ),
             make(
                 "tree",
@@ -23381,12 +24610,33 @@ fn subcommand_popup_items(cmd: &str, fleet_items: &[(String, String)]) -> Vec<Po
                 "inspect",
                 "Deep inspect agent #<ID> (status, model, output)",
             ),
+            make("steer", "Send live steering directive to agent #<ID>"),
+            make(
+                "spawn",
+                "Spawn sub-agent (--role --profile --model --repo --after <ID>)",
+            ),
+            make(
+                "after",
+                "Chain a dependent sub-agent: /agents after <ID> <ASK>",
+            ),
+            make("logs", "Tail recent output lines: /agents logs <ID> [N]"),
+            make(
+                "summary",
+                "Synthesized rollup of all completed & failed sub-agents",
+            ),
+            make(
+                "kill",
+                "Cancel one or all active sub-agents (/agents kill <ID|all>)",
+            ),
+            make(
+                "list",
+                "List active & recent background agents and worktrees",
+            ),
             make("tail", "Tail the last N output lines of agent #<ID>"),
             make(
                 "diff",
                 "Show git status & diffstat in agent #<ID>'s workspace",
             ),
-            make("steer", "Send live steering directive to agent #<ID>"),
             make(
                 "ask",
                 "Continue finished sub-agent #<ID> with a follow-up ask",
@@ -23411,7 +24661,13 @@ fn subcommand_popup_items(cmd: &str, fleet_items: &[(String, String)]) -> Vec<Po
             make("status", "Show current notification state"),
         ],
         "/fleet" => vec![
+            make(
+                "board",
+                "Unified workspace, fleet health, agents & queue board",
+            ),
+            make("health", "Live health, latency & circuit-breaker matrix"),
             make("status", "Live GPU table with tok/s & active worker slots"),
+            make("route", "Pin sticky task-class route (<CLASS> <PROFILE>)"),
             make("list", "List configured fleet profiles"),
             make("use", "Switch active session model to fleet profile <ID>"),
             make("assign", "Spawn sub-agent pinned to <PROFILE> <ASK>"),
@@ -23421,16 +24677,42 @@ fn subcommand_popup_items(cmd: &str, fleet_items: &[(String, String)]) -> Vec<Po
             ),
             make("discover", "Scan local/LAN endpoints for OpenAI models"),
         ],
-        "/distribute" | "/fanout" | "/parallel" | "/swarm" => vec![make(
-            "--queue",
-            "Fan out all queued Asks across healthy fleet GPUs in parallel",
-        )],
+        "/distribute" | "/fanout" | "/parallel" | "/swarm" => vec![
+            make("--strategy race", "Race N profiles; first valid wins"),
+            make("--strategy consensus", "Compare N models side-by-side"),
+            make(
+                "--strategy pipeline",
+                "Chain stages sequentially via --after",
+            ),
+            make("--strategy map-reduce", "Parallel map + chained reducer"),
+            make(
+                "--profiles",
+                "Restrict distribution to explicit comma-separated IDs",
+            ),
+            make(
+                "--queue",
+                "Fan out all queued Asks across healthy fleet GPUs",
+            ),
+        ],
+        "/incidents" | "/warnings" | "/errors" | "/failures" => vec![
+            make("list", "Show session failure incident ledger"),
+            make("clear", "Clear recorded session incidents"),
+        ],
+        "/retry" => vec![
+            make(
+                "--model",
+                "Retry last failed Ask on a fallback model/profile",
+            ),
+            make("--with", "Retry last failed Ask with extra steering hint"),
+        ],
         "/bg" | "/spawn" => vec![
             make(
                 "--profile",
                 "Pin background sub-agent to fleet profile <ID>",
             ),
             make("--role", "Assign role (planner|coder|reviewer|research)"),
+            make("--after", "Chain execution after sub-agent #<ID> completes"),
+            make("--repo", "Target a specific repository path or name"),
         ],
         "/copy" => vec![make("code", "Copy only the last fenced code block")],
         "/export" => vec![
@@ -24752,12 +26034,14 @@ pub fn route_live_run_line(
         });
     }
     if let Some(num_str) = trimmed
-        .strip_prefix("/queue next ")
+        .strip_prefix("/queue promote ")
+        .or_else(|| trimmed.strip_prefix("/q promote "))
+        .or_else(|| trimmed.strip_prefix("/queue next "))
         .or_else(|| trimmed.strip_prefix("/q next "))
         .map(str::trim)
     {
-        let Ok(pos) = num_str.parse::<usize>() else {
-            return Some("Use /queue next <1-based-index>.\n".to_owned());
+        let Ok(pos) = num_str.trim_start_matches('#').parse::<usize>() else {
+            return Some("Use /q promote <1-based-index>.\n".to_owned());
         };
         let promoted = match live_queue.lock() {
             Ok(mut guard) => {
@@ -24787,6 +26071,137 @@ pub fn route_live_run_line(
             }
             None => format!("[Queue] No live-queued Ask at position #{pos}.\n"),
         });
+    }
+    if let Some(prio_args) = trimmed
+        .strip_prefix("/queue priority ")
+        .or_else(|| trimmed.strip_prefix("/q priority "))
+        .map(str::trim)
+    {
+        let mut sp = prio_args.split_whitespace();
+        let pos = sp
+            .next()
+            .and_then(|s| s.trim_start_matches('#').parse::<usize>().ok());
+        let tier = sp.next().map(str::to_ascii_lowercase);
+        if let (Some(idx), Some(t)) = (pos, tier)
+            && matches!(t.as_str(), "high" | "normal" | "low")
+        {
+            let updated = match live_queue.lock() {
+                Ok(mut guard) => {
+                    if idx == 0 || idx > guard.len() {
+                        None
+                    } else {
+                        let base = strip_queue_priority_tag(&guard[idx - 1]).to_owned();
+                        let tagged = match t.as_str() {
+                            "high" => format!("[HIGH] {base}"),
+                            "low" => format!("[LOW] {base}"),
+                            _ => base,
+                        };
+                        guard[idx - 1] = tagged.clone();
+                        sort_ask_queue_by_priority(&mut guard);
+                        Some(tagged)
+                    }
+                }
+                Err(poisoned) => {
+                    let mut guard = poisoned.into_inner();
+                    if idx == 0 || idx > guard.len() {
+                        None
+                    } else {
+                        let base = strip_queue_priority_tag(&guard[idx - 1]).to_owned();
+                        let tagged = match t.as_str() {
+                            "high" => format!("[HIGH] {base}"),
+                            "low" => format!("[LOW] {base}"),
+                            _ => base,
+                        };
+                        guard[idx - 1] = tagged.clone();
+                        sort_ask_queue_by_priority(&mut guard);
+                        Some(tagged)
+                    }
+                }
+            };
+            return Some(match updated {
+                Some(ask) => format!("[Queue] Set Ask #{idx} priority -> {t}: {ask}\n"),
+                None => format!("[Queue] No live-queued Ask at position #{idx}.\n"),
+            });
+        }
+        return Some("Use /q priority <N> <high|normal|low>.\n".to_owned());
+    }
+    if let Some(edit_args) = trimmed
+        .strip_prefix("/queue edit ")
+        .or_else(|| trimmed.strip_prefix("/q edit "))
+        .map(str::trim)
+    {
+        if let Some((num_s, repl)) = edit_args.split_once(char::is_whitespace)
+            && let Ok(idx) = num_s.trim().trim_start_matches('#').parse::<usize>()
+            && !repl.trim().is_empty()
+        {
+            let replacement = repl.trim().to_owned();
+            let ok = match live_queue.lock() {
+                Ok(mut guard) => {
+                    if idx == 0 || idx > guard.len() {
+                        false
+                    } else {
+                        guard[idx - 1] = replacement.clone();
+                        true
+                    }
+                }
+                Err(poisoned) => {
+                    let mut guard = poisoned.into_inner();
+                    if idx == 0 || idx > guard.len() {
+                        false
+                    } else {
+                        guard[idx - 1] = replacement.clone();
+                        true
+                    }
+                }
+            };
+            return Some(if ok {
+                format!("[Queue] Updated Ask #{idx}: {replacement}\n")
+            } else {
+                format!("[Queue] No live-queued Ask at position #{idx}.\n")
+            });
+        }
+        return Some("Use /q edit <N> <NEW_ASK>.\n".to_owned());
+    }
+    if let Some(mv_args) = trimmed
+        .strip_prefix("/queue move ")
+        .or_else(|| trimmed.strip_prefix("/q move "))
+        .map(str::trim)
+    {
+        let mut sp = mv_args.split_whitespace();
+        let f = sp
+            .next()
+            .and_then(|s| s.trim_start_matches('#').parse::<usize>().ok());
+        let t = sp
+            .next()
+            .and_then(|s| s.trim_start_matches('#').parse::<usize>().ok());
+        if let (Some(from), Some(to)) = (f, t) {
+            let moved = match live_queue.lock() {
+                Ok(mut guard) => {
+                    if from == 0 || to == 0 || from > guard.len() || to > guard.len() {
+                        None
+                    } else {
+                        let item = guard.remove(from - 1);
+                        guard.insert(to - 1, item.clone());
+                        Some(item)
+                    }
+                }
+                Err(poisoned) => {
+                    let mut guard = poisoned.into_inner();
+                    if from == 0 || to == 0 || from > guard.len() || to > guard.len() {
+                        None
+                    } else {
+                        let item = guard.remove(from - 1);
+                        guard.insert(to - 1, item.clone());
+                        Some(item)
+                    }
+                }
+            };
+            return Some(match moved {
+                Some(ask) => format!("[Queue] Moved Ask #{from} -> #{to}: {ask}\n"),
+                None => "[Queue] Invalid positions for /q move <FROM> <TO>.\n".to_owned(),
+            });
+        }
+        return Some("Use /q move <FROM> <TO>.\n".to_owned());
     }
     if trimmed == "/steer clear" || trimmed == "/s clear" {
         let cleared = match steering_inbox.lock() {
@@ -25711,6 +27126,7 @@ pub async fn start_repl(
                 } else {
                     match session.last_turn_state.as_str() {
                         "failed" => "✗ FAILED (/retry · /why)".to_owned(),
+                        "partial" => "◐ PARTIAL (/why · /retry)".to_owned(),
                         "cancelled" => "⊘ CANCELLED (/retry)".to_owned(),
                         "passed" => match session.last_turn_duration_s {
                             Some(s) if s >= 0.1 => {
@@ -25722,23 +27138,39 @@ pub async fn start_repl(
                     }
                 };
                 let mut parts = vec![format!("{state_pill} │ {repo_label} │ {model} ({effort})")];
-                let (bg_running, bg_done) = match session.bg_agents.lock() {
+                let (bg_running, bg_done, bg_failed) = match session.bg_agents.lock() {
                     Ok(g) => (
                         g.iter().filter(|a| a.status == "running").count(),
-                        g.iter().filter(|a| a.status != "running").count(),
+                        g.iter().filter(|a| a.status == "done").count(),
+                        g.iter().filter(|a| a.status == "failed").count(),
                     ),
                     Err(p) => {
                         let g = p.into_inner();
                         (
                             g.iter().filter(|a| a.status == "running").count(),
-                            g.iter().filter(|a| a.status != "running").count(),
+                            g.iter().filter(|a| a.status == "done").count(),
+                            g.iter().filter(|a| a.status == "failed").count(),
                         )
                     }
                 };
                 if bg_running > 0 {
-                    parts.push(format!("⚡ {bg_running} agents (/agents)"));
+                    let mut seg = format!("⚡ {bg_running} run");
+                    if bg_done > 0 {
+                        seg.push_str(&format!(" · ✓ {bg_done}"));
+                    }
+                    if bg_failed > 0 {
+                        seg.push_str(&format!(" · ✗ {bg_failed}"));
+                    }
+                    seg.push_str(" (/agents)");
+                    parts.push(seg);
+                } else if bg_failed > 0 {
+                    parts.push(format!("✗ {bg_failed} bg fail · ✓ {bg_done} (/agents)"));
                 } else if bg_done > 0 {
                     parts.push(format!("✓ {bg_done} bg (/agents)"));
+                }
+                let open_incidents = session.incidents.iter().filter(|i| !i.retried).count();
+                if open_incidents > 0 {
+                    parts.push(format!("⚠ {open_incidents} inc"));
                 }
                 if !session.ask_queue.is_empty() {
                     if session.queue_paused {
@@ -25779,7 +27211,7 @@ pub async fn start_repl(
             } else {
                 match session.last_turn_state.as_str() {
                     "failed" => "red",
-                    "cancelled" => "warn",
+                    "cancelled" | "partial" => "warn",
                     "passed" => "green",
                     _ if session.queue_paused && !session.ask_queue.is_empty() => "warn",
                     _ => "label",
@@ -26505,9 +27937,15 @@ pub async fn start_repl(
         match dispatch_result {
             Ok(ShellAction::Continue(out)) => {
                 run_succeeded = !output_indicates_failure_or_unverified(&out);
+                let is_partial = run_succeeded && output_indicates_partial_success(&out);
                 let cmd_trim = trimmed_line.trim();
-                if !cmd_trim.starts_with("/why") && !cmd_trim.starts_with("/err") {
-                    session.last_turn_state = if run_succeeded {
+                if !cmd_trim.starts_with("/why")
+                    && !cmd_trim.starts_with("/err")
+                    && !cmd_trim.starts_with("/incidents")
+                {
+                    session.last_turn_state = if is_partial {
+                        "partial".to_owned()
+                    } else if run_succeeded {
                         "passed".to_owned()
                     } else {
                         "failed".to_owned()
@@ -26621,6 +28059,9 @@ pub async fn start_repl(
                 };
                 session.last_turn_duration_s = Some(turn_wall_secs);
                 session.last_error = Some((err.name, err.message.clone()));
+                if !is_cancel {
+                    session.record_incident(&err, "turn", &trimmed_line);
+                }
                 if !trimmed_line.trim().starts_with("/retry")
                     && !trimmed_line.trim().starts_with("/why")
                 {
@@ -29264,6 +30705,153 @@ mod tests {
         assert!(
             matches!(cl, ShellAction::Continue(ref s) if s.contains("w39-meta") && s.contains("Barberlytics Rust Port") && s.contains("turn(s)"))
         );
+
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn wave40_working_status_incidents_queue_agents_fleet_distribution() -> Result<(), Error>
+    {
+        let root = std::env::temp_dir().join(format!("roster-w40-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).map_err(|e| Error::new("Error", e.to_string()))?;
+        let env = Value::object(vec![("HOME", Value::string(&root.display().to_string()))]);
+        let mut session = ShellSession::new(&root, &root, &env, false)?;
+        session.color = false;
+
+        let (spin_norm, _) = format_spinner_line_with_idle(
+            "⠋",
+            "Running tool cargo test",
+            ("4.2s", "12.0s"),
+            "DeepSeek",
+            120,
+            false,
+            2,
+        );
+        assert!(spin_norm.contains("✓ PLAN › ✓ RUN › ● VERIFY"));
+        assert!(!spin_norm.contains("waiting"));
+        let (spin_stall, _) = format_spinner_line_with_idle(
+            "⠋",
+            "Thinking",
+            ("28.0s", "40.0s"),
+            "DeepSeek",
+            120,
+            false,
+            28,
+        );
+        assert!(spin_stall.contains("● PLAN › ○ RUN › ○ VERIFY"));
+        assert!(spin_stall.contains("⏳ waiting 28s"));
+
+        let auth_err = Error::new("Error", "HTTP 401 unauthorized API key");
+        assert_eq!(classify_error_category(&auth_err), "Auth");
+        session.record_incident(&auth_err, "turn", "/tools");
+        let inc_list = session.dispatch_line("/incidents").await?;
+        assert!(
+            matches!(inc_list, ShellAction::Continue(ref s) if s.contains("[Auth") && s.contains("#1"))
+        );
+        let why_1 = session.dispatch_line("/why #1").await?;
+        assert!(matches!(why_1, ShellAction::Continue(ref s) if s.contains("Incident #1 [Auth]")));
+        let retry_1 = session
+            .dispatch_line("/retry #1 --with \"retry safely\"")
+            .await?;
+        assert!(
+            matches!(retry_1, ShellAction::Continue(ref s) if s.contains("Tools") || s.contains("Built-in"))
+        );
+        let inc_clr = session.dispatch_line("/incidents clear").await?;
+        assert!(matches!(inc_clr, ShellAction::Continue(ref s) if s.contains("Cleared 1")));
+
+        let _ = session.dispatch_line("/queue first low task").await?;
+        let _ = session.dispatch_line("/queue second normal task").await?;
+        let _ = session.dispatch_line("/queue third urgent task").await?;
+        let prio = session.dispatch_line("/queue priority 3 high").await?;
+        assert!(
+            matches!(prio, ShellAction::Continue(ref s) if s.contains("[HIGH] third urgent task"))
+        );
+        assert!(session.ask_queue[0].starts_with("[HIGH] third urgent task"));
+        let prom = session.dispatch_line("/queue promote 2").await?;
+        assert!(
+            matches!(prom, ShellAction::Continue(ref s) if s.contains("Promoted queued Ask 2 -> 1"))
+        );
+        let live_steer =
+            std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
+        let live_q = std::sync::Arc::new(std::sync::Mutex::new(vec![
+            "alpha".to_owned(),
+            "beta".to_owned(),
+        ]));
+        let lq_prio =
+            route_live_run_line("/q priority 2 high", &live_steer, &live_q).unwrap_or_default();
+        assert!(lq_prio.contains("[HIGH] beta"));
+        let lq_edit = route_live_run_line("/q edit 2 alpha updated", &live_steer, &live_q)
+            .unwrap_or_default();
+        assert!(lq_edit.contains("Updated Ask #2: alpha updated"));
+        let lq_mv = route_live_run_line("/q move 2 1", &live_steer, &live_q).unwrap_or_default();
+        assert!(lq_mv.contains("Moved Ask #2 -> #1"));
+
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn wave40_subagents_and_fleet_distribution() -> Result<(), Error> {
+        let root = std::env::temp_dir().join(format!("roster-w40b-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).map_err(|e| Error::new("Error", e.to_string()))?;
+        let env = Value::object(vec![("HOME", Value::string(&root.display().to_string()))]);
+        let mut session = ShellSession::new(&root, &root, &env, false)?;
+        session.color = false;
+
+        let sp1 = session
+            .dispatch_line("/agents spawn --role planner /tools")
+            .await?;
+        assert!(matches!(sp1, ShellAction::Continue(ref s) if s.contains("Spawned sub-agent #1")));
+        let sp2 = session.dispatch_line("/agents after 1 /tools").await?;
+        assert!(matches!(sp2, ShellAction::Continue(ref s) if s.contains("waits for #1")));
+        let _ = session.dispatch_line("/agents wait all").await?;
+        let top = session.dispatch_line("/agents top").await?;
+        assert!(
+            matches!(top, ShellAction::Continue(ref s) if s.contains("Sub-Agents Command Center") && s.contains("✓ COMPLETED"))
+        );
+        let logs = session.dispatch_line("/agents logs 2").await?;
+        assert!(
+            matches!(logs, ShellAction::Continue(ref s) if s.contains("Dependency #1 completed"))
+        );
+        let sum = session.dispatch_line("/agents summary").await?;
+        assert!(
+            matches!(sum, ShellAction::Continue(ref s) if s.contains("Sub-Agent Rollup: 2 done"))
+        );
+
+        let rt_set = session
+            .dispatch_line("/fleet route review deepseek")
+            .await?;
+        assert!(
+            matches!(rt_set, ShellAction::Continue(ref s) if s.contains("review` -> `deepseek"))
+        );
+        let rt_ls = session.dispatch_line("/fleet route list").await?;
+        assert!(
+            matches!(rt_ls, ShellAction::Continue(ref s) if s.contains("review") && s.contains("deepseek"))
+        );
+        let board = session.dispatch_line("/fleet board").await?;
+        assert!(
+            matches!(board, ShellAction::Continue(ref s) if s.contains("Fleet Command Board") && s.contains("review->deepseek"))
+        );
+        let race = session
+            .dispatch_line("/distribute --strategy race /tools")
+            .await?;
+        assert!(matches!(race, ShellAction::Continue(ref s) if s.contains("Race Winner")));
+        let cons = session
+            .dispatch_line("/distribute --strategy consensus /tools")
+            .await?;
+        assert!(matches!(cons, ShellAction::Continue(ref s) if s.contains("Consensus Comparison")));
+        let pipe = session
+            .dispatch_line("/distribute --strategy pipeline /tools ; /tools")
+            .await?;
+        assert!(matches!(pipe, ShellAction::Continue(ref s) if s.contains("2-stage pipeline")));
+        let mr = session
+            .dispatch_line("/distribute --strategy map-reduce /tools ; /tools")
+            .await?;
+        assert!(matches!(mr, ShellAction::Continue(ref s) if s.contains("Map-Reduce")));
+        let _ = session.dispatch_line("/agents wait all").await?;
 
         let _ = fs::remove_dir_all(&root);
         Ok(())
