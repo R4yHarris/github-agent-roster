@@ -2178,6 +2178,12 @@ fn infrastructure_failure_classifier_and_diagnostic_extractor_separate_env_error
     );
     assert_eq!(
         coder::classify_infrastructure_failure(
+            "E   ModuleNotFoundError: No module named 'codehilite'\n35 failed in 0.14s"
+        ),
+        None
+    );
+    assert_eq!(
+        coder::classify_infrastructure_failure(
             "ModuleNotFoundError: No module named 'pytest'\n0 passed"
         ),
         Some("missing Python module")
@@ -2196,6 +2202,50 @@ fn infrastructure_failure_classifier_and_diagnostic_extractor_separate_env_error
     assert!(excerpt.contains("error[E0308]: mismatched types"));
     assert!(excerpt.contains("test result: FAILED"));
 
+    assert_eq!(
+        coder::classify_infrastructure_failure(
+            "E   ModuleNotFoundError: No module named 'fenced_code'\n=== 1 failed, 54 deselected in 0.05s ==="
+        ),
+        None
+    );
+    assert_eq!(
+        coder::extract_polyglot_failure_count(
+            "test result: FAILED. 175 passed; 1 failed; 0 ignored;"
+        )
+        .ok()
+        .flatten(),
+        Some(1)
+    );
+    assert_eq!(
+        coder::extract_polyglot_failure_count("Tests run: 8, Failures: 1, Errors: 2")
+            .ok()
+            .flatten(),
+        Some(3)
+    );
+    assert_eq!(
+        coder::extract_polyglot_failure_count("Total: 32, Errors: 1, Failed: 2, Skipped: 0")
+            .ok()
+            .flatten(),
+        Some(3)
+    );
+    assert_eq!(
+        coder::extract_polyglot_failure_count("Failed:     4, Passed:    34, Skipped:     0")
+            .ok()
+            .flatten(),
+        Some(4)
+    );
+    assert_eq!(
+        coder::extract_polyglot_failure_count("=== 19 failed, 7 passed, 19 skipped in 0.32s ===")
+            .ok()
+            .flatten(),
+        Some(19)
+    );
+    assert_eq!(
+        coder::extract_polyglot_failure_count("Tests  2 failed | 14 passed (16)")
+            .ok()
+            .flatten(),
+        Some(2)
+    );
     let mut detector = coder::ToolLoopDetector::default();
     assert!(!detector.record(0, "search_text", r#"{"query":"foo"}"#));
     assert!(!detector.record(0, "search_text", r#"{"query":"foo"}"#));

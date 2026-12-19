@@ -5,13 +5,26 @@ use super::*;
 pub fn counterfactual_names(file: &str, source: &Text) -> Result<Vec<Text>, Error> {
     if file.ends_with(".rs") {
         let source = source.to_utf8()?;
-        return Ok(regex(
-            r"(?s)#\[\s*(?:(?:tokio|async_std)::)?test(?:\s*\([^]]*\))?\s*\]\s*(?:#\[[^\]]*\]\s*)*(?:async\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)",
-        )?
-        .captures_iter(&source)
-        .filter_map(|capture| capture.get(1))
-        .map(|name| Text::from(name.as_str()))
-        .collect());
+        let re = regex(
+            r"(?s)((?:#\[[^\]]*\]\s*)*)#\[\s*(?:(?:tokio|async_std)::)?test(?:\s*\([^]]*\))?\s*\]\s*((?:#\[[^\]]*\]\s*)*)(?:async\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)",
+        )?;
+        let mut out = Vec::new();
+        for capture in re.captures_iter(&source) {
+            let before = capture.get(1).map_or("", |m| m.as_str());
+            let after = capture.get(2).map_or("", |m| m.as_str());
+            let attrs = format!("{before}\n{after}");
+            if attrs.contains("#[ignore")
+                || attrs.contains("miri")
+                || attrs.contains("wasm32")
+                || attrs.contains("target_pointer_width = \"32\"")
+            {
+                continue;
+            }
+            if let Some(name) = capture.get(3) {
+                out.push(Text::from(name.as_str()));
+            }
+        }
+        return Ok(out);
     }
     let mut names = Vec::new();
     let units = &source.0;
@@ -195,7 +208,7 @@ fn code_slice(source: &str, start: usize, end: usize) -> &str {
 pub fn is_test_file(file: &str) -> Result<bool, Error> {
     let normalized = file.replace('\\', "/");
     Ok(regex(
-        r"\.(test|spec)\.[cm]?[jt]s$|(^|/)(tests?|__tests__)/.+\.[cm]?[jt]s$|(^|/)tests/.+\.rs$|(_test|_tests|tests)\.rs$",
+        r"\.(test|spec)(?:-d)?\.[cm]?[jt]s$|(^|/)(tests?|__tests__)/.+\.[cm]?[jt]s$|(^|/)tests/.+\.rs$|(_test|_tests|tests)\.rs$",
     )?
     .is_match(&normalized))
 }

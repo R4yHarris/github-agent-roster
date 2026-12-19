@@ -183,6 +183,28 @@ pub fn resolve_case_insensitive_path(cand: &Path) -> Option<PathBuf> {
     acc.exists().then_some(acc)
 }
 
+pub fn percent_decode_uri_path(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            )
+        {
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| raw.to_owned())
+}
+
 pub fn resolve_attachment_candidate(raw: &str, cwd: &Path, env: &Value) -> Option<PathBuf> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > 2048 {
@@ -196,13 +218,14 @@ pub fn resolve_attachment_candidate(raw: &str, cwd: &Path, env: &Value) -> Optio
         trimmed
     };
     let without_scheme = if let Some(rest) = unquoted.strip_prefix("file:///") {
-        if cfg!(windows) && rest.as_bytes().get(1) == Some(&b':') {
-            rest.to_owned()
+        let decoded = percent_decode_uri_path(rest);
+        if cfg!(windows) && decoded.as_bytes().get(1) == Some(&b':') {
+            decoded
         } else {
-            format!("/{rest}")
+            format!("/{decoded}")
         }
     } else if let Some(rest) = unquoted.strip_prefix("file://") {
-        rest.to_owned()
+        percent_decode_uri_path(rest)
     } else {
         unquoted.to_owned()
     };
@@ -309,6 +332,39 @@ fn starts_like_file_drop(input: &str) -> bool {
     false
 }
 
+fn unescape_posix_path_token(raw: &str) -> Option<(String, String)> {
+    if !raw.contains('\\') {
+        return None;
+    }
+    let mut path = String::new();
+    let mut chars = raw.char_indices().peekable();
+    let mut end_idx = raw.len();
+    while let Some((idx, ch)) = chars.next() {
+        if ch == '\\' {
+            if let Some((_, next_ch)) = chars.peek().copied() {
+                if matches!(
+                    next_ch,
+                    ' ' | '(' | ')' | '[' | ']' | '\'' | '"' | '&' | ';'
+                ) {
+                    path.push(next_ch);
+                    chars.next();
+                    continue;
+                }
+            }
+            path.push(ch);
+        } else if ch.is_whitespace() {
+            end_idx = idx;
+            break;
+        } else {
+            path.push(ch);
+        }
+    }
+    if path.is_empty() {
+        return None;
+    }
+    Some((path, raw[end_idx..].trim().to_owned()))
+}
+
 pub fn detect_file_drop(user_input: &str, cwd: &Path, env: &Value) -> Option<FileDropMatch> {
     let raw_trimmed = user_input.trim();
     let stripped = raw_trimmed
@@ -324,6 +380,16 @@ pub fn detect_file_drop(user_input: &str, cwd: &Path, env: &Value) -> Option<Fil
             is_image,
             remainder: String::new(),
         });
+    }
+    if let Some((unescaped, remainder)) = unescape_posix_path_token(stripped) {
+        if let Some(resolved) = resolve_attachment_candidate(&unescaped, cwd, env) {
+            let is_image = is_image_path(&resolved);
+            return Some(FileDropMatch {
+                path: resolved,
+                is_image,
+                remainder,
+            });
+        }
     }
     let first_char = stripped.chars().next()?;
     if matches!(first_char, '"' | '\'') {
@@ -373,6 +439,40 @@ pub fn detect_file_drop(user_input: &str, cwd: &Path, env: &Value) -> Option<Fil
 
 pub fn detect_file_drops(user_input: &str, cwd: &Path, env: &Value) -> Vec<FileDropMatch> {
     let mut matches = Vec::new();
+    let normalized = user_input.replace("\r\n", "\n").replace('\r', "\n");
+    if normalized.contains('\n') {
+        let lines: Vec<&str> = normalized
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
+        let mut idx = 0_usize;
+        while idx < lines.len() && matches.len() < 16 {
+            let line = lines[idx];
+            let Some(mut hit) = detect_file_drop(line, cwd, env) else {
+                break;
+            };
+            idx += 1;
+            let mut rest_parts = Vec::new();
+            if !hit.remainder.is_empty() {
+                rest_parts.push(hit.remainder.clone());
+            }
+            if idx < lines.len() {
+                rest_parts.push(lines[idx..].join("\n"));
+            }
+            hit.remainder = rest_parts.join("\n").trim().to_owned();
+            matches.push(hit);
+            if !matches.last().is_some_and(|m| m.remainder.is_empty())
+                && idx < lines.len()
+                && detect_file_drop(lines[idx], cwd, env).is_none()
+            {
+                break;
+            }
+        }
+        if !matches.is_empty() {
+            return matches;
+        }
+    }
     let mut remaining = user_input.trim().to_owned();
     while matches.len() < 16 && !remaining.is_empty() {
         let Some(hit) = detect_file_drop(&remaining, cwd, env) else {
@@ -382,6 +482,59 @@ pub fn detect_file_drops(user_input: &str, cwd: &Path, env: &Value) -> Vec<FileD
         matches.push(hit);
     }
     matches
+}
+
+pub fn extract_inline_pasted_paths(user_input: &str, cwd: &Path, env: &Value) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let chars: Vec<(usize, char)> = user_input.char_indices().collect();
+    let mut i = 0_usize;
+    while i < chars.len() && found.len() < 16 {
+        let (start_byte, ch) = chars[i];
+        if matches!(ch, '"' | '\'') {
+            let mut j = i + 1;
+            while j < chars.len() && chars[j].1 != ch {
+                j += 1;
+            }
+            if j < chars.len() {
+                let inner_start = start_byte + ch.len_utf8();
+                let inner_end = chars[j].0;
+                let candidate = user_input[inner_start..inner_end].trim();
+                if starts_like_file_drop(candidate)
+                    && let Some(resolved) = resolve_attachment_candidate(candidate, cwd, env)
+                    && !found.contains(&resolved)
+                {
+                    found.push(resolved);
+                }
+                i = j + 1;
+                continue;
+            }
+        }
+        if !ch.is_whitespace() && (i == 0 || chars[i - 1].1.is_whitespace()) {
+            let mut j = i;
+            while j < chars.len() && !chars[j].1.is_whitespace() {
+                j += 1;
+            }
+            let end_byte = if j < chars.len() {
+                chars[j].0
+            } else {
+                user_input.len()
+            };
+            let raw_tok = user_input[start_byte..end_byte]
+                .trim_matches(|c: char| matches!(c, ',' | ';' | '(' | ')' | '[' | ']' | '`'));
+            let cleaned = raw_tok.trim_end_matches(['.', ':', '?', '!']);
+            if !cleaned.starts_with('@')
+                && starts_like_file_drop(cleaned)
+                && let Some(resolved) = resolve_attachment_candidate(cleaned, cwd, env)
+                && !found.contains(&resolved)
+            {
+                found.push(resolved);
+            }
+            i = j;
+            continue;
+        }
+        i += 1;
+    }
+    found
 }
 
 pub fn build_session_attachment(id: usize, path: &Path) -> Result<SessionAttachment, Error> {
@@ -409,13 +562,15 @@ pub fn build_session_attachment_with_range(
         .and_then(|n| n.to_str())
         .unwrap_or("attachment")
         .to_owned();
-    let fname_lower = name.to_lowercase();
-    if fname_lower == ".env"
-        || (fname_lower.starts_with(".env.") && fname_lower != ".env.example")
-        || fname_lower.ends_with(".pem")
-        || fname_lower.ends_with(".key")
-        || fname_lower.ends_with(".pfx")
-    {
+    let is_sensitive_name = |raw_name: &str| -> bool {
+        let low = raw_name.to_ascii_lowercase();
+        low == ".env"
+            || (low.starts_with(".env.") && low != ".env.example")
+            || low.ends_with(".pem")
+            || low.ends_with(".key")
+            || low.ends_with(".pfx")
+    };
+    if is_sensitive_name(&name) {
         return Err(Error::type_error(
             "Refusing to attach secret or private-key file",
         ));
@@ -426,15 +581,22 @@ pub fn build_session_attachment_with_range(
         let mut total_bytes = 0_u64;
         let mut file_count = 0_usize;
         let mut dir_count = 0_usize;
+        let mut summary_chars = 0_usize;
+        const MAX_DIR_ENTRIES: usize = 160;
+        const MAX_SUMMARY_CHARS: usize = 12_000;
         if let Ok(rd) = fs::read_dir(path) {
             let mut top_entries: Vec<_> = rd.flatten().take(120).collect();
             top_entries.sort_by_key(|e| e.file_name());
-            for entry in top_entries {
+            'outer: for entry in top_entries {
+                if entries_list.len() >= MAX_DIR_ENTRIES || summary_chars >= MAX_SUMMARY_CHARS {
+                    break;
+                }
                 let ename = entry.file_name().to_string_lossy().to_string();
                 if matches!(
                     ename.as_str(),
                     ".git" | "node_modules" | "target" | ".worktrees"
-                ) {
+                ) || is_sensitive_name(&ename)
+                {
                     continue;
                 }
                 let Ok(emeta) = fs::symlink_metadata(entry.path()) else {
@@ -445,23 +607,35 @@ pub fn build_session_attachment_with_range(
                 }
                 if emeta.is_dir() {
                     dir_count += 1;
-                    entries_list.push(format!("[dir]  {ename}/"));
+                    let line = format!("[dir]  {ename}/");
+                    summary_chars += line.len() + 1;
+                    entries_list.push(line);
                     if let Ok(sub_rd) = fs::read_dir(entry.path()) {
                         let mut sub_entries: Vec<_> = sub_rd.flatten().take(20).collect();
                         sub_entries.sort_by_key(|e| e.file_name());
                         for sub in sub_entries {
+                            if entries_list.len() >= MAX_DIR_ENTRIES
+                                || summary_chars >= MAX_SUMMARY_CHARS
+                            {
+                                break 'outer;
+                            }
                             let sname = sub.file_name().to_string_lossy().to_string();
+                            if is_sensitive_name(&sname) {
+                                continue;
+                            }
                             if let Ok(smeta) = fs::symlink_metadata(sub.path()) {
                                 if !secure::linked(&smeta) {
                                     if smeta.is_dir() {
-                                        entries_list.push(format!("  [dir]  {ename}/{sname}/"));
+                                        let sline = format!("  [dir]  {ename}/{sname}/");
+                                        summary_chars += sline.len() + 1;
+                                        entries_list.push(sline);
                                     } else if smeta.is_file() {
                                         file_count += 1;
                                         total_bytes = total_bytes.saturating_add(smeta.len());
-                                        entries_list.push(format!(
-                                            "  [file] {ename}/{sname} ({} B)",
-                                            smeta.len()
-                                        ));
+                                        let sline =
+                                            format!("  [file] {ename}/{sname} ({} B)", smeta.len());
+                                        summary_chars += sline.len() + 1;
+                                        entries_list.push(sline);
                                     }
                                 }
                             }
@@ -470,7 +644,9 @@ pub fn build_session_attachment_with_range(
                 } else if emeta.is_file() {
                     file_count += 1;
                     total_bytes = total_bytes.saturating_add(emeta.len());
-                    entries_list.push(format!("[file] {ename} ({} B)", emeta.len()));
+                    let line = format!("[file] {ename} ({} B)", emeta.len());
+                    summary_chars += line.len() + 1;
+                    entries_list.push(line);
                 }
             }
         }

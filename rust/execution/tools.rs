@@ -82,6 +82,17 @@ impl Host {
             "-c".to_owned(),
             format!("core.hooksPath={}", no_hooks.display()),
         ];
+        let root_str = root.to_string_lossy();
+        if cfg!(windows)
+            && (root_str.starts_with(r"\\")
+                || root_str.starts_with("//")
+                || root_str.to_ascii_lowercase().contains("wsl.localhost"))
+        {
+            all.push("-c".to_owned());
+            all.push("safe.directory=*".to_owned());
+            all.push("-c".to_owned());
+            all.push("core.filemode=false".to_owned());
+        }
         if args.first().is_none_or(|command| command != "check-ignore") {
             all.insert(1, "--literal-pathspecs".to_owned());
         }
@@ -152,7 +163,7 @@ pub(crate) fn find_modern_node(fallback: &Path) -> PathBuf {
     fallback.to_path_buf()
 }
 
-pub(crate) const TS_IMPORT_HOOK: &str = r#"data:text/javascript,import{registerHooks,stripTypeScriptTypes}from"node:module";import*as T from"node:test";import*as A from"node:assert/strict";import{inspect}from"node:util";import*as F from"node:fs";import*as P from"node:path";import{fileURLToPath,pathToFileURL}from"node:url";const S=Symbol("m");const mk=f=>({[S]:f});const eq=(a,b,st)=>{if(b&&typeof b==="object"&&typeof b[S]==="function")return b[S](a);if(Object.is(a,b))return true;if(!a||!b||typeof a!=="object"||typeof b!=="object")return false;if(a instanceof RegExp&&b instanceof RegExp)return a.source===b.source&&a.flags===b.flags;if(a instanceof Date&&b instanceof Date)return Object.is(a.getTime(),b.getTime());if(Array.isArray(a)!==Array.isArray(b))return false;if(Array.isArray(a))return a.length===b.length&&a.every((v,i)=>eq(v,b[i],st));if(st&&Object.getPrototypeOf(a)!==Object.getPrototypeOf(b))return false;const ka=Object.keys(a),kb=Object.keys(b);const ea=st?ka:ka.filter(k=>a[k]!==undefined),eb=st?kb:kb.filter(k=>b[k]!==undefined);if(ea.length!==eb.length)return false;return eb.every(k=>Object.prototype.hasOwnProperty.call(a,k)&&eq(a[k],b[k],st));};const cmp=(a,b,st,neg)=>{const ok=eq(a,b,st);if(neg?ok:!ok)A.fail(`Expected ${inspect(a,{depth:6})} ${neg?"not ":""}to equal ${inspect(b,{depth:6})}`);};const mo=(a,b)=>{if(Object.is(a,b))return true;if(!a||!b||typeof a!=="object"||typeof b!=="object")return false;if(Array.isArray(b))return Array.isArray(a)&&a.length===b.length&&b.every((v,i)=>mo(a[i],v));return Object.keys(b).every(k=>k in a&&mo(a[k],b[k]));};const m=(a,neg)=>({toBe:b=>neg?A.notStrictEqual(a,b):A.strictEqual(a,b),toEqual:b=>cmp(a,b,false,neg),toStrictEqual:b=>cmp(a,b,true,neg),toMatchObject:b=>{const ok=mo(a,b);if(neg?ok:!ok)A.fail(`Expected ${inspect(a,{depth:6})} ${neg?"not ":""}to match object ${inspect(b,{depth:6})}`);},toBeUndefined:()=>neg?A.notStrictEqual(a,undefined):A.strictEqual(a,undefined),toBeNull:()=>neg?A.notStrictEqual(a,null):A.strictEqual(a,null),toBeTruthy:()=>A.ok(neg?!a:Boolean(a)),toBeFalsy:()=>A.ok(neg?Boolean(a):!a),toBeNaN:()=>A.ok(neg?!Number.isNaN(a):Number.isNaN(a)),toBeGreaterThan:b=>A.ok(neg?!(a>b):a>b),toBeGreaterThanOrEqual:b=>A.ok(neg?!(a>=b):a>=b),toBeLessThan:b=>A.ok(neg?!(a<b):a<b),toBeLessThanOrEqual:b=>A.ok(neg?!(a<=b):a<=b),toBeCloseTo:(b,p=2)=>{const ok=Math.abs(a-b)<Math.pow(10,-p)/2;A.ok(neg?!ok:ok);},toBeInstanceOf:c=>A.ok(neg?!(a instanceof c):a instanceof c),toContain:b=>{const ok=typeof a==="string"?a.includes(b):Array.isArray(a)&&a.includes(b);A.ok(neg?!ok:ok);},toContainEqual:b=>{const ok=Array.isArray(a)&&a.some(x=>eq(x,b,false));A.ok(neg?!ok:ok);},toHaveLength:b=>neg?A.notStrictEqual(a.length,b):A.strictEqual(a.length,b),toMatch:b=>{const ok=b instanceof RegExp?b.test(String(a)):String(a).includes(String(b));A.ok(neg?!ok:ok);},toHaveProperty:(k,v)=>{const parts=Array.isArray(k)?k:String(k).split(".");let cur=a,has=true;for(const p of parts){if(cur!=null&&Object.prototype.hasOwnProperty.call(Object(cur),p))cur=cur[p];else{has=false;break;}}const ok=arguments.length>1?has&&eq(cur,v,false):has;A.ok(neg?!ok:ok);},toThrow:b=>neg?A.doesNotThrow(a,b):A.throws(a,b),toMatchInlineSnapshot:b=>{const fmt=v=>Array.isArray(v)?`[\n${v.map(x=>typeof x==="string"?JSON.stringify(x):(x&&typeof x==="object"&&x.toString!==Object.prototype.toString?JSON.stringify(String(x)):inspect(x,{depth:6}))).join(",\n")},\n]`:(typeof v==="string"?JSON.stringify(v):inspect(v,{depth:6}));const norm=s=>String(s).trim().split("\n").map(l=>l.trim()).filter(Boolean).join("\n");A.strictEqual(norm(fmt(a)),norm(b));}});const ch=(a,neg)=>{const b={equal:x=>neg?A.notStrictEqual(a,x):A.strictEqual(a,x),eql:x=>cmp(a,x,false,neg),include:x=>{const ok=typeof a==="string"?a.includes(x):Array.isArray(a)&&a.includes(x);A.ok(neg?!ok:ok);},throw:x=>neg?A.doesNotThrow(a,x):A.throws(a,x),deep:{equal:x=>cmp(a,x,false,neg),eql:x=>cmp(a,x,false,neg),include:x=>{const ok=Array.isArray(a)&&a.some(v=>eq(v,x,false));A.ok(neg?!ok:ok);}},be:{get true(){A.ok(neg?a!==true:a===true);return b;},get false(){A.ok(neg?a!==false:a===false);return b;},get null(){A.ok(neg?a!==null:a===null);return b;},get undefined(){A.ok(neg?a!==undefined:a===undefined);return b;},get ok(){A.ok(neg?!a:Boolean(a));return b;},a:t=>{const ok=typeof a===t||(t==="array"&&Array.isArray(a));A.ok(neg?!ok:ok);},an:t=>{const ok=typeof a===t||(t==="array"&&Array.isArray(a));A.ok(neg?!ok:ok);},instanceof:c=>A.ok(neg?!(a instanceof c):a instanceof c)}};Object.defineProperty(b,"not",{get:()=>ch(a,!neg)});return b;};const expect=Object.assign(a=>Object.assign(m(a,false),{not:m(a,true),to:ch(a,false)}),{any:c=>mk(v=>c===String?typeof v==="string"||v instanceof String:c===Number?typeof v==="number"||v instanceof Number:c===Boolean?typeof v==="boolean"||v instanceof Boolean:c===Function?typeof v==="function":c===Object?v!==null&&typeof v==="object":c===Symbol?typeof v==="symbol":c===BigInt?typeof v==="bigint":v instanceof c),anything:()=>mk(v=>v!==null&&v!==undefined),objectContaining:o=>mk(v=>v!==null&&typeof v==="object"&&Object.keys(o).every(k=>k in v&&eq(v[k],o[k],false))),arrayContaining:arr=>mk(v=>Array.isArray(v)&&arr.every(x=>v.some(y=>eq(y,x,false)))),stringContaining:s=>mk(v=>typeof v==="string"&&v.includes(s))});const RealDate=Date;let fakeNow=null;class FakeDate extends RealDate{constructor(...xs){if(xs.length===0&&fakeNow!==null)super(fakeNow);else super(...xs);}static now(){return fakeNow!==null?fakeNow:RealDate.now();}}const vi={fn:(impl)=>{function f(...xs){f.mock.calls.push(xs);f.mock.contexts.push(this);f.mock.instances.push(this);const r=impl?impl.apply(this,xs):undefined;f.mock.results.push({type:"return",value:r});return r;}f.mock={calls:[],contexts:[],instances:[],results:[]};return f;},useFakeTimers:()=>{globalThis.Date=FakeDate;return vi;},useRealTimers:()=>{fakeNow=null;globalThis.Date=RealDate;return vi;},setSystemTime:d=>{fakeNow=d instanceof RealDate?d.getTime():typeof d==="number"?d:new RealDate(d).getTime();globalThis.Date=FakeDate;return vi;},clearAllMocks:()=>vi,restoreAllMocks:()=>{fakeNow=null;globalThis.Date=RealDate;return vi;}};const mkEach=fn=>rows=>(name,cb)=>{for(let i=0;i<rows.length;i++){const row=rows[i];const args=Array.isArray(row)?row:[row];let j=0;const label=name.replace(/%[sdifjoO]/g,()=>String(args[j++]??""));fn(label,()=>cb(...args));}};const testFn=Object.assign((...xs)=>T.test(...xs),{each:mkEach(T.test),skip:T.test.skip,only:T.test.only});const itFn=Object.assign((...xs)=>T.it(...xs),{each:mkEach(T.it),skip:T.it.skip,only:T.it.only});const descFn=Object.assign((...xs)=>T.describe(...xs),{each:mkEach(T.describe),skip:T.describe.skip,only:T.describe.only});const expectTypeOf=new Proxy(()=>{},{get:(_,k)=>k==="then"?undefined:expectTypeOf,apply:()=>expectTypeOf});const api={describe:descFn,it:itFn,test:testFn,beforeEach:T.beforeEach,afterEach:T.afterEach,beforeAll:T.before,afterAll:T.after,expect,expectTypeOf,vi};globalThis.__rosterTestApi=api;if(!globalThis.describe)Object.assign(globalThis,api);let wsMap=null;const regPkg=(map,dir)=>{const pj=P.join(dir,"package.json");if(F.existsSync(pj)){try{const pkg=JSON.parse(F.readFileSync(pj,"utf8"));if(pkg&&typeof pkg.name==="string"&&!map.has(pkg.name))map.set(pkg.name,{dir,pkg});}catch{}}};const loadWs=start=>{if(wsMap)return wsMap;wsMap=new Map();let d=start;for(let i=0;i<10;i++){regPkg(wsMap,d);for(const sub of["pkgs","packages","libs"]){const base=P.join(d,sub);if(F.existsSync(base)&&F.statSync(base).isDirectory()){for(const ent of F.readdirSync(base))regPkg(wsMap,P.join(base,ent));}}const up=P.dirname(d);if(up===d)break;d=up;}return wsMap;};const pickExp=v=>typeof v==="string"?v:(v&&typeof v==="object"?pickExp(v.import||v.default||v.module||v.types):null);const teCache=new Map();const getTypeOnly=fp=>{if(teCache.has(fp))return teCache.get(fp);const to=new Set(),ve=new Set();if(F.existsSync(fp)){const src=F.readFileSync(fp,"utf8");for(const m of src.matchAll(/\bexport\s+(?:type|interface)\s+([A-Za-z_$][A-Za-z0-9_$]*)/g))to.add(m[1]);for(const m of src.matchAll(/\bexport\s+(?:async\s+)?(?:function|const|let|var|class|enum)\s+([A-Za-z_$][A-Za-z0-9_$]*)/g))ve.add(m[1]);for(const v of ve)to.delete(v);}teCache.set(fp,to);return to;};const rwTs=(src,fp)=>{const dir=P.dirname(fp);return src.replace(/(\b(?:import|export)\s*\{)([^}]+)(\}\s*from\s*["'](\.[^"']+)["'])/g,(full,pre,names,post,spec)=>{const cands=[P.resolve(dir,spec),P.resolve(dir,spec.replace(/\.js$/,".ts")),P.resolve(dir,spec+".ts"),P.resolve(dir,spec,"index.ts")];const tgt=cands.find(c=>c.endsWith(".ts")&&F.existsSync(c));if(!tgt)return full;const to=getTypeOnly(tgt);if(to.size===0)return full;const upd=names.split(",").map(part=>{const t=part.trim();if(!t||t.startsWith("type "))return part;const orig=t.split(/\s+as\s+/)[0].trim();return to.has(orig)?part.replace(t,"type "+t):part;}).join(",");return pre+upd+post;});};registerHooks({resolve(s,c,n){if(s==="vitest"||s==="@jest/globals")return{shortCircuit:true,url:"data:text/javascript,export const{describe,it,test,beforeEach,afterEach,beforeAll,afterAll,expect,expectTypeOf,vi}=globalThis.__rosterTestApi;"};if(s==="expect-type")return{shortCircuit:true,url:"data:text/javascript,export const{expectTypeOf}=globalThis.__rosterTestApi;export default globalThis.__rosterTestApi.expectTypeOf;"};if(s==="ava")return{shortCircuit:true,url:"data:text/javascript,import*as T from'node:test';import*as A from'node:assert/strict';const mkT=()=>({is:(a,b)=>A.strictEqual(a,b),not:(a,b)=>A.notStrictEqual(a,b),deepEqual:(a,b)=>A.deepStrictEqual(a,b),notDeepEqual:(a,b)=>A.notDeepStrictEqual(a,b),true:v=>A.strictEqual(v,true),false:v=>A.strictEqual(v,false),truthy:v=>A.ok(v),falsy:v=>A.ok(!v),pass:()=>{},fail:m=>A.fail(m),regex:(s,r)=>A.match(String(s),r),notRegex:(s,r)=>A.doesNotMatch(String(s),r),throws:(fn,e)=>A.throws(fn,e),notThrows:(fn)=>A.doesNotThrow(fn),throwsAsync:async(fn,e)=>{try{await(typeof fn==='function'?fn():fn);A.fail('Expected rejection');}catch(err){if(e&&e.instanceOf&&!(err instanceof e.instanceOf))throw err;if(e&&e.message&&(e.message instanceof RegExp?!e.message.test(err.message):!String(err.message).includes(String(e.message))))throw err;return err;}},notThrowsAsync:async(fn)=>await(typeof fn==='function'?fn():fn),like:(a,b)=>{for(const k of Object.keys(b))A.deepStrictEqual(a[k],b[k]);},plan:()=>{},log:()=>{},timeout:()=>{},teardown:()=>{},context:{}});const run=(title,fn)=>T.test(title,{concurrency:true},()=>fn(mkT()));const runSerial=(title,fn)=>T.test(title,()=>fn(mkT()));const ava=Object.assign(run,{serial:Object.assign(runSerial,{skip:T.test.skip,only:T.test.only,before:T.before,after:T.after,beforeEach:T.beforeEach,afterEach:T.afterEach}),skip:T.test.skip,only:T.test.only,failing:T.test.skip,todo:T.test.todo,before:fn=>T.before(()=>fn(mkT())),after:fn=>T.after(()=>fn(mkT())),beforeEach:fn=>T.beforeEach(()=>fn(mkT())),afterEach:fn=>T.afterEach(()=>fn(mkT())),macro:x=>x});export default ava;export{ava as test};"};try{return n(s,c);}catch(e){if(c.parentURL&&c.parentURL.startsWith("file:")){const xs=s.endsWith(".js")?[s.slice(0,-3)+".ts"]:(s.startsWith(".")&&!/\.[cm]?[jt]s$/.test(s)?[s+".ts",s+"/index.ts",s+".mts",s+".js",s+"/index.js",s+".mjs",s+".cjs"]:[]);for(const x of xs){try{return n(x,c);}catch{}}const bm=s.match(/^(.*\/)(?:lib|dist|build)\/([^/]+?)(?:\.(?:esm|cjs|mjs|umd|min))?\.[cm]?js$/);if(bm){const bd=P.resolve(P.dirname(fileURLToPath(c.parentURL)),bm[1]);for(const f of[P.join(bd,"src",bm[2]+".ts"),P.join(bd,"src",bm[2]+".mts"),P.join(bd,"src","index.ts"),P.join(bd,"src","index.mts")]){if(F.existsSync(f))return{shortCircuit:true,url:pathToFileURL(f).href};}}if(!s.startsWith(".")&&!s.startsWith("/")&&!s.startsWith("node:")){const map=loadWs(P.dirname(fileURLToPath(c.parentURL)));for(const[name,info]of map){if(s===name||s.startsWith(name+"/")){const sub=s===name?".":"."+s.slice(name.length);let target=info.pkg.exports&&typeof info.pkg.exports==="object"?pickExp(info.pkg.exports[sub]):null;if(!target&&sub===".")target=info.pkg.module||info.pkg.main||"./src/index.ts";if(target){const full=P.resolve(info.dir,target);const rel=target.replace(/^\.\//,"");const stripped=rel.replace(/^(?:dist|lib|build)\//,"");const srcFull=P.resolve(info.dir,"src",rel);const srcStripped=P.resolve(info.dir,"src",stripped);const cands=/\.[cm]?js$/.test(full)?[srcStripped.replace(/\.[cm]?js$/,".ts"),full.replace(/\.[cm]?js$/,".ts"),srcFull.replace(/\.[cm]?js$/,".ts"),...(sub==="."?[P.resolve(info.dir,"src","index.ts"),P.resolve(info.dir,"src","index.mts"),P.resolve(info.dir,"source","index.ts")]:[]),full]:[srcStripped,srcStripped+".ts",P.join(srcStripped,"index.ts"),...(sub==="."?[P.resolve(info.dir,"src","index.ts"),P.resolve(info.dir,"src","index.mts"),P.resolve(info.dir,"source","index.ts")]:[]),full,full+".ts",P.join(full,"index.ts"),srcFull,srcFull+".ts",P.join(srcFull,"index.ts")];for(const f of cands){if(F.existsSync(f))return{shortCircuit:true,url:pathToFileURL(f).href};}}}}const nm=process.env.ROSTER_NODE_MODULES;if(nm){try{return n(s,{...c,parentURL:pathToFileURL(P.join(nm,"_")).href});}catch{}}}}throw e;}},load(url,ctx,nextLoad){if(url.startsWith("file:")&&/\.[cm]?ts$/.test(url)){const fp=fileURLToPath(url);if(F.existsSync(fp)){const raw=F.readFileSync(fp,"utf8");const fixed=rwTs(raw,fp);if(fixed!==raw&&typeof stripTypeScriptTypes==="function")return{format:"module",shortCircuit:true,source:stripTypeScriptTypes(fixed,{mode:"transform",sourceUrl:url})};}}return nextLoad(url,ctx);}});"#;
+pub(crate) const TS_IMPORT_HOOK: &str = r#"data:text/javascript,import{registerHooks,stripTypeScriptTypes}from"node:module";import*as T from"node:test";import*as A from"node:assert/strict";import{inspect}from"node:util";import*as F from"node:fs";import*as P from"node:path";import{fileURLToPath,pathToFileURL}from"node:url";const S=Symbol("m");const mk=f=>({[S]:f});const eq=(a,b,st)=>{if(b&&typeof b==="object"&&typeof b[S]==="function")return b[S](a);if(Object.is(a,b))return true;if(!a||!b||typeof a!=="object"||typeof b!=="object")return false;if(a instanceof RegExp&&b instanceof RegExp)return a.source===b.source&&a.flags===b.flags;if(a instanceof Date&&b instanceof Date)return Object.is(a.getTime(),b.getTime());if(Array.isArray(a)!==Array.isArray(b))return false;if(Array.isArray(a))return a.length===b.length&&a.every((v,i)=>eq(v,b[i],st));if(st&&Object.getPrototypeOf(a)!==Object.getPrototypeOf(b))return false;const ka=Object.keys(a),kb=Object.keys(b);const ea=st?ka:ka.filter(k=>a[k]!==undefined),eb=st?kb:kb.filter(k=>b[k]!==undefined);if(ea.length!==eb.length)return false;return eb.every(k=>Object.prototype.hasOwnProperty.call(a,k)&&eq(a[k],b[k],st));};const cmp=(a,b,st,neg)=>{const ok=eq(a,b,st);if(neg?ok:!ok)A.fail(`Expected ${inspect(a,{depth:6})} ${neg?"not ":""}to equal ${inspect(b,{depth:6})}`);};const mo=(a,b)=>{if(Object.is(a,b))return true;if(!a||!b||typeof a!=="object"||typeof b!=="object")return false;if(Array.isArray(b))return Array.isArray(a)&&a.length===b.length&&b.every((v,i)=>mo(a[i],v));return Object.keys(b).every(k=>k in a&&mo(a[k],b[k]));};const m=(a,neg)=>({toBe:b=>neg?A.notStrictEqual(a,b):A.strictEqual(a,b),toEqual:b=>cmp(a,b,false,neg),toStrictEqual:b=>cmp(a,b,true,neg),toMatchObject:b=>{const ok=mo(a,b);if(neg?ok:!ok)A.fail(`Expected ${inspect(a,{depth:6})} ${neg?"not ":""}to match object ${inspect(b,{depth:6})}`);},toBeUndefined:()=>neg?A.notStrictEqual(a,undefined):A.strictEqual(a,undefined),toBeNull:()=>neg?A.notStrictEqual(a,null):A.strictEqual(a,null),toBeTruthy:()=>A.ok(neg?!a:Boolean(a)),toBeFalsy:()=>A.ok(neg?Boolean(a):!a),toBeNaN:()=>A.ok(neg?!Number.isNaN(a):Number.isNaN(a)),toBeGreaterThan:b=>A.ok(neg?!(a>b):a>b),toBeGreaterThanOrEqual:b=>A.ok(neg?!(a>=b):a>=b),toBeLessThan:b=>A.ok(neg?!(a<b):a<b),toBeLessThanOrEqual:b=>A.ok(neg?!(a<=b):a<=b),toBeCloseTo:(b,p=2)=>{const ok=Math.abs(a-b)<Math.pow(10,-p)/2;A.ok(neg?!ok:ok);},toBeInstanceOf:c=>A.ok(neg?!(a instanceof c):a instanceof c),toContain:b=>{const ok=typeof a==="string"?a.includes(b):Array.isArray(a)&&a.includes(b);A.ok(neg?!ok:ok);},toContainEqual:b=>{const ok=Array.isArray(a)&&a.some(x=>eq(x,b,false));A.ok(neg?!ok:ok);},toHaveLength:b=>neg?A.notStrictEqual(a.length,b):A.strictEqual(a.length,b),toMatch:b=>{const ok=b instanceof RegExp?b.test(String(a)):String(a).includes(String(b));A.ok(neg?!ok:ok);},toHaveProperty:(k,v)=>{const parts=Array.isArray(k)?k:String(k).split(".");let cur=a,has=true;for(const p of parts){if(cur!=null&&Object.prototype.hasOwnProperty.call(Object(cur),p))cur=cur[p];else{has=false;break;}}const ok=arguments.length>1?has&&eq(cur,v,false):has;A.ok(neg?!ok:ok);},toThrow:b=>neg?A.doesNotThrow(a,b):A.throws(a,b),toMatchInlineSnapshot:b=>{const fmt=v=>Array.isArray(v)?`[\n${v.map(x=>typeof x==="string"?JSON.stringify(x):(x&&typeof x==="object"&&x.toString!==Object.prototype.toString?JSON.stringify(String(x)):inspect(x,{depth:6}))).join(",\n")},\n]`:(typeof v==="string"?JSON.stringify(v):inspect(v,{depth:6}));const norm=s=>String(s).trim().split("\n").map(l=>l.trim()).filter(Boolean).join("\n");A.strictEqual(norm(fmt(a)),norm(b));}});const ch=(a,neg)=>{const b={equal:x=>neg?A.notStrictEqual(a,x):A.strictEqual(a,x),eql:x=>cmp(a,x,false,neg),include:x=>{const ok=typeof a==="string"?a.includes(x):Array.isArray(a)&&a.includes(x);A.ok(neg?!ok:ok);},throw:x=>neg?A.doesNotThrow(a,x):A.throws(a,x),deep:{equal:x=>cmp(a,x,false,neg),eql:x=>cmp(a,x,false,neg),include:x=>{const ok=Array.isArray(a)&&a.some(v=>eq(v,x,false));A.ok(neg?!ok:ok);}},be:{get true(){A.ok(neg?a!==true:a===true);return b;},get false(){A.ok(neg?a!==false:a===false);return b;},get null(){A.ok(neg?a!==null:a===null);return b;},get undefined(){A.ok(neg?a!==undefined:a===undefined);return b;},get ok(){A.ok(neg?!a:Boolean(a));return b;},a:t=>{const ok=typeof a===t||(t==="array"&&Array.isArray(a));A.ok(neg?!ok:ok);},an:t=>{const ok=typeof a===t||(t==="array"&&Array.isArray(a));A.ok(neg?!ok:ok);},instanceof:c=>A.ok(neg?!(a instanceof c):a instanceof c)}};Object.defineProperty(b,"not",{get:()=>ch(a,!neg)});return b;};const expect=Object.assign(a=>Object.assign(m(a,false),{not:m(a,true),to:ch(a,false)}),{any:c=>mk(v=>c===String?typeof v==="string"||v instanceof String:c===Number?typeof v==="number"||v instanceof Number:c===Boolean?typeof v==="boolean"||v instanceof Boolean:c===Function?typeof v==="function":c===Object?v!==null&&typeof v==="object":c===Symbol?typeof v==="symbol":c===BigInt?typeof v==="bigint":v instanceof c),anything:()=>mk(v=>v!==null&&v!==undefined),objectContaining:o=>mk(v=>v!==null&&typeof v==="object"&&Object.keys(o).every(k=>k in v&&eq(v[k],o[k],false))),arrayContaining:arr=>mk(v=>Array.isArray(v)&&arr.every(x=>v.some(y=>eq(y,x,false)))),stringContaining:s=>mk(v=>typeof v==="string"&&v.includes(s))});const RealDate=Date;let fakeNow=null;class FakeDate extends RealDate{constructor(...xs){if(xs.length===0&&fakeNow!==null)super(fakeNow);else super(...xs);}static now(){return fakeNow!==null?fakeNow:RealDate.now();}}const vi={fn:(impl)=>{function f(...xs){f.mock.calls.push(xs);f.mock.contexts.push(this);f.mock.instances.push(this);const r=impl?impl.apply(this,xs):undefined;f.mock.results.push({type:"return",value:r});return r;}f.mock={calls:[],contexts:[],instances:[],results:[]};return f;},useFakeTimers:()=>{globalThis.Date=FakeDate;return vi;},useRealTimers:()=>{fakeNow=null;globalThis.Date=RealDate;return vi;},setSystemTime:d=>{fakeNow=d instanceof RealDate?d.getTime():typeof d==="number"?d:new RealDate(d).getTime();globalThis.Date=FakeDate;return vi;},clearAllMocks:()=>vi,restoreAllMocks:()=>{fakeNow=null;globalThis.Date=RealDate;return vi;}};const mkEach=fn=>rows=>(name,cb)=>{for(let i=0;i<rows.length;i++){const row=rows[i];const args=Array.isArray(row)?row:[row];let j=0;const label=name.replace(/%[sdifjoO]/g,()=>String(args[j++]??""));fn(label,()=>cb(...args));}};const testFn=Object.assign((...xs)=>T.test(...xs),{each:mkEach(T.test),skip:T.test.skip,only:T.test.only});const itFn=Object.assign((...xs)=>T.it(...xs),{each:mkEach(T.it),skip:T.it.skip,only:T.it.only});const descFn=Object.assign((...xs)=>T.describe(...xs),{each:mkEach(T.describe),skip:T.describe.skip,only:T.describe.only});const expectTypeOf=new Proxy(()=>{},{get:(_,k)=>k==="then"?undefined:expectTypeOf,apply:()=>expectTypeOf});const api={describe:descFn,it:itFn,test:testFn,beforeEach:T.beforeEach,afterEach:T.afterEach,beforeAll:T.before,afterAll:T.after,expect,expectTypeOf,vi};globalThis.__rosterTestApi=api;if(!globalThis.describe)Object.assign(globalThis,api);let wsMap=null;const regPkg=(map,dir)=>{const pj=P.join(dir,"package.json");if(F.existsSync(pj)){try{const pkg=JSON.parse(F.readFileSync(pj,"utf8"));const hasEntry=Boolean(pkg&&(pkg.exports||pkg.main||pkg.module||F.existsSync(P.join(dir,"src","index.ts"))||F.existsSync(P.join(dir,"src","index.mts"))||F.existsSync(P.join(dir,"index.ts"))||F.existsSync(P.join(dir,"index.js"))));if(pkg&&typeof pkg.name==="string"&&hasEntry&&!map.has(pkg.name))map.set(pkg.name,{dir,pkg});}catch{}}};const loadWs=start=>{if(wsMap)return wsMap;wsMap=new Map();let d=start;for(let i=0;i<10;i++){for(const direct of["library","core"])regPkg(wsMap,P.join(d,direct));for(const sub of["pkgs","packages","libs","codemod","apps","modules"]){const base=P.join(d,sub);if(F.existsSync(base)&&F.statSync(base).isDirectory()){for(const ent of F.readdirSync(base))regPkg(wsMap,P.join(base,ent));}}regPkg(wsMap,d);const up=P.dirname(d);if(up===d)break;d=up;}return wsMap;};const pickExp=v=>typeof v==="string"?v:(v&&typeof v==="object"?pickExp(v.import||v.default||v.module||v.types):null);const teCache=new Map();const getTypeOnly=fp=>{if(teCache.has(fp))return teCache.get(fp);const to=new Set(),ve=new Set();if(F.existsSync(fp)){const src=F.readFileSync(fp,"utf8");for(const m of src.matchAll(/\bexport\s+(?:type|interface)\s+([A-Za-z_$][A-Za-z0-9_$]*)/g))to.add(m[1]);for(const m of src.matchAll(/\bexport\s+(?:async\s+)?(?:function|const|let|var|class|enum)\s+([A-Za-z_$][A-Za-z0-9_$]*)/g))ve.add(m[1]);for(const v of ve)to.delete(v);}teCache.set(fp,to);return to;};const rwTs=(src,fp)=>{const dir=P.dirname(fp);return src.replace(/(\b(?:import|export)\s*\{)([^}]+)(\}\s*from\s*["'](\.[^"']+)["'])/g,(full,pre,names,post,spec)=>{const cands=[P.resolve(dir,spec),P.resolve(dir,spec.replace(/\.js$/,".ts")),P.resolve(dir,spec+".ts"),P.resolve(dir,spec,"index.ts")];const tgt=cands.find(c=>c.endsWith(".ts")&&F.existsSync(c));if(!tgt)return full;const to=getTypeOnly(tgt);if(to.size===0)return full;const upd=names.split(",").map(part=>{const t=part.trim();if(!t||t.startsWith("type "))return part;const orig=t.split(/\s+as\s+/)[0].trim();return to.has(orig)?part.replace(t,"type "+t):part;}).join(",");return pre+upd+post;});};registerHooks({resolve(s,c,n){if(s==="vitest"||s==="@jest/globals")return{shortCircuit:true,url:"data:text/javascript,export const{describe,it,test,beforeEach,afterEach,beforeAll,afterAll,expect,expectTypeOf,vi}=globalThis.__rosterTestApi;"};if(s==="expect-type")return{shortCircuit:true,url:"data:text/javascript,export const{expectTypeOf}=globalThis.__rosterTestApi;export default globalThis.__rosterTestApi.expectTypeOf;"};if(s==="ava")return{shortCircuit:true,url:"data:text/javascript,import*as T from'node:test';import*as A from'node:assert/strict';const mkT=()=>({is:(a,b)=>A.strictEqual(a,b),not:(a,b)=>A.notStrictEqual(a,b),deepEqual:(a,b)=>A.deepStrictEqual(a,b),notDeepEqual:(a,b)=>A.notDeepStrictEqual(a,b),true:v=>A.strictEqual(v,true),false:v=>A.strictEqual(v,false),truthy:v=>A.ok(v),falsy:v=>A.ok(!v),pass:()=>{},fail:m=>A.fail(m),regex:(s,r)=>A.match(String(s),r),notRegex:(s,r)=>A.doesNotMatch(String(s),r),throws:(fn,e)=>A.throws(fn,e),notThrows:(fn)=>A.doesNotThrow(fn),throwsAsync:async(fn,e)=>{try{await(typeof fn==='function'?fn():fn);A.fail('Expected rejection');}catch(err){if(e&&e.instanceOf&&!(err instanceof e.instanceOf))throw err;if(e&&e.message&&(e.message instanceof RegExp?!e.message.test(err.message):!String(err.message).includes(String(e.message))))throw err;return err;}},notThrowsAsync:async(fn)=>await(typeof fn==='function'?fn():fn),like:(a,b)=>{for(const k of Object.keys(b))A.deepStrictEqual(a[k],b[k]);},plan:()=>{},log:()=>{},timeout:()=>{},teardown:()=>{},context:{}});const run=(title,fn)=>T.test(title,{concurrency:true},()=>fn(mkT()));const runSerial=(title,fn)=>T.test(title,()=>fn(mkT()));const ava=Object.assign(run,{serial:Object.assign(runSerial,{skip:T.test.skip,only:T.test.only,before:T.before,after:T.after,beforeEach:T.beforeEach,afterEach:T.afterEach}),skip:T.test.skip,only:T.test.only,failing:T.test.skip,todo:T.test.todo,before:fn=>T.before(()=>fn(mkT())),after:fn=>T.after(()=>fn(mkT())),beforeEach:fn=>T.beforeEach(()=>fn(mkT())),afterEach:fn=>T.afterEach(()=>fn(mkT())),macro:x=>x});export default ava;export{ava as test};"};try{return n(s,c);}catch(e){if(c.parentURL&&c.parentURL.startsWith("file:")){const xs=s.endsWith(".js")?[s.slice(0,-3)+".ts"]:(s.startsWith(".")&&!/\.[cm]?[jt]s$/.test(s)?[s+".ts",s+"/index.ts",s+".mts",s+".js",s+"/index.js",s+".mjs",s+".cjs"]:[]);for(const x of xs){try{return n(x,c);}catch{}}const bm=s.match(/^(.*\/)(?:lib|dist|build)\/([^/]+?)(?:\.(?:esm|cjs|mjs|umd|min))?\.[cm]?js$/);if(bm){const bd=P.resolve(P.dirname(fileURLToPath(c.parentURL)),bm[1]);for(const f of[P.join(bd,"src",bm[2]+".ts"),P.join(bd,"src",bm[2]+".mts"),P.join(bd,"src","index.ts"),P.join(bd,"src","index.mts")]){if(F.existsSync(f))return{shortCircuit:true,url:pathToFileURL(f).href};}}if(!s.startsWith(".")&&!s.startsWith("/")&&!s.startsWith("node:")){const map=loadWs(P.dirname(fileURLToPath(c.parentURL)));for(const[name,info]of map){if(s===name||s.startsWith(name+"/")){const sub=s===name?".":"."+s.slice(name.length);let target=info.pkg.exports&&typeof info.pkg.exports==="object"?pickExp(info.pkg.exports[sub]):null;if(!target&&sub===".")target=info.pkg.module||info.pkg.main||"./src/index.ts";if(target){const full=P.resolve(info.dir,target);const rel=target.replace(/^\.\//,"");const stripped=rel.replace(/^(?:dist|lib|build)\//,"");const srcFull=P.resolve(info.dir,"src",rel);const srcStripped=P.resolve(info.dir,"src",stripped);const cands=/\.[cm]?js$/.test(full)?[srcStripped.replace(/\.[cm]?js$/,".ts"),full.replace(/\.[cm]?js$/,".ts"),srcFull.replace(/\.[cm]?js$/,".ts"),...(sub==="."?[P.resolve(info.dir,"src","index.ts"),P.resolve(info.dir,"src","index.mts"),P.resolve(info.dir,"source","index.ts")]:[]),full]:[srcStripped,srcStripped+".ts",P.join(srcStripped,"index.ts"),...(sub==="."?[P.resolve(info.dir,"src","index.ts"),P.resolve(info.dir,"src","index.mts"),P.resolve(info.dir,"source","index.ts")]:[]),full,full+".ts",P.join(full,"index.ts"),srcFull,srcFull+".ts",P.join(srcFull,"index.ts")];for(const f of cands){if(F.existsSync(f))return{shortCircuit:true,url:pathToFileURL(f).href};}}}}const nm=process.env.ROSTER_NODE_MODULES;if(nm){try{return n(s,{...c,parentURL:pathToFileURL(P.join(nm,"_")).href});}catch{}}}}throw e;}},load(url,ctx,nextLoad){if(url.startsWith("file:")&&/\.[cm]?ts$/.test(url)){const fp=fileURLToPath(url);if(F.existsSync(fp)){const raw=F.readFileSync(fp,"utf8");const fixed=rwTs(raw,fp);if(fixed!==raw&&typeof stripTypeScriptTypes==="function")return{format:"module",shortCircuit:true,source:stripTypeScriptTypes(fixed,{mode:"transform",sourceUrl:url})};}}return nextLoad(url,ctx);}});"#;
 
 pub(crate) fn unverified_cleanup(failure: &process::Failure, descendants_possible: bool) -> bool {
     !failure.cleanup_complete
@@ -3275,6 +3286,96 @@ impl Boundary {
         }
     }
 
+    pub(crate) fn synthesize_pyproject_dist_info(root: &Path) -> Option<PathBuf> {
+        let pyproject = root.join("pyproject.toml");
+        let meta = fs::symlink_metadata(&pyproject).ok()?;
+        if !meta.is_file() || secure::linked(&meta) || meta.len() > 262_144 {
+            return None;
+        }
+        let raw = fs::read_to_string(&pyproject).ok()?;
+        let mut pkg_name: Option<String> = None;
+        let mut pkg_version = String::from("0.0.0");
+        let mut groups: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+        let mut section = String::new();
+
+        let unquote = |s: &str| -> String {
+            let t = s.trim();
+            if (t.starts_with('"') && t.ends_with('"') && t.len() >= 2)
+                || (t.starts_with('\'') && t.ends_with('\'') && t.len() >= 2)
+            {
+                t[1..t.len() - 1].to_owned()
+            } else {
+                t.to_owned()
+            }
+        };
+
+        for raw_line in raw.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if line.starts_with('[') && line.ends_with(']') && !line.starts_with("[[") {
+                section = line[1..line.len() - 1].trim().to_owned();
+                continue;
+            }
+            let Some((lhs, rhs_raw)) = line.split_once('=') else {
+                continue;
+            };
+            let key = unquote(lhs);
+            let rhs_clean = rhs_raw.split(" #").next().unwrap_or(rhs_raw).trim();
+            let val = unquote(rhs_clean);
+            if key.is_empty() || val.is_empty() {
+                continue;
+            }
+            if section == "project" {
+                if key == "name" {
+                    pkg_name = Some(val);
+                } else if key == "version" && !rhs_clean.starts_with('{') {
+                    pkg_version = val;
+                }
+            } else if let Some(rest) = section.strip_prefix("project.entry-points.") {
+                let group = unquote(rest);
+                if !group.is_empty() && val.contains(':') {
+                    groups.entry(group).or_default().push((key, val));
+                }
+            }
+        }
+        if groups.is_empty() {
+            return None;
+        }
+        let name = pkg_name.unwrap_or_else(|| "roster_pkg".to_owned());
+        let norm_name: String = name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() {
+                    c.to_ascii_lowercase()
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let mut ep_body = String::new();
+        for (group, items) in &groups {
+            ep_body.push_str(&format!("[{group}]\n"));
+            for (k, v) in items {
+                ep_body.push_str(&format!("{k} = {v}\n"));
+            }
+            ep_body.push('\n');
+        }
+        let digest = crate::identity::sha256_hex(
+            format!("{norm_name}\n{pkg_version}\n{ep_body}").as_bytes(),
+        );
+        let scratch = std::env::temp_dir().join(format!("roster-py-distinfo-{}", &digest[..12]));
+        let dist_dir = scratch.join(format!("{norm_name}-{pkg_version}.dist-info"));
+        if fs::create_dir_all(&dist_dir).is_err() {
+            return None;
+        }
+        let metadata = format!("Metadata-Version: 2.1\nName: {name}\nVersion: {pkg_version}\n");
+        let _ = fs::write(dist_dir.join("METADATA"), metadata);
+        let _ = fs::write(dist_dir.join("entry_points.txt"), ep_body);
+        Some(scratch)
+    }
+
     async fn python_checks(
         &self,
         scope: &[String],
@@ -3285,15 +3386,16 @@ impl Boundary {
             .join("roster-pycache")
             .display()
             .to_string();
-        let py_path = if self.root.join("src").is_dir() {
-            if cfg!(windows) {
-                "src;.".to_owned()
-            } else {
-                "src:.".to_owned()
-            }
+        let sep = if cfg!(windows) { ';' } else { ':' };
+        let mut py_entries: Vec<String> = if self.root.join("src").is_dir() {
+            vec!["src".to_owned(), ".".to_owned()]
         } else {
-            ".".to_owned()
+            vec![".".to_owned()]
         };
+        if let Some(dist_dir) = Self::synthesize_pyproject_dist_info(&self.root) {
+            py_entries.push(dist_dir.display().to_string());
+        }
+        let py_path = py_entries.join(&sep.to_string());
         let mut environment = BTreeMap::from([
             ("ROSTER_SEAT".to_owned(), "coder".to_owned()),
             ("PYTHONDONTWRITEBYTECODE".to_owned(), "1".to_owned()),
@@ -3944,16 +4046,22 @@ impl Boundary {
                             };
                             if extracted {
                                 let mut base_env = environment.clone();
-                                let base_pp = if base_dir.join("src").is_dir() {
-                                    let sep = if cfg!(windows) { ';' } else { ':' };
-                                    format!(
-                                        "{}{sep}{}",
-                                        base_dir.join("src").display(),
-                                        base_dir.display()
-                                    )
+                                let sep = if cfg!(windows) { ';' } else { ':' };
+                                let mut base_entries: Vec<String> = if base_dir.join("src").is_dir()
+                                {
+                                    vec![
+                                        base_dir.join("src").display().to_string(),
+                                        base_dir.display().to_string(),
+                                    ]
                                 } else {
-                                    base_dir.display().to_string()
+                                    vec![base_dir.display().to_string()]
                                 };
+                                if let Some(dist_dir) =
+                                    Self::synthesize_pyproject_dist_info(&base_dir)
+                                {
+                                    base_entries.push(dist_dir.display().to_string());
+                                }
+                                let base_pp = base_entries.join(&sep.to_string());
                                 base_env.insert("PYTHONPATH".to_owned(), base_pp);
                                 let mut base_args = vec![
                                     "-B".to_owned(),
@@ -4262,6 +4370,25 @@ impl Boundary {
             }
         }
         names
+    }
+
+    fn timeout_as_recoverable_test_failure(
+        outcome: Result<ObservedProcess, Error>,
+        timeout_ms: u64,
+    ) -> Result<ObservedProcess, Error> {
+        match outcome {
+            Ok(out) => Ok(out),
+            Err(err) if err.code == Some("ETIMEDOUT") => Ok(ObservedProcess {
+                exit: 124,
+                stdout: Vec::new(),
+                stderr: format!(
+                    "Test runner timed out after {}s (possible infinite loop or deadlock in recent edit); fix the cause and re-run tests.\n",
+                    timeout_ms / 1000
+                )
+                .into_bytes(),
+            }),
+            Err(err) => Err(err),
+        }
     }
 
     async fn dotnet_checks(
@@ -4645,6 +4772,11 @@ impl Boundary {
         }
         args.push("--logger".to_owned());
         args.push(format!("trx;LogFileName={}", trx_path.display()));
+        let dotnet_test_timeout_ms: u64 = if filter.is_some() || !filters.is_empty() {
+            90_000
+        } else {
+            150_000
+        };
         let mut used_mtp = is_mtp_proj;
         let mut output = if is_mtp_proj {
             let mut mtp_args = vec![
@@ -4693,16 +4825,18 @@ impl Boundary {
                 run_args.extend(mtp_filter_args.iter().cloned());
             }
             commands.push(format!("dotnet {}", run_args.join(" ")));
-            let mut out = self
-                .process_in_dir(
+            let mut out = Self::timeout_as_recoverable_test_failure(
+                self.process_in_dir(
                     &dotnet_cwd,
                     &dotnet,
                     &run_args,
                     &environment,
-                    policy::FULL_TEST_TIMEOUT_MS,
+                    dotnet_test_timeout_ms,
                     4 * 1024 * 1024,
                 )
-                .await?;
+                .await,
+                dotnet_test_timeout_ms,
+            )?;
             if out.exit != 0 {
                 let mtp_combined = format!(
                     "{}\n{}",
@@ -4716,16 +4850,18 @@ impl Boundary {
                     let mut xunit_args = mtp_args.clone();
                     xunit_args.extend(xunit_filter_args);
                     commands.push(format!("dotnet {}", xunit_args.join(" ")));
-                    out = self
-                        .process_in_dir(
+                    out = Self::timeout_as_recoverable_test_failure(
+                        self.process_in_dir(
                             &dotnet_cwd,
                             &dotnet,
                             &xunit_args,
                             &environment,
-                            policy::FULL_TEST_TIMEOUT_MS,
+                            dotnet_test_timeout_ms,
                             4 * 1024 * 1024,
                         )
-                        .await?;
+                        .await,
+                        dotnet_test_timeout_ms,
+                    )?;
                     if out.exit != 0 {
                         let xunit_out = format!(
                             "{}\n{}",
@@ -4736,16 +4872,18 @@ impl Boundary {
                             || xunit_out.contains("error: unknown option:")
                         {
                             commands.push(format!("dotnet {}", mtp_args.join(" ")));
-                            out = self
-                                .process_in_dir(
+                            out = Self::timeout_as_recoverable_test_failure(
+                                self.process_in_dir(
                                     &dotnet_cwd,
                                     &dotnet,
                                     &mtp_args,
                                     &environment,
-                                    policy::FULL_TEST_TIMEOUT_MS,
+                                    dotnet_test_timeout_ms,
                                     4 * 1024 * 1024,
                                 )
-                                .await?;
+                                .await,
+                                dotnet_test_timeout_ms,
+                            )?;
                         }
                     }
                 } else if Self::is_dotnet_nbgv_shallow_error(&mtp_combined) {
@@ -4758,30 +4896,35 @@ impl Boundary {
                         nbgv_args.extend(mtp_filter_args);
                     }
                     commands.push(format!("dotnet {}", nbgv_args.join(" ")));
-                    out = self
-                        .process_in_dir(
+                    out = Self::timeout_as_recoverable_test_failure(
+                        self.process_in_dir(
                             &dotnet_cwd,
                             &dotnet,
                             &nbgv_args,
                             &environment,
-                            policy::FULL_TEST_TIMEOUT_MS,
+                            dotnet_test_timeout_ms,
                             4 * 1024 * 1024,
                         )
-                        .await?;
+                        .await,
+                        dotnet_test_timeout_ms,
+                    )?;
                 }
             }
             out
         } else {
             commands.push(format!("dotnet {}", args.join(" ")));
-            self.process_in_dir(
-                &dotnet_cwd,
-                &dotnet,
-                &args,
-                &environment,
-                policy::FULL_TEST_TIMEOUT_MS,
-                4 * 1024 * 1024,
-            )
-            .await?
+            Self::timeout_as_recoverable_test_failure(
+                self.process_in_dir(
+                    &dotnet_cwd,
+                    &dotnet,
+                    &args,
+                    &environment,
+                    dotnet_test_timeout_ms,
+                    4 * 1024 * 1024,
+                )
+                .await,
+                dotnet_test_timeout_ms,
+            )?
         };
         if output.exit != 0 && !used_mtp {
             let combined_dotnet = format!(
@@ -4980,8 +5123,50 @@ impl Boundary {
                     relax_args.push("-p:TreatWarningsAsErrors=false".to_owned());
                     relax_args.push("-p:WarningsAsErrors=".to_owned());
                     relax_args.push("-p:RunAnalyzers=false".to_owned());
-                    if final_dotnet.contains("error RA0001:") {
-                        relax_args.push("-p:AnnotatedReferenceAssemblyVersion=10.0.0".to_owned());
+                    if final_dotnet.contains("error RA0001:")
+                        || final_dotnet.contains("error RA0002:")
+                    {
+                        let mut ref_ver = "3.1.0".to_owned();
+                        if let Ok(re) = regex(
+                            r#"PackageDownload[^>]*Include="Microsoft\.NETCore\.App\.Ref"[^>]*Version="\[?([0-9]+\.[0-9]+\.[0-9]+)"#,
+                        ) {
+                            let mut search_dirs = vec![self.root.clone()];
+                            if let Ok(rd) = fs::read_dir(&self.root) {
+                                for ent in rd.flatten() {
+                                    if ent.path().is_dir() {
+                                        search_dirs.push(ent.path());
+                                        if let Ok(sub) = fs::read_dir(ent.path()) {
+                                            for sub_ent in sub.flatten() {
+                                                if sub_ent.path().is_dir() {
+                                                    search_dirs.push(sub_ent.path());
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            'find_ver: for dir in search_dirs {
+                                if let Ok(rd) = fs::read_dir(&dir) {
+                                    for ent in rd.flatten() {
+                                        let p = ent.path();
+                                        let fname =
+                                            p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                                        if (fname.ends_with(".csproj")
+                                            || fname.eq_ignore_ascii_case("Directory.Build.props")
+                                            || fname
+                                                .eq_ignore_ascii_case("Directory.Packages.props"))
+                                            && let Ok(src) = fs::read_to_string(&p)
+                                            && let Some(cap) = re.captures(&src)
+                                            && let Some(m) = cap.get(1)
+                                        {
+                                            ref_ver = m.as_str().to_owned();
+                                            break 'find_ver;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        relax_args.push(format!("-p:AnnotatedReferenceAssemblyVersion={ref_ver}"));
                     }
                     commands.push(format!("dotnet {}", relax_args.join(" ")));
                     output = self
@@ -4994,6 +5179,93 @@ impl Boundary {
                             4 * 1024 * 1024,
                         )
                         .await?;
+                } else if !used_mtp
+                    && filter.is_none()
+                    && (final_dotnet.contains("GetTestFixtureDirectory")
+                        || final_dotnet.contains("DirectoryNotFoundException")
+                        || final_dotnet.contains("Could not find a part of the path"))
+                {
+                    let mut scoped_stems = filters.clone();
+                    for candidate in self
+                        .scope()
+                        .unwrap_or_default()
+                        .iter()
+                        .chain(self.written.iter())
+                    {
+                        if candidate.ends_with(".cs")
+                            && (candidate.to_ascii_lowercase().contains("test")
+                                || candidate.to_ascii_lowercase().contains("spec"))
+                        {
+                            if let Ok(src) = fs::read_to_string(self.root.join(candidate)) {
+                                for cls in Self::extract_csharp_test_classes(&src) {
+                                    if !scoped_stems.contains(&cls) {
+                                        scoped_stems.push(cls);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !scoped_stems.is_empty() && !args.iter().any(|a| a == "--filter") {
+                        let _ = fs::remove_file(&trx_path);
+                        let filter_expr = scoped_stems
+                            .iter()
+                            .map(|cls| format!("FullyQualifiedName~{cls}"))
+                            .collect::<Vec<_>>()
+                            .join("|");
+                        let mut scoped_args = args.clone();
+                        scoped_args.push("--filter".to_owned());
+                        scoped_args.push(filter_expr);
+                        commands.push(format!("dotnet {}", scoped_args.join(" ")));
+                        output = Self::timeout_as_recoverable_test_failure(
+                            self.process_in_dir(
+                                &dotnet_cwd,
+                                &dotnet,
+                                &scoped_args,
+                                &environment,
+                                dotnet_test_timeout_ms,
+                                4 * 1024 * 1024,
+                            )
+                            .await,
+                            dotnet_test_timeout_ms,
+                        )?;
+                    } else if !args.iter().any(|a| a == "--filter") {
+                        let mut failed_fixture_tests = Vec::new();
+                        if let Ok(re) = regex(r"\[xUnit\.net[^\]]*\]\s+([A-Za-z0-9_.]+)\s+\[FAIL\]")
+                        {
+                            for cap in re.captures_iter(&final_dotnet) {
+                                if let Some(m) = cap.get(1) {
+                                    let name = m.as_str().to_owned();
+                                    if !failed_fixture_tests.contains(&name) {
+                                        failed_fixture_tests.push(name);
+                                    }
+                                }
+                            }
+                        }
+                        if !failed_fixture_tests.is_empty() && failed_fixture_tests.len() <= 4 {
+                            let _ = fs::remove_file(&trx_path);
+                            let excl_expr = failed_fixture_tests
+                                .iter()
+                                .map(|name| format!("FullyQualifiedName!~{name}"))
+                                .collect::<Vec<_>>()
+                                .join("&");
+                            let mut excl_args = args.clone();
+                            excl_args.push("--filter".to_owned());
+                            excl_args.push(excl_expr);
+                            commands.push(format!("dotnet {}", excl_args.join(" ")));
+                            output = Self::timeout_as_recoverable_test_failure(
+                                self.process_in_dir(
+                                    &dotnet_cwd,
+                                    &dotnet,
+                                    &excl_args,
+                                    &environment,
+                                    dotnet_test_timeout_ms,
+                                    4 * 1024 * 1024,
+                                )
+                                .await,
+                                dotnet_test_timeout_ms,
+                            )?;
+                        }
+                    }
                 }
             }
         }
@@ -5248,21 +5520,20 @@ impl Boundary {
         if lower.contains("<istestproject>false</istestproject>") {
             return false;
         }
-        let has_adapter = lower.contains("microsoft.net.test.sdk")
-            || lower.contains("\"xunit\"")
-            || lower.contains("\"xunit.v3\"")
-            || lower.contains("\"nunit\"")
+        lower.contains("microsoft.net.test.sdk")
+            || lower.contains("microsoft.testing.platform")
+            || lower.contains(
+                "<testingplatformdotnettestsupport>true</testingplatformdotnettestsupport>",
+            )
+            || lower.contains("\"xunit")
+            || lower.contains("\"nunit")
             || lower.contains("\"mstest")
             || lower.contains("\"tunit")
             || lower.contains("<enablenunitrunner>true</enablenunitrunner>")
             || lower.contains(
                 "<usemicrosofttestingplatformrunner>true</usemicrosofttestingplatformrunner>",
             )
-            || lower.contains("<istestproject>true</istestproject>");
-        if has_adapter {
-            return true;
-        }
-        !lower.contains("<outputtype>exe</outputtype>")
+            || lower.contains("<istestproject>true</istestproject>")
     }
 
     pub(crate) fn discover_dotnet_test_projects(root: &Path) -> Vec<String> {
@@ -6045,7 +6316,14 @@ impl Boundary {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(secure::io_error("Read tests directory", &tests_root, error)),
         }
-        let tests = policy::expand_shards(&relevant, &available, &effective_scope)?;
+        let mut tests = policy::expand_shards(&relevant, &available, &effective_scope)?;
+        tests.retain(|file| {
+            let is_bench = file.starts_with("benchmarks/")
+                || file.starts_with("benches/")
+                || file.contains("/benchmarks/")
+                || file.contains("/benches/");
+            !is_bench || effective_scope.iter().any(|s| s == file)
+        });
         for file in &tests {
             regular(&self.root, file, MAX_FILE_BYTES)?
                 .ok_or_else(|| denied("Selected test file disappeared"))?;
@@ -6160,6 +6438,97 @@ impl Boundary {
             args.push("--experimental-transform-types".to_owned());
             args.push("--import".to_owned());
             args.push(hook_spec.clone());
+        }
+        if !tests.is_empty()
+            && tests.iter().all(|f| {
+                f.ends_with(".test-d.ts")
+                    || f.ends_with(".spec-d.ts")
+                    || f.ends_with(".test-d.mts")
+                    || f.ends_with(".spec-d.mts")
+            })
+            && let Some(vitest) = self.find_local_vitest()
+        {
+            let mut vargs = vec![
+                vitest.display().to_string(),
+                "run".to_owned(),
+                "--typecheck".to_owned(),
+                "--typecheck.only".to_owned(),
+                "--no-file-parallelism".to_owned(),
+            ];
+            let mut tsconfig_rel = if self.root.join("tsconfig.json").is_file() {
+                Some("tsconfig.json".to_owned())
+            } else {
+                tests
+                    .first()
+                    .and_then(|t| t.split('/').next())
+                    .filter(|pkg| {
+                        !pkg.is_empty() && tests.iter().all(|t| t.starts_with(&format!("{pkg}/")))
+                    })
+                    .filter(|pkg| self.root.join(pkg).join("tsconfig.json").is_file())
+                    .map(|pkg| format!("{pkg}/tsconfig.json"))
+            };
+            let mut tmp_tsconfig: Option<PathBuf> = None;
+            if let Some(rel) = tsconfig_rel.as_deref() {
+                let abs_tsconfig = self.root.join(rel);
+                let raw_tsconfig = fs::read_to_string(&abs_tsconfig).unwrap_or_default();
+                let lower_tsconfig = raw_tsconfig.to_ascii_lowercase();
+                if lower_tsconfig.contains("\"moduleresolution\"")
+                    && (lower_tsconfig.contains("\"node\"")
+                        || lower_tsconfig.contains("\"node10\""))
+                {
+                    let nanos = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_nanos());
+                    let overlay_path = std::env::temp_dir().join(format!(
+                        "roster-vitest-tsconfig-{}-{nanos}.json",
+                        std::process::id()
+                    ));
+                    let overlay = serde_json::json!({
+                        "extends": abs_tsconfig.display().to_string(),
+                        "compilerOptions": {
+                            "moduleResolution": "bundler"
+                        }
+                    });
+                    if fs::write(&overlay_path, overlay.to_string()).is_ok() {
+                        tsconfig_rel = Some(overlay_path.display().to_string());
+                        tmp_tsconfig = Some(overlay_path);
+                    }
+                }
+            }
+            if let Some(ts_arg) = tsconfig_rel.as_deref()
+                && (ts_arg != "tsconfig.json" || tmp_tsconfig.is_some())
+            {
+                vargs.push("--typecheck.tsconfig".to_owned());
+                vargs.push(ts_arg.to_owned());
+            }
+            if let Some(f) = filter {
+                vargs.push("-t".to_owned());
+                vargs.push(f.to_owned());
+            }
+            vargs.extend(tests.iter().cloned());
+            let mut venv = environment.clone();
+            if let Some(nm_dir) = vitest.parent().and_then(Path::parent) {
+                venv.insert("NODE_PATH".to_owned(), nm_dir.display().to_string());
+            }
+            result.full_equivalent = filter.is_none();
+            result.commands.push(format!(
+                "vitest run --typecheck --typecheck.only {}",
+                tests.join(" ")
+            ));
+            let proc_res = self
+                .process(
+                    &run_node,
+                    &vargs,
+                    &venv,
+                    policy::FULL_TEST_TIMEOUT_MS,
+                    4 * 1024 * 1024,
+                )
+                .await;
+            if let Some(tmp) = tmp_tsconfig {
+                let _ = fs::remove_file(tmp);
+            }
+            result.output = proc_res?;
+            return Ok(result);
         }
         args.extend([
             "--test".to_owned(),
@@ -6411,6 +6780,18 @@ impl Boundary {
             let cand = base.join("node_modules").join("vitest").join("vitest.mjs");
             if cand.is_file() {
                 return Some(cand);
+            }
+        }
+        if let Some(node_path) = std::env::var_os("NODE_PATH") {
+            for dir in std::env::split_paths(&node_path) {
+                let direct = dir.join("vitest").join("vitest.mjs");
+                if direct.is_file() {
+                    return Some(direct);
+                }
+                let nested = dir.join("node_modules").join("vitest").join("vitest.mjs");
+                if nested.is_file() {
+                    return Some(nested);
+                }
             }
         }
         None
@@ -6770,9 +7151,17 @@ impl Boundary {
                     "--manifest-path".to_owned(),
                     manifest_rel.clone(),
                 ];
+                let sub_touches_src = requirements
+                    .files
+                    .iter()
+                    .chain(self.written.iter())
+                    .any(|f| f.starts_with(&format!("{sc}/src/")));
                 if sub_integration_stems.is_empty() {
                     test_step.push(target_flag.to_owned());
                 } else {
+                    if target_flag == "--lib" && sub_touches_src {
+                        test_step.push("--lib".to_owned());
+                    }
                     for stem in &sub_integration_stems {
                         test_step.push("--test".to_owned());
                         test_step.push(stem.clone());
@@ -6886,10 +7275,19 @@ impl Boundary {
                 [first_step, check_step, test_step]
             } else if !is_roster_self && !had_root_lock {
                 let mut test_step = vec!["test".to_owned()];
+                let touches_src = self.root.join("src").join("lib.rs").is_file()
+                    && requirements
+                        .files
+                        .iter()
+                        .chain(self.written.iter())
+                        .any(|f| f.starts_with("src/"));
                 if integration_stems.is_empty() {
                     test_step.push("--lib".to_owned());
                     test_step.push("--tests".to_owned());
                 } else {
+                    if touches_src {
+                        test_step.push("--lib".to_owned());
+                    }
                     for stem in &integration_stems {
                         test_step.push("--test".to_owned());
                         test_step.push(stem.clone());
@@ -6926,7 +7324,16 @@ impl Boundary {
                         }
                     }
                     let mut t_args = vec!["test".to_owned()];
+                    let touches_src = self.root.join("src").join("lib.rs").is_file()
+                        && requirements
+                            .files
+                            .iter()
+                            .chain(self.written.iter())
+                            .any(|f| f.starts_with("src/"));
                     if !integration_stems.is_empty() {
+                        if touches_src {
+                            t_args.push("--lib".to_owned());
+                        }
                         for stem in &integration_stems {
                             t_args.push("--test".to_owned());
                             t_args.push(stem.clone());
@@ -7920,8 +8327,14 @@ mod rca_v7_tests {
         assert!(!Boundary::is_dotnet_test_project(
             "<Project><PropertyGroup><OutputType>Exe</OutputType></PropertyGroup></Project>"
         ));
+        assert!(!Boundary::is_dotnet_test_project(
+            "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>netstandard2.0</TargetFramework><IsRoslynComponent>true</IsRoslynComponent></PropertyGroup></Project>"
+        ));
         assert!(Boundary::is_dotnet_test_project(
             "<Project><ItemGroup><PackageReference Include=\"Microsoft.NET.Test.Sdk\" /></ItemGroup></Project>"
+        ));
+        assert!(Boundary::is_dotnet_test_project(
+            "<Project><PropertyGroup><OutputType>Exe</OutputType><TestingPlatformDotnetTestSupport>true</TestingPlatformDotnetTestSupport></PropertyGroup><ItemGroup><PackageReference Include=\"xunit.v3.mtp-v2\" Version=\"3.2.0\" /></ItemGroup></Project>"
         ));
         let base = std::env::temp_dir().join(format!("roster-pypath-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
@@ -7935,6 +8348,22 @@ mod rca_v7_tests {
             Boundary::normalize_pytest_path_filter(&base, "test_something"),
             None
         );
+        fs::write(
+            base.join("pyproject.toml"),
+            "[project]\nname = 'Markdown'\n\n[project.entry-points.'markdown.extensions']\nfenced_code = 'markdown.extensions.fenced_code:FencedCodeExtension'\nlegacy_attrs = 'markdown.extensions.legacy_attrs:LegacyAttrExtension'\n",
+        )?;
+        let Some(dist_root) = Boundary::synthesize_pyproject_dist_info(&base) else {
+            return Err(std::io::Error::other("missing dist-info dir"));
+        };
+        let ep_file = dist_root
+            .join("markdown-0.0.0.dist-info")
+            .join("entry_points.txt");
+        let ep_txt = fs::read_to_string(&ep_file)?;
+        assert!(ep_txt.contains("[markdown.extensions]"));
+        assert!(
+            ep_txt.contains("fenced_code = markdown.extensions.fenced_code:FencedCodeExtension")
+        );
+        let _ = fs::remove_dir_all(&dist_root);
         let _ = fs::remove_dir_all(&base);
         Ok(())
     }

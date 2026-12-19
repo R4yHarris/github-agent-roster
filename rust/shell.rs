@@ -137,10 +137,13 @@ pub fn shell_name(env: Option<&Value>) -> String {
     if let Some(shell) = env_str("SHELL") {
         return base_lower(&shell);
     }
-    if env_str("PSModulePath").is_some() {
+    if env_str("PSModulePath").is_some()
+        || env_str("PSMODULEPATH").is_some()
+        || std::env::var_os("PSModulePath").is_some()
+    {
         return "powershell".to_owned();
     }
-    if let Some(comspec) = env_str("ComSpec") {
+    if let Some(comspec) = env_str("ComSpec").or_else(|| env_str("COMSPEC")) {
         return base_lower(&comspec);
     }
     "-".to_owned()
@@ -193,6 +196,19 @@ pub fn format_banner(facts: &Value, color: bool) -> String {
             ansi_paint("warnings", "label", color),
         ),
     ];
+    let fleet_summary = clean_display(facts.get("fleet"), "");
+    if !fleet_summary.is_empty() && fleet_summary != "-" {
+        lines.push(format!(
+            "{} {}",
+            ansi_paint("fleet", "label", color),
+            ansi_paint(&fleet_summary, "white", color),
+        ));
+    }
+    lines.push(ansi_paint(
+        "tips: /model switch fleet · /insight --probe · /watch · /shortcuts · /help · drop/paste files",
+        "muted",
+        color,
+    ));
     for warning in warnings {
         lines.push(ansi_paint(&warning, "warn", color));
     }
@@ -336,7 +352,7 @@ pub fn commands() -> &'static [CommandPage] {
             description: "Restore checkpoint-covered product files; keep TASK/PLAN/logs. Refuse published PRs. /undo means latest only.",
             example: "/rewind 1",
             flags: &[],
-            aliases: &["undo"],
+            aliases: &["undo", "restore"],
         },
         CommandPage {
             name: "redraw",
@@ -350,11 +366,107 @@ pub fn commands() -> &'static [CommandPage] {
         CommandPage {
             name: "compact",
             group: "Session",
-            usage: "/compact [--aggressive]",
+            usage: "/compact [--aggressive] [FOCUS]",
             description: "Compact multi-turn NLP conversation history and prune bulky tool outputs while preserving byte-stable system prompt caching.",
-            example: "/compact --aggressive",
+            example: "/compact --aggressive preserve Azure Bicep decisions",
             flags: &["--aggressive: condense all prior turns into a single rolling digest"],
+            aliases: &["compress"],
+        },
+        CommandPage {
+            name: "verbosity",
+            group: "Session",
+            usage: "/verbosity [quiet|normal|verbose|trace]",
+            description: "Set CLI insight verbosity: quiet (alerts & verdicts only), normal (status rail + phases), verbose (tool calls, turns, tokens, finish reasons), or trace (full event stream).",
+            example: "/verbosity verbose",
+            flags: &[],
+            aliases: &["v", "loglevel"],
+        },
+        CommandPage {
+            name: "insight",
+            group: "Session",
+            usage: "/insight [--probe|--bench|--plan|--route DIFF FILES|--events [N]]",
+            description: "Show live orchestration insight: active seat & verbosity, 1-to-N benchmarked fleet capacity, live endpoint health (--probe), real hardware TTFT & tok/s benchmarking (--bench), 1-to-N parallel queue-to-fleet velocity scheduling (--plan), scope routing (--route DIFF FILES), and recent event ring buffer (--events [N]).",
+            example: "/insight --bench",
+            flags: &[
+                "--probe: probe each configured fleet endpoint /v1/models with a 2s timeout for live UP/DOWN status, RTT latency, and served model ID",
+                "--bench: benchmark each configured fleet endpoint with a live chat completion to measure latency (ms) and throughput (tok/s), saved to .roster/fleet-benchmarks.json",
+                "--plan: compute an optimal 1-to-N parallel dispatch plan mapping queued Asks onto benchmarked hardware worker slots with projected speedup",
+                "--route DIFF FILES: recommend the optimal 1-to-N fleet endpoint for difficulty 1-5 and target file count (local hardware first)",
+                "--events [N]: inspect the last N recorded orchestration, steering, queue, and autonomy events from the session ring buffer",
+            ],
+            aliases: &["i"],
+        },
+        CommandPage {
+            name: "autonomy",
+            group: "Ask",
+            usage: "/autonomy [on|off|status|tick]",
+            description: "Control deterministic continuous autonomy for scheduled jobs in .roster/schedules.json. on polls due jobs between idle prompts, tick enqueues any due jobs immediately without double-firing, off pauses polling.",
+            example: "/autonomy tick",
+            flags: &[],
+            aliases: &["auto"],
+        },
+        CommandPage {
+            name: "schedule",
+            group: "Ask",
+            usage: "/schedule [list|add <hourly|daily|weekdays|weekly|cron> <ASK>|pause N|resume N|run N|drop N|clear]",
+            description: "Manage private local continuous-autonomy recurring Asks (.roster/schedules.json) without a Kanban DB. Supports named intervals or 5-field cron.",
+            example: "/schedule add daily Run regression checks and summarize open issues.",
+            flags: &[],
+            aliases: &["cron"],
+        },
+        CommandPage {
+            name: "decompose",
+            group: "Ask",
+            usage: "/decompose <EPIC_PATH|--llm TEXT>",
+            description: "Decompose a Markdown/JSON Epic file or free-form prompt (--llm) into a validated acyclic multi-agent DAG saved to .roster/last-plan.json.",
+            example: "/decompose --llm Build rate limiter, CSV exporter, and integrated endpoint with tests",
+            flags: &[],
             aliases: &[],
+        },
+        CommandPage {
+            name: "dispatch",
+            group: "Ask",
+            usage: "/dispatch [--plan PATH] [--max-parallel N] [--max-retries N] [--dry-run]",
+            description: "Execute a validated multi-agent DAG across all live healthy 1-to-N hardware/LLM fleet slots with critical-path scheduling and cross-profile auto-retry.",
+            example: "/dispatch --max-parallel 4 --max-retries 1 --dry-run",
+            flags: &[],
+            aliases: &[],
+        },
+        CommandPage {
+            name: "watch",
+            group: "Session",
+            usage: "/watch [--json] [LIMIT]",
+            description: "Show a live verbosity-filtered orchestration watch snapshot (benchmarked 1-to-N fleet tok/s, board state, autonomy ledger cycles, durable queue, cron ETAs, and steering notes).",
+            example: "/watch",
+            flags: &["--json: emit structured JSON watch snapshot"],
+            aliases: &["w"],
+        },
+        CommandPage {
+            name: "cd",
+            group: "Session",
+            usage: "/cd <REPO_NAME|PATH>",
+            description: "Switch active target repository or directory (supports discovered repo names like Barberlytics or explicit paths).",
+            example: "/cd Barberlytics",
+            flags: &[],
+            aliases: &["repo"],
+        },
+        CommandPage {
+            name: "shortcuts",
+            group: "Session",
+            usage: "/shortcuts",
+            description: "Display interactive keyboard shortcuts, drag-and-drop file gestures, and mid-run steering controls.",
+            example: "/shortcuts",
+            flags: &[],
+            aliases: &["keys"],
+        },
+        CommandPage {
+            name: "turns",
+            group: "Session",
+            usage: "/turns [N]",
+            description: "Display the live session turn timeline with per-turn durations, tool call counts, token counts, and active models.",
+            example: "/turns 10",
+            flags: &[],
+            aliases: &["timeline"],
         },
         CommandPage {
             name: "paste",
@@ -631,6 +743,302 @@ pub fn commands() -> &'static [CommandPage] {
             aliases: &[],
         },
         CommandPage {
+            name: "new",
+            group: "Session",
+            usage: "/new",
+            description: "Clear in-session and persisted cross-session conversation turns to start a fresh context window.",
+            example: "/new",
+            flags: &[],
+            aliases: &["clear-context", "reset-session"],
+        },
+        CommandPage {
+            name: "cd",
+            group: "Session",
+            usage: "/cd [REPO|PATH]",
+            description: "List discovered repositories or switch the active workspace directory for subsequent prompts and file operations.",
+            example: "/cd Barberlytics",
+            flags: &[],
+            aliases: &[],
+        },
+        CommandPage {
+            name: "agents",
+            group: "Session",
+            usage: "/agents [list|tree|inspect ID|tail ID [N]|diff ID|steer ID MSG|ask ID MSG|wait [ID|all]|cancel ID|attach ID|clean]",
+            description: "Inspect and control concurrent background agents, child sessions, and active worktrees (Hermes/Copilot-style multi-agent explorer).",
+            example: "/agents inspect 1",
+            flags: &[],
+            aliases: &[
+                "agent",
+                "ps",
+                "sessions",
+                "subagents",
+                "workers",
+                "procs",
+                "tasks",
+            ],
+        },
+        CommandPage {
+            name: "rename",
+            group: "Session",
+            usage: "/rename <TITLE>",
+            description: "Assign or view a human-friendly title for the current session (persisted in .roster/ui-prefs.json).",
+            example: "/rename Barberlytics Rust Migration",
+            flags: &[],
+            aliases: &[],
+        },
+        CommandPage {
+            name: "search",
+            group: "Session",
+            usage: "/search <QUERY>",
+            description: "Search across active conversation turns, saved snapshots (.roster/snapshots/), and persistent prompt history.",
+            example: "/search Bicep",
+            flags: &[],
+            aliases: &["find"],
+        },
+        CommandPage {
+            name: "hooks",
+            group: "Settings",
+            usage: "/hooks [list|inspect NAME]",
+            description: "Inspect repository and Roster lifecycle hooks (.git/hooks, .github/hooks, .roster/hooks) read-only without executing scripts.",
+            example: "/hooks list",
+            flags: &[],
+            aliases: &[],
+        },
+        CommandPage {
+            name: "mcp",
+            group: "Settings",
+            usage: "/mcp [list|inspect NAME]",
+            description: "Inspect configured MCP servers (.mcp.json, .vscode/mcp.json, ~/.copilot/mcp-config.json) read-only with secret redaction.",
+            example: "/mcp list",
+            flags: &[],
+            aliases: &[],
+        },
+        CommandPage {
+            name: "profiles",
+            group: "Session",
+            usage: "/profiles [list|show NAME]",
+            description: "Discover and inspect custom agent profiles (.github/agents/*.agent.md, .github/agents/*.md, ~/.copilot/agents/*.md).",
+            example: "/profiles list",
+            flags: &[],
+            aliases: &[],
+        },
+        CommandPage {
+            name: "memory",
+            group: "Session",
+            usage: "/memory [list|show|add TEXT|search QUERY|drop N|clear]",
+            description: "Inspect, search, add, remove, or clear persistent operator memory notes stored in .roster/memory.md (also writable via '# NOTE').",
+            example: "/memory list",
+            flags: &[],
+            aliases: &["mem"],
+        },
+        CommandPage {
+            name: "instructions",
+            group: "Session",
+            usage: "/instructions [list|show N|NAME]",
+            description: "List and inspect active repository instruction files (AGENTS.md, CLAUDE.md, .github/copilot-instructions.md, .github/instructions/*).",
+            example: "/instructions show AGENTS.md",
+            flags: &[],
+            aliases: &[],
+        },
+        CommandPage {
+            name: "skills",
+            group: "Session",
+            usage: "/skills [list|show NAME]",
+            description: "Discover and inspect progressive skill packets (.github/skills/*/SKILL.md and skills/*/SKILL.md).",
+            example: "/skills show rust-implementation",
+            flags: &[],
+            aliases: &[],
+        },
+        CommandPage {
+            name: "fork",
+            group: "Session",
+            usage: "/fork [TAG]",
+            description: "Snapshot the current conversation as a parent checkpoint and branch into a fresh tagged session lineage.",
+            example: "/fork rust-port-branch",
+            flags: &[],
+            aliases: &[],
+        },
+        CommandPage {
+            name: "test",
+            group: "Board",
+            usage: "/test [FILTER]",
+            description: "Run repository-aware scoped verification tests (Cargo, .NET, Node, Python) in the active workspace and record output for repair.",
+            example: "/test shell::",
+            flags: &[],
+            aliases: &[],
+        },
+        CommandPage {
+            name: "lint",
+            group: "Board",
+            usage: "/lint",
+            description: "Run repository-aware static lint checks (cargo clippy, dotnet format, npm run lint, ruff) in the active workspace.",
+            example: "/lint",
+            flags: &[],
+            aliases: &[],
+        },
+        CommandPage {
+            name: "architect",
+            group: "Ask",
+            usage: "/architect <ASK>",
+            description: "Run a read-only architecture & implementation planning pass without modifying product code (planner-first mode).",
+            example: "/architect Design modular Rust API boundaries for Barberlytics",
+            flags: &[],
+            aliases: &[],
+        },
+        CommandPage {
+            name: "statusline",
+            group: "Settings",
+            usage: "/statusline [full|compact|minimal]",
+            description: "Configure bottom status dock density (full telemetry, compact essentials, or minimal state pill).",
+            example: "/statusline compact",
+            flags: &[],
+            aliases: &[],
+        },
+        CommandPage {
+            name: "share",
+            group: "Session",
+            usage: "/share [md|json] [PATH]",
+            description: "Export a secret-redacted session recap & transcript safely to a local Markdown or JSON file (never auto-publishes).",
+            example: "/share md session-recap.md",
+            flags: &[],
+            aliases: &[],
+        },
+        CommandPage {
+            name: "walkthrough",
+            group: "Session",
+            usage: "/walkthrough",
+            description: "Generate an Antigravity-style evidence walkthrough summarizing turns, tool calls, git changes, active sub-agents, and verdicts.",
+            example: "/walkthrough",
+            flags: &[],
+            aliases: &[],
+        },
+        CommandPage {
+            name: "permissions",
+            group: "Settings",
+            usage: "/permissions [status|prompt|auto]",
+            description: "Inspect or change the session permission gate mode (also cycle via Shift+Tab).",
+            example: "/permissions status",
+            flags: &[],
+            aliases: &[],
+        },
+        CommandPage {
+            name: "chat",
+            group: "Session",
+            usage: "/chat [save TAG|list|resume TAG|delete TAG]",
+            description: "Save, list, resume, or delete named conversation snapshots (.roster/snapshots/<TAG>.json) to branch or revisit sessions.",
+            example: "/chat save auth-audit",
+            flags: &[],
+            aliases: &["snapshot"],
+        },
+        CommandPage {
+            name: "tools",
+            group: "Session",
+            usage: "/tools",
+            description: "Display Roster's built-in agent tools, multi-seat verification capabilities, and shell gestures.",
+            example: "/tools",
+            flags: &[],
+            aliases: &[],
+        },
+        CommandPage {
+            name: "notify",
+            group: "Settings",
+            usage: "/notify [on|off|status]",
+            description: "Enable or disable OSC 9 terminal completion/failure notifications for long-running turns.",
+            example: "/notify on",
+            flags: &[],
+            aliases: &[],
+        },
+        CommandPage {
+            name: "distribute",
+            group: "Ask",
+            usage: "/distribute [--queue | ASK1 ; ASK2 ; ...]",
+            description: "Fan out parallel Asks across all healthy 1-to-N fleet GPUs/endpoints weighted by measured tok/s and concurrency slots.",
+            example: "/distribute Audit auth ; Audit SQL seeds ; Check Bicep templates",
+            flags: &["--queue: fan out all currently queued Asks across the fleet in parallel"],
+            aliases: &["fanout", "parallel", "swarm"],
+        },
+        CommandPage {
+            name: "why",
+            group: "Session",
+            usage: "/why [INCIDENT_ID]",
+            description: "Inspect the root cause, category, failed prompt, and concrete recovery steps for the latest error or incident #N.",
+            example: "/why",
+            flags: &[],
+            aliases: &["last-error", "err"],
+        },
+        CommandPage {
+            name: "incidents",
+            group: "Session",
+            usage: "/incidents [list|N|clear]",
+            description: "Inspect the bounded session incident ledger (Auth, Git, RateLimit, Timeout, LLM, Policy, Tool) with one-command recovery recipes.",
+            example: "/incidents",
+            flags: &[],
+            aliases: &["warnings", "errors", "failures"],
+        },
+        CommandPage {
+            name: "bg",
+            group: "Ask",
+            usage: "/bg <ASK>",
+            description: "Spawn a non-blocking concurrent background Roster agent while continuing to chat; status bar displays live agent count.",
+            example: "/bg Audit error handling across rust/shell.rs",
+            flags: &[],
+            aliases: &["spawn"],
+        },
+        CommandPage {
+            name: "cost",
+            group: "Session",
+            usage: "/cost",
+            description: "Show session token usage, estimated cloud cost equivalent, and $0 local/LAN hardware GPU savings.",
+            example: "/cost",
+            flags: &[],
+            aliases: &[],
+        },
+        CommandPage {
+            name: "pin",
+            group: "Session",
+            usage: "/pin [PATH]",
+            description: "Pin a workspace file into persistent context across every turn until unpinned; with no args lists pinned files.",
+            example: "/pin rust/shell.rs",
+            flags: &[],
+            aliases: &["pins", "add"],
+        },
+        CommandPage {
+            name: "unpin",
+            group: "Session",
+            usage: "/unpin <PATH|INDEX|all>",
+            description: "Remove one or all pinned files from persistent session context.",
+            example: "/unpin all",
+            flags: &[],
+            aliases: &["drop"],
+        },
+        CommandPage {
+            name: "todos",
+            group: "Session",
+            usage: "/todos [add TEXT|done N|drop N|clear]",
+            description: "Manage a lightweight in-session checklist (memory-only, no Kanban DB) with live progress badge in the dock.",
+            example: "/todos add Verify ConPTY draft carry",
+            flags: &[],
+            aliases: &["todo"],
+        },
+        CommandPage {
+            name: "think",
+            group: "Model",
+            usage: "/think [low|medium|high|max]",
+            description: "View or switch reasoning effort budget (alias for /effort).",
+            example: "/think high",
+            flags: &[],
+            aliases: &[],
+        },
+        CommandPage {
+            name: "theme",
+            group: "Settings",
+            usage: "/theme [default|minimal|vivid|plain]",
+            description: "Switch the interactive terminal dock accent theme.",
+            example: "/theme vivid",
+            flags: &[],
+            aliases: &[],
+        },
+        CommandPage {
             name: "diff",
             group: "Board",
             usage: "/diff",
@@ -745,6 +1153,1097 @@ pub fn complete_command(line: &str) -> (Vec<String>, String) {
         .collect::<Vec<_>>();
     matches.sort();
     (matches, line.to_owned())
+}
+
+fn edit_distance(a: &str, b: &str) -> usize {
+    let ac: Vec<char> = a.chars().collect();
+    let bc: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=bc.len()).collect();
+    let mut curr = vec![0; bc.len() + 1];
+    for (i, ca) in ac.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, cb) in bc.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[bc.len()]
+}
+
+pub fn suggest_commands(input: &str) -> Vec<String> {
+    let needle = input.trim().trim_start_matches('/').to_ascii_lowercase();
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let max_dist = if needle.len() <= 3 { 2 } else { 3 };
+    let mut scored: Vec<(usize, String)> = commands()
+        .iter()
+        .filter_map(|cmd| {
+            let mut best = edit_distance(&needle, cmd.name);
+            if cmd.name.starts_with(&needle) || needle.starts_with(cmd.name) {
+                best = best.min(1);
+            }
+            for alias in cmd.aliases {
+                let d = edit_distance(&needle, alias);
+                best = best.min(d);
+            }
+            (best <= max_dist).then(|| (best, format!("/{}", cmd.name)))
+        })
+        .collect();
+    scored.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    scored.into_iter().take(3).map(|(_, name)| name).collect()
+}
+
+pub fn format_command_palette() -> String {
+    let mut out = String::from(
+        "Quick Command Palette (type /help <cmd> for details, Tab to autocomplete):\n",
+    );
+    for (cat, entries) in [
+        (
+            "Fleet & Models",
+            "/model [#|id|auto] · /insight [--probe|--bench|--plan|--json] · /effort [l|m|h|x] · /route",
+        ),
+        (
+            "Live Insight",
+            "/watch [--json] · /usage · /history · /diff [--stat] · /verbosity [quiet|normal|verbose|trace] · /shortcuts",
+        ),
+        (
+            "Steer & Queue",
+            "/steer <TEXT|list|pop|clear> · /queue <TEXT|list|next|pop|pause|resume|clear> · /attach <PATH>",
+        ),
+        (
+            "Autonomy & DAG",
+            "/schedule [list|add|pause|resume|run|drop] · /autonomy [on|off|tick] · /decompose · /dispatch",
+        ),
+        (
+            "Session",
+            "/help [cmd] · /export [PATH] · /compact · /clear · /checkpoints · /quit",
+        ),
+    ] {
+        out.push_str(&format!("  {cat:<15} {entries}\n"));
+    }
+    out
+}
+
+pub fn is_dropped_prompt_file(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        let low = ext.to_ascii_lowercase();
+        if matches!(
+            low.as_str(),
+            "md" | "markdown"
+                | "txt"
+                | "prompt"
+                | "prompts"
+                | "rst"
+                | "org"
+                | "adoc"
+                | "ask"
+                | "task"
+                | "spec"
+                | "plan"
+        ) {
+            return true;
+        }
+    }
+    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+        let low = stem.to_ascii_lowercase();
+        if matches!(
+            low.as_str(),
+            "prompt" | "task" | "ask" | "spec" | "plan" | "brief" | "instructions"
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn format_shortcuts() -> String {
+    String::from(
+        "Interactive Keyboard Shortcuts & Gestures:\n\
+         \x20 Up / Down       Scroll prompt history (skips / commands; works mid-run too!)\n\
+         \x20 Unsent Draft    Text typed or recalled while working is preserved when a turn finishes\n\
+         \x20 Enter (mid-run) Bare text auto-steers next thought (visible in live Steer tray)\n\
+         \x20 Tab / Ctrl+Q    (mid-run) Queue typed text as the next follow-up Ask (live Queue tray)\n\
+         \x20 Ctrl+S          Stash current draft (or pop stashed draft when input is empty)\n\
+         \x20 Ctrl+O          Cycle live verbosity (quiet -> normal -> verbose -> trace)\n\
+         \x20 Shift+Tab       Cycle permission mode (auto -> plan -> ask)\n\
+         \x20 ! <cmd>         Run an inline shell command in active repo and share output with agent\n\
+         \x20 !!              Re-run the most recent non-slash prompt immediately\n\
+         \x20 # <note>        Capture a quick persistent memory note\n\
+         \x20 /bg & /agents   Run concurrent background agents and inspect/tail/steer/cancel them\n\
+         \x20 Ctrl+R / Ctrl+Z Reverse history search / Undo last line-editor change\n\
+         \x20 Ctrl+A / Ctrl+E Jump to start / end of line (Ctrl+U / Ctrl+K / Ctrl+W kill)\n\
+         \x20 Ctrl+V / Ctrl+L Paste clipboard attachment / Clear screen and redraw dock\n\
+         \x20 Ctrl+C          Clear current draft (or cancel active run when input is empty)\n",
+    )
+}
+
+fn format_context_compact(tokens: u64) -> String {
+    if tokens >= 1_000_000 {
+        format!("{:.1}m", tokens as f64 / 1_000_000.0)
+    } else if tokens >= 1_000 {
+        format!("{}k", tokens / 1_000)
+    } else {
+        tokens.to_string()
+    }
+}
+
+pub fn format_elapsed_compact(secs: f64) -> String {
+    if secs < 60.0 {
+        format!("{secs:.1}s")
+    } else if secs < 3600.0 {
+        let mins = (secs / 60.0).floor() as u64;
+        let rem = (secs % 60.0).floor() as u64;
+        format!("{mins}m{rem:02}s")
+    } else {
+        let hrs = (secs / 3600.0).floor() as u64;
+        let mins = ((secs % 3600.0) / 60.0).floor() as u64;
+        format!("{hrs}h{mins:02}m")
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct TurnTelemetry {
+    pub turn_no: usize,
+    pub prompt: String,
+    pub model: String,
+    pub duration_ms: u64,
+    pub tool_calls: usize,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub status: String,
+}
+
+fn stdout_draw_lock() -> &'static std::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| std::sync::Mutex::new(()))
+}
+
+#[cfg(not(unix))]
+fn carried_midrun_draft() -> &'static std::sync::Mutex<(String, usize)> {
+    static DRAFT: std::sync::OnceLock<std::sync::Mutex<(String, usize)>> =
+        std::sync::OnceLock::new();
+    DRAFT.get_or_init(|| std::sync::Mutex::new((String::new(), 0)))
+}
+
+static ACTIVE_BG_AGENT_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[derive(Clone)]
+pub struct BackgroundAgentEntry {
+    pub id: usize,
+    pub prompt: String,
+    pub status: String,
+    pub role: String,
+    pub profile_id: Option<String>,
+    pub model: String,
+    pub cwd: PathBuf,
+    pub started_at: std::time::Instant,
+    pub finished_at: Option<std::time::Instant>,
+    pub output_lines: Vec<String>,
+    pub tool_calls: usize,
+    pub steering_inbox: crate::seats::coder::SteeringInbox,
+    pub cancel: crate::cancel::CancellationSource,
+    pub depends_on: Option<usize>,
+}
+
+#[derive(Clone)]
+pub struct IncidentRecord {
+    pub id: usize,
+    pub timestamp: String,
+    pub category: &'static str,
+    pub phase: String,
+    pub error_name: String,
+    pub message: String,
+    pub prompt: String,
+    pub recovery_hint: String,
+    pub retried: bool,
+}
+
+pub type BackgroundAgentRegistry = std::sync::Arc<std::sync::Mutex<Vec<BackgroundAgentEntry>>>;
+
+pub fn classify_error_category(err: &Error) -> &'static str {
+    let msg = err.message.to_ascii_lowercase();
+    let name = err.name.to_ascii_lowercase();
+    if msg.contains("401")
+        || msg.contains("403")
+        || msg.contains("unauthorized")
+        || msg.contains("api key")
+        || msg.contains("token") && msg.contains("auth")
+    {
+        "Auth"
+    } else if msg.contains("429") || msg.contains("rate limit") || msg.contains("quota") {
+        "RateLimit"
+    } else if msg.contains("code 128")
+        || msg.contains("approved git operation failed")
+        || msg.contains("dubious ownership")
+        || msg.contains("not a git repository")
+        || msg.contains("worktree")
+    {
+        "Git"
+    } else if name.contains("cancel") || msg.contains("cancelled") || msg.contains("canceled") {
+        "Cancelled"
+    } else if msg.contains("timeout") || msg.contains("timed out") {
+        "Timeout"
+    } else if msg.contains("connection refused")
+        || msg.contains("503")
+        || msg.contains("502")
+        || msg.contains("endpoint")
+        || msg.contains("context")
+        || msg.contains("too long")
+    {
+        "LLM"
+    } else if msg.contains("permission") || msg.contains("denied") || msg.contains("blocked by") {
+        "Policy"
+    } else if msg.contains("sandbox") || msg.contains("lock") {
+        "Sandbox"
+    } else if name.contains("typeerror") || msg.contains("use /") {
+        "Validation"
+    } else {
+        "Tool"
+    }
+}
+
+pub fn format_phase_pipeline(cur_state: &str) -> &'static str {
+    let lower = cur_state.to_ascii_lowercase();
+    if lower.contains("verify")
+        || lower.contains("review")
+        || lower.contains("test")
+        || lower.contains("check")
+        || lower.contains("deliver")
+    {
+        "✓ PLAN › ✓ RUN › ● VERIFY"
+    } else if lower.contains("tool")
+        || lower.contains("run")
+        || lower.contains("cod")
+        || lower.contains("exec")
+        || lower.contains("edit")
+        || lower.contains("read")
+    {
+        "✓ PLAN › ● RUN › ○ VERIFY"
+    } else {
+        "● PLAN › ○ RUN › ○ VERIFY"
+    }
+}
+
+pub fn diagnose_error_recovery(err: &Error) -> (&'static str, Vec<&'static str>) {
+    let msg = err.message.to_ascii_lowercase();
+    let name = err.name.to_ascii_lowercase();
+    if msg.contains("code 128")
+        || msg.contains("approved git operation failed")
+        || msg.contains("dubious ownership")
+        || msg.contains("not a git repository")
+    {
+        (
+            "Git / Repository Operation Error",
+            vec![
+                "Run `/cd` to confirm active repository or `!git status -sb` to inspect Git state",
+                "For WSL/UNC paths, verify git trusts the directory or run `/retry`",
+                "Run `/doctor` to verify git, worktree, and repository prerequisites",
+            ],
+        )
+    } else if name.contains("cancel") || msg.contains("cancelled") || msg.contains("canceled") {
+        (
+            "Cancelled by Operator",
+            vec![
+                "Run `/retry` to re-run the cancelled Ask",
+                "Use `/q` to inspect or resume any queued follow-up Asks",
+            ],
+        )
+    } else if msg.contains("timeout")
+        || msg.contains("timed out")
+        || msg.contains("connection refused")
+        || msg.contains("503")
+        || msg.contains("502")
+        || msg.contains("endpoint")
+    {
+        (
+            "LLM Endpoint / Network Error",
+            vec![
+                "Run `/insight --probe` or `/fleet status` to see which GPUs/endpoints are UP",
+                "Switch endpoints with `/model <id>` or `/model auto`, then run `/retry`",
+            ],
+        )
+    } else if msg.contains("context") || msg.contains("token") || msg.contains("too long") {
+        (
+            "Context Window Limit",
+            vec![
+                "Run `/compact --aggressive` or `/new` to free context tokens",
+                "Check current usage with `/context` or switch to a 1m-context model via `/model`",
+            ],
+        )
+    } else if msg.contains("permission") || msg.contains("denied") {
+        (
+            "Permission / Policy Gate",
+            vec![
+                "Check `/permissions status` or press Shift+Tab to cycle permission mode",
+                "Run `/why` for full error details",
+            ],
+        )
+    } else {
+        (
+            "Execution / Command Error",
+            vec![
+                "Run `/retry` to re-attempt the last Ask",
+                "Run `/why` for full diagnostics or `/doctor` to verify environment health",
+            ],
+        )
+    }
+}
+
+pub fn is_substantive_engineering_ask(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.split_whitespace().count() > 14 {
+        return true;
+    }
+    regex_lite::Regex::new(
+        r"(?i)\b(?:convert|implement|migrate|refactor|rewrite|worktree|branch|facilitate|work\s+to\s+completion|backend|services|monorepo\s+to|init\s+the\s+git\s+repo|build\s+a|create\s+a|fix\s+the|add\s+tests?)\b",
+    )
+    .is_ok_and(|re| re.is_match(trimmed))
+}
+
+pub fn strip_queue_priority_tag(item: &str) -> &str {
+    let trimmed = item.trim();
+    trimmed
+        .strip_prefix("[HIGH] ")
+        .or_else(|| trimmed.strip_prefix("[LOW] "))
+        .or_else(|| trimmed.strip_prefix("[NORMAL] "))
+        .unwrap_or(trimmed)
+}
+
+pub fn queue_priority_rank(item: &str) -> u8 {
+    let trimmed = item.trim();
+    if trimmed.starts_with("[HIGH] ") {
+        0
+    } else if trimmed.starts_with("[LOW] ") {
+        2
+    } else {
+        1
+    }
+}
+
+pub fn sort_ask_queue_by_priority(queue: &mut [String]) {
+    queue.sort_by_key(|item| queue_priority_rank(item));
+}
+
+pub fn output_indicates_failure_or_unverified(out: &str) -> bool {
+    out.contains("✗ Delivery UNVERIFIED")
+        || out.contains("Mode: unverified")
+        || out.contains("✗ FAILED")
+}
+
+pub fn output_indicates_partial_success(out: &str) -> bool {
+    out.contains("◐ PARTIAL") || out.contains("Partial success:")
+}
+
+pub fn format_failure_panel(err: &Error, prompt: Option<&str>, color: bool) -> String {
+    let (category, hints) = diagnose_error_recovery(err);
+    let tax = classify_error_category(err);
+    let code_tag = err.code.map(|c| format!(" [{c}]")).unwrap_or_default();
+    let mut out = String::new();
+    out.push('\n');
+    out.push_str(&ansi_paint(
+        &format!("✗ FAILED [{tax}] · {category} ({}{code_tag})", err.name),
+        "red",
+        color,
+    ));
+    out.push('\n');
+    out.push_str(&format!("  Error: {}\n", err.message.trim()));
+    if let Some(p) = prompt.filter(|s| !s.trim().is_empty()) {
+        let preview: String = p.trim().chars().take(120).collect();
+        out.push_str(&format!("  Ask:   {preview}\n"));
+    }
+    for hint in hints {
+        out.push_str(&format!("  → {hint}\n"));
+    }
+    out.push_str(
+        "  Recovery: /retry · /retry --model <M> · /retry --with \"<hint>\" · /why · /incidents · /doctor\n",
+    );
+    out
+}
+
+fn display_char_width(ch: char) -> usize {
+    let cp = ch as u32;
+    if matches!(
+        cp,
+        0x0300..=0x036F
+            | 0x1AB0..=0x1AFF
+            | 0x1DC0..=0x1DFF
+            | 0x200B..=0x200F
+            | 0x20D0..=0x20FF
+            | 0xFE00..=0xFE0F
+            | 0xFE20..=0xFE2F
+    ) {
+        return 0;
+    }
+    if matches!(
+        cp,
+        0x1100..=0x115F
+            | 0x2329..=0x232A
+            | 0x2600..=0x27BF
+            | 0x2E80..=0x303E
+            | 0x3040..=0xA4CF
+            | 0xAC00..=0xD7A3
+            | 0xF900..=0xFAFF
+            | 0xFE10..=0xFE19
+            | 0xFE30..=0xFE6F
+            | 0xFF00..=0xFF60
+            | 0xFFE0..=0xFFE6
+            | 0x1F300..=0x1FAFF
+            | 0x20000..=0x3FFFD
+    ) {
+        2
+    } else {
+        1
+    }
+}
+
+fn truncate_display_width(s: &str, max_cols: usize) -> String {
+    let mut out = String::new();
+    let mut used = 0_usize;
+    for ch in s.chars() {
+        let cw = display_char_width(ch);
+        if used + cw > max_cols {
+            break;
+        }
+        out.push(ch);
+        used += cw;
+    }
+    out
+}
+
+#[cfg(not(unix))]
+fn render_reflowed_transcript_tail(
+    lines: &[String],
+    cols: usize,
+    max_rows: usize,
+) -> (String, usize) {
+    if lines.is_empty() || max_rows == 0 {
+        return (String::new(), 1);
+    }
+    let wrap_w = cols.saturating_sub(1).max(20);
+    let mut visual_lines: Vec<String> = Vec::new();
+    for raw in lines {
+        let clean = strip_vt_only(raw);
+        let trimmed_cr = clean.trim_end_matches('\r');
+        if trimmed_cr.is_empty() {
+            visual_lines.push(String::new());
+            continue;
+        }
+        let mut cur = String::new();
+        let mut cur_w = 0_usize;
+        for ch in trimmed_cr.chars() {
+            let cw = display_char_width(ch);
+            if cur_w + cw > wrap_w && !cur.is_empty() {
+                visual_lines.push(std::mem::take(&mut cur));
+                cur_w = 0;
+            }
+            cur.push(ch);
+            cur_w += cw;
+        }
+        visual_lines.push(cur);
+    }
+    let keep = visual_lines.len().min(max_rows);
+    let start = visual_lines.len().saturating_sub(keep);
+    let mut out = String::new();
+    for (idx, line) in visual_lines[start..].iter().enumerate() {
+        let r = idx + 1;
+        out.push_str(&format!("\x1b[{r};1H\x1b[2K{line}"));
+    }
+    let next_row = (keep + 1).min(max_rows).max(1);
+    (out, next_row)
+}
+
+#[derive(Debug, Clone)]
+struct ActiveDockState {
+    typed: String,
+    cursor_idx: usize,
+    color: bool,
+    output_row: usize,
+    last_footer: String,
+    pending_steer: Vec<String>,
+    pending_queue: Vec<String>,
+    prev_tray_rows: usize,
+    last_cols: usize,
+    last_rows: usize,
+    #[cfg(not(unix))]
+    activity_lines: Vec<String>,
+}
+
+fn active_dock_state() -> &'static std::sync::Mutex<Option<ActiveDockState>> {
+    static DOCK: std::sync::OnceLock<std::sync::Mutex<Option<ActiveDockState>>> =
+        std::sync::OnceLock::new();
+    DOCK.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+fn active_turn_cancel() -> &'static std::sync::Mutex<Option<crate::cancel::CancellationSource>> {
+    static CANCEL: std::sync::OnceLock<
+        std::sync::Mutex<Option<crate::cancel::CancellationSource>>,
+    > = std::sync::OnceLock::new();
+    CANCEL.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+fn current_active_turn_token() -> Option<crate::cancel::CancellationToken> {
+    match active_turn_cancel().lock() {
+        Ok(g) => g.as_ref().map(crate::cancel::CancellationSource::token),
+        Err(p) => p
+            .into_inner()
+            .as_ref()
+            .map(crate::cancel::CancellationSource::token),
+    }
+}
+
+struct ActiveTurnCancelGuard {
+    token: crate::cancel::CancellationToken,
+    owns_slot: bool,
+}
+
+impl ActiveTurnCancelGuard {
+    fn register() -> Self {
+        let mut guard = match active_turn_cancel().lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if let Some(existing) = guard.as_ref() {
+            return Self {
+                token: existing.token(),
+                owns_slot: false,
+            };
+        }
+        let source = crate::cancel::CancellationSource::default();
+        let token = source.token();
+        *guard = Some(source);
+        Self {
+            token,
+            owns_slot: true,
+        }
+    }
+}
+
+impl Drop for ActiveTurnCancelGuard {
+    fn drop(&mut self) {
+        if self.owns_slot {
+            match active_turn_cancel().lock() {
+                Ok(mut g) => *g = None,
+                Err(p) => *p.into_inner() = None,
+            }
+        }
+    }
+}
+
+fn sanitize_single_line_for_dock(s: &str) -> String {
+    let stripped = strip_vt_only(s);
+    let mut out = String::with_capacity(stripped.len());
+    let mut chars = stripped.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push('↵');
+            }
+            '\n' => out.push('↵'),
+            '\t' => out.push(' '),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn display_str_width(s: &str) -> usize {
+    s.chars().map(display_char_width).sum()
+}
+
+pub fn format_live_tray_lines(
+    pending_steer: &[String],
+    pending_queue: &[String],
+    max_width: usize,
+) -> Vec<(bool, String)> {
+    let mut lines = Vec::new();
+    let cap = max_width.saturating_sub(4).max(20);
+    for (idx, note) in pending_steer.iter().rev().take(2).rev().enumerate() {
+        let safe = sanitize_single_line_for_dock(note);
+        let txt = format!("↪ Steer (next thought) [{}]: {safe}", idx + 1);
+        lines.push((true, truncate_display_width(&txt, cap)));
+    }
+    for (idx, ask) in pending_queue.iter().take(2).enumerate() {
+        let safe = sanitize_single_line_for_dock(ask);
+        let txt = format!("⏭ Queue (runs next) [{}]: {safe}", idx + 1);
+        lines.push((false, truncate_display_width(&txt, cap)));
+    }
+    lines
+}
+
+#[cfg(not(unix))]
+fn push_dock_activity_line(dock: &mut ActiveDockState, line: String) {
+    dock.activity_lines.push(line);
+    if dock.activity_lines.len() > 240 {
+        let drain = dock.activity_lines.len() - 240;
+        dock.activity_lines.drain(0..drain);
+    }
+}
+
+fn paint_pinned_thinking_dock_locked(dock: &mut ActiveDockState, footer_override: Option<&str>) {
+    let (cols, rows) = terminal_dimensions();
+    let w = cols.max(24);
+    let h = rows.max(8);
+    let dock_top = h.saturating_sub(3);
+    let tray_lines = format_live_tray_lines(&dock.pending_steer, &dock.pending_queue, w);
+    let tray_rows = tray_lines.len().min(h.saturating_sub(6));
+    let scroll_bottom = dock_top.saturating_sub(tray_rows + 1).max(1);
+    let mut seq = String::from("\x1b[?2026h\x1b[?25l");
+    if (w, h) != (dock.last_cols, dock.last_rows) {
+        seq.push_str("\x1b[r\x1b[3J\x1b[H\x1b[J");
+        #[cfg(not(unix))]
+        {
+            let (body_seq, next_row) =
+                render_reflowed_transcript_tail(&dock.activity_lines, w, scroll_bottom);
+            seq.push_str(&body_seq);
+            dock.output_row = next_row;
+        }
+        #[cfg(unix)]
+        {
+            dock.output_row = 1;
+        }
+        seq.push_str(&format!("\x1b[1;{scroll_bottom}r"));
+        dock.prev_tray_rows = tray_rows;
+        dock.last_cols = w;
+        dock.last_rows = h;
+    } else if dock.prev_tray_rows != tray_rows {
+        if dock.prev_tray_rows > tray_rows {
+            let clr_start = dock_top.saturating_sub(dock.prev_tray_rows);
+            let clr_end = dock_top.saturating_sub(tray_rows);
+            for r in clr_start..clr_end {
+                seq.push_str(&format!("\x1b[{r};1H\x1b[2K"));
+            }
+        }
+        seq.push_str(&format!("\x1b[1;{scroll_bottom}r"));
+        #[cfg(not(unix))]
+        if !dock.activity_lines.is_empty() {
+            let (body_seq, next_row) =
+                render_reflowed_transcript_tail(&dock.activity_lines, w, scroll_bottom);
+            seq.push_str(&body_seq);
+            dock.output_row = next_row;
+        }
+        if dock.output_row > scroll_bottom {
+            dock.output_row = scroll_bottom;
+        }
+        dock.prev_tray_rows = tray_rows;
+    }
+    let tray_start = dock_top.saturating_sub(tray_rows);
+    for (idx, (is_steer, line)) in tray_lines.iter().take(tray_rows).enumerate() {
+        let r = tray_start + idx;
+        let styled = if dock.color {
+            if *is_steer {
+                format!("\x1b[93m  {line}\x1b[0m")
+            } else {
+                format!("\x1b[96m  {line}\x1b[0m")
+            }
+        } else {
+            format!("  {line}")
+        };
+        seq.push_str(&format!("\x1b[{r};1H\x1b[2K{styled}"));
+    }
+
+    let rule = RULE_CHAR.repeat(w.saturating_sub(1));
+    let prompt_plain = "roster> ";
+    let max_input = w.saturating_sub(prompt_plain.len() + 2).max(8);
+    let safe_typed = sanitize_single_line_for_dock(&dock.typed);
+    let typed_chars: Vec<char> = safe_typed.chars().collect();
+    let cur_idx = dock.cursor_idx.min(typed_chars.len());
+    let skip = cur_idx.saturating_sub(max_input.saturating_sub(1));
+    let vis_raw: String = typed_chars.iter().skip(skip).collect();
+    let vis_typed = truncate_display_width(&vis_raw, max_input);
+    let placeholder = truncate_display_width(
+        "Type to steer next thought (Enter=steer · Tab=queue · Ctrl+C=cancel)",
+        max_input,
+    );
+    let input_display = if vis_typed.is_empty() && dock.color {
+        format!("\x1b[90m{placeholder}\x1b[0m")
+    } else if vis_typed.is_empty() {
+        placeholder
+    } else {
+        vis_typed
+    };
+    let before_cursor: String = typed_chars
+        .iter()
+        .skip(skip)
+        .take(cur_idx.saturating_sub(skip))
+        .collect();
+    let cursor_col =
+        (prompt_plain.len() + display_str_width(&before_cursor) + 1).min(w.saturating_sub(1));
+    let base_footer_plain = strip_vt_only(footer_override.unwrap_or(&dock.last_footer));
+    let bg_n = ACTIVE_BG_AGENT_COUNT.load(std::sync::atomic::Ordering::Relaxed);
+    let footer_plain = if bg_n > 0 {
+        format!(
+            "{base_footer_plain} │ ⚡ {} agents (1 fg + {bg_n} bg) · /agents",
+            bg_n + 1
+        )
+    } else {
+        base_footer_plain
+    };
+    let footer_clipped = truncate_display_width(&footer_plain, w.saturating_sub(2));
+    let footer = ansi_paint(&footer_clipped, "white", dock.color);
+    seq.push_str(&format!(
+        "\x1b[{dock_top};1H\x1b[2K{}\x1b[{};1H\x1b[2K{}{input_display}\x1b[{};1H\x1b[2K{}\x1b[{};1H\x1b[2K{footer}\x1b[{};{cursor_col}H\x1b[?25h\x1b[?2026l",
+        ansi_paint(&rule, "label", dock.color),
+        dock_top + 1,
+        ansi_paint(prompt_plain, "label", dock.color),
+        dock_top + 2,
+        ansi_paint(&rule, "label", dock.color),
+        dock_top + 3,
+        dock_top + 1
+    ));
+    let mut out = std::io::stdout();
+    let _ = out.write_all(seq.as_bytes()).and_then(|()| out.flush());
+}
+
+pub fn format_spinner_clear_seq(prev_written_chars: usize, cur_cols: usize) -> String {
+    let wrapped_rows = if prev_written_chars == 0 || cur_cols == 0 {
+        1
+    } else {
+        prev_written_chars.div_ceil(cur_cols)
+    };
+    if wrapped_rows > 1 {
+        format!("\x1b[{}A\r\x1b[J", wrapped_rows - 1)
+    } else {
+        "\r\x1b[2K".to_owned()
+    }
+}
+
+pub fn format_spinner_line_with_idle(
+    frame: &str,
+    cur_state: &str,
+    turn_and_sess: (&str, &str),
+    model: &str,
+    cols: usize,
+    color: bool,
+    idle_secs: u64,
+) -> (String, usize) {
+    let (turn_s, sess_s) = turn_and_sess;
+    let clean_state = cur_state
+        .replace(&format!(" ({model})"), "")
+        .replace(&format!(" with {model}"), "");
+    let pipeline = format_phase_pipeline(&clean_state);
+    let stall_tag = if idle_secs >= 25 {
+        format!(" · ⏳ waiting {idle_secs}s (Ctrl+C)")
+    } else {
+        String::new()
+    };
+    let plain = if cols >= 106 {
+        format!(
+            "{frame} {pipeline} │ {clean_state} · {turn_s} ({sess_s}){stall_tag} · {model} · /steer | /q"
+        )
+    } else if cols >= 78 {
+        format!("{frame} [{clean_state}] · {turn_s} ({sess_s}){stall_tag} · {model} · /steer | /q")
+    } else {
+        format!("{frame} [{clean_state}] · {turn_s}{stall_tag} · /steer")
+    };
+    let max_chars = cols.saturating_sub(2).clamp(16, 132);
+    let clipped = truncate_display_width(&plain, max_chars);
+    let vis_len = display_str_width(&clipped);
+    let rendered = if color {
+        let accent = if idle_secs >= 25 {
+            "\x1b[33m"
+        } else {
+            "\x1b[36m"
+        };
+        if let Some(rest) = clipped.strip_prefix(frame) {
+            format!("{accent}{frame}\x1b[0m{rest}")
+        } else {
+            clipped
+        }
+    } else {
+        clipped
+    };
+    (rendered, vis_len)
+}
+
+pub fn format_spinner_line(
+    frame: &str,
+    cur_state: &str,
+    turn_s: &str,
+    sess_s: &str,
+    model: &str,
+    cols: usize,
+    color: bool,
+) -> (String, usize) {
+    let clean_state = cur_state
+        .replace(&format!(" ({model})"), "")
+        .replace(&format!(" with {model}"), "");
+    let plain = if cols >= 78 {
+        format!("{frame} [{clean_state}] · {turn_s} ({sess_s}) · {model} · /steer | /q")
+    } else {
+        format!("{frame} [{clean_state}] · {turn_s} · /steer")
+    };
+    let max_chars = cols.saturating_sub(2).clamp(16, 78);
+    let clipped = truncate_display_width(&plain, max_chars);
+    let vis_len = display_str_width(&clipped);
+    let rendered = if color {
+        if let Some(rest) = clipped.strip_prefix(frame) {
+            format!("\x1b[36m{frame}\x1b[0m{rest}")
+        } else {
+            clipped
+        }
+    } else {
+        clipped
+    };
+    (rendered, vis_len)
+}
+
+struct LiveActivityIndicator {
+    live_output: bool,
+    verbosity: Verbosity,
+    color: bool,
+    model: String,
+    turn_no: usize,
+    turn_started: std::time::Instant,
+    session_started: std::time::Instant,
+    state: std::sync::Arc<std::sync::Mutex<String>>,
+    last_event_at: std::sync::Arc<std::sync::Mutex<std::time::Instant>>,
+    prev_len: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl LiveActivityIndicator {
+    fn start(
+        live_output: bool,
+        verbosity: Verbosity,
+        color: bool,
+        model: String,
+        session_started: std::time::Instant,
+        turn_no: usize,
+        initial_state: &str,
+    ) -> Self {
+        let turn_started = std::time::Instant::now();
+        let state = std::sync::Arc::new(std::sync::Mutex::new(initial_state.to_owned()));
+        let last_event_at = std::sync::Arc::new(std::sync::Mutex::new(turn_started));
+        let prev_len = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let handle = if live_output && verbosity != Verbosity::Quiet {
+            let st_c = std::sync::Arc::clone(&state);
+            let ev_c = std::sync::Arc::clone(&last_event_at);
+            let prev_c = std::sync::Arc::clone(&prev_len);
+            let stop_c = std::sync::Arc::clone(&stop);
+            let model_c = model.clone();
+            Some(std::thread::spawn(move || {
+                const FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+                let mut tick = 0_usize;
+                if color {
+                    let _guard = stdout_draw_lock().lock();
+                    let mut out = std::io::stdout();
+                    let _ = out.write_all(b"\x1b[?25l").and_then(|()| out.flush());
+                }
+                while !stop_c.load(std::sync::atomic::Ordering::Relaxed) {
+                    let frame = FRAMES[tick % FRAMES.len()];
+                    let cur_state = match st_c.lock() {
+                        Ok(g) => g.clone(),
+                        Err(p) => p.into_inner().clone(),
+                    };
+                    let idle_secs = match ev_c.lock() {
+                        Ok(g) => g.elapsed().as_secs(),
+                        Err(p) => p.into_inner().elapsed().as_secs(),
+                    };
+                    let turn_s = format_elapsed_compact(turn_started.elapsed().as_secs_f64());
+                    let sess_s = format_elapsed_compact(session_started.elapsed().as_secs_f64());
+                    let cols = terminal_columns();
+                    let (rendered, vis_len) = format_spinner_line_with_idle(
+                        frame,
+                        &cur_state,
+                        (&turn_s, &sess_s),
+                        &model_c,
+                        cols,
+                        color,
+                        idle_secs,
+                    );
+                    {
+                        let _guard = stdout_draw_lock().lock();
+                        let mut dock_opt = match active_dock_state().lock() {
+                            Ok(g) => g,
+                            Err(p) => p.into_inner(),
+                        };
+                        if let Some(ref mut dock) = *dock_opt {
+                            dock.last_footer = rendered;
+                            paint_pinned_thinking_dock_locked(dock, None);
+                        } else {
+                            let old_len =
+                                prev_c.swap(vis_len, std::sync::atomic::Ordering::Relaxed);
+                            let clear = format_spinner_clear_seq(old_len, cols);
+                            let mut out = std::io::stdout();
+                            let _ = out
+                                .write_all(format!("{clear}{rendered}").as_bytes())
+                                .and_then(|()| out.flush());
+                        }
+                    }
+                    tick = tick.wrapping_add(1);
+                    std::thread::sleep(std::time::Duration::from_millis(120));
+                }
+            }))
+        } else {
+            None
+        };
+        Self {
+            live_output,
+            verbosity,
+            color,
+            model,
+            turn_no,
+            turn_started,
+            session_started,
+            state,
+            last_event_at,
+            prev_len,
+            stop,
+            handle,
+        }
+    }
+
+    fn set_state(&self, next_state: &str) {
+        match self.state.lock() {
+            Ok(mut g) => *g = next_state.to_owned(),
+            Err(p) => *p.into_inner() = next_state.to_owned(),
+        }
+        match self.last_event_at.lock() {
+            Ok(mut g) => *g = std::time::Instant::now(),
+            Err(p) => *p.into_inner() = std::time::Instant::now(),
+        }
+    }
+
+    fn log_event(&self, min_level: Verbosity, tag: &str, detail: &str) {
+        match self.last_event_at.lock() {
+            Ok(mut g) => *g = std::time::Instant::now(),
+            Err(p) => *p.into_inner() = std::time::Instant::now(),
+        }
+        if !self.live_output || self.verbosity < min_level {
+            return;
+        }
+        let elapsed = format_elapsed_compact(self.turn_started.elapsed().as_secs_f64());
+        let (cols, rows) = terminal_dimensions();
+        let safe_tag = sanitize_single_line_for_dock(tag);
+        let safe_detail = sanitize_single_line_for_dock(detail);
+        let clean: String = safe_detail.chars().take(240).collect();
+        let _guard = stdout_draw_lock().lock();
+        let mut dock_opt = match active_dock_state().lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if let Some(ref mut dock) = *dock_opt {
+            let max_scroll_row = rows.saturating_sub(4 + dock.prev_tray_rows).max(1);
+            let max_vis = cols.saturating_sub(2).max(20);
+            #[cfg(not(unix))]
+            {
+                let plain_entry = truncate_display_width(
+                    &format!("  ● [{elapsed}] {safe_tag}: {clean}"),
+                    max_vis,
+                );
+                push_dock_activity_line(dock, plain_entry);
+            }
+            let detail_budget = max_vis
+                .saturating_sub(elapsed.len() + display_str_width(&safe_tag) + 9)
+                .max(8);
+            let clipped_detail = truncate_display_width(&clean, detail_budget);
+            let styled_body = if self.color {
+                format!(
+                    "  \x1b[36m●\x1b[0m \x1b[90m[{elapsed}]\x1b[0m \x1b[1m{safe_tag}\x1b[0m: {clipped_detail}"
+                )
+            } else {
+                truncate_display_width(&format!("  * [{elapsed}] {safe_tag}: {clean}"), max_vis)
+            };
+            let seq = if dock.output_row <= max_scroll_row {
+                let r = dock.output_row.max(1);
+                dock.output_row += 1;
+                format!("\x1b[?25l\x1b[1;{max_scroll_row}r\x1b[{r};1H\x1b[2K{styled_body}")
+            } else {
+                format!(
+                    "\x1b[?25l\x1b[1;{max_scroll_row}r\x1b[{max_scroll_row};1H\r\n\x1b[{max_scroll_row};1H\x1b[2K{styled_body}"
+                )
+            };
+            let mut out = std::io::stdout();
+            let _ = out.write_all(seq.as_bytes()).and_then(|()| out.flush());
+            paint_pinned_thinking_dock_locked(dock, None);
+            return;
+        }
+        let old_len = self.prev_len.swap(0, std::sync::atomic::Ordering::Relaxed);
+        let clear = format_spinner_clear_seq(old_len, cols);
+        let line = if self.color {
+            format!(
+                "{clear}  \x1b[36m●\x1b[0m \x1b[90m[{elapsed}]\x1b[0m \x1b[1m{tag}\x1b[0m: {clean}\n"
+            )
+        } else {
+            format!("{clear}  * [{elapsed}] {tag}: {clean}\n")
+        };
+        let mut out = std::io::stdout();
+        let _ = out.write_all(line.as_bytes()).and_then(|()| out.flush());
+    }
+
+    fn stop_spinner(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+            let cols = terminal_columns();
+            let _guard = stdout_draw_lock().lock();
+            let is_docked = match active_dock_state().lock() {
+                Ok(g) => g.is_some(),
+                Err(p) => p.into_inner().is_some(),
+            };
+            if is_docked {
+                return;
+            }
+            let old_len = self.prev_len.swap(0, std::sync::atomic::Ordering::Relaxed);
+            let clear = format_spinner_clear_seq(old_len, cols);
+            let restore = if self.color { "\x1b[?25h" } else { "" };
+            let mut out = std::io::stdout();
+            let _ = out
+                .write_all(format!("{clear}{restore}").as_bytes())
+                .and_then(|()| out.flush());
+        }
+    }
+
+    fn finish_footer(&mut self, tool_calls: usize, in_tok: u64, out_tok: u64) -> String {
+        self.stop_spinner();
+        if self.verbosity == Verbosity::Quiet {
+            return String::new();
+        }
+        let elapsed_secs = self.turn_started.elapsed().as_secs_f64();
+        let turn_s = format_elapsed_compact(elapsed_secs);
+        let sess_s = format_elapsed_compact(self.session_started.elapsed().as_secs_f64());
+        let tok_part = if in_tok > 0 || out_tok > 0 {
+            let rate = if out_tok > 0 && elapsed_secs >= 0.1 {
+                format!(" ({:.1} tok/s)", out_tok as f64 / elapsed_secs)
+            } else {
+                String::new()
+            };
+            format!(
+                " · tokens {} in / {} out{rate}",
+                format_context_compact(in_tok),
+                format_context_compact(out_tok)
+            )
+        } else {
+            String::new()
+        };
+        let verb_part = if self.verbosity >= Verbosity::Verbose {
+            format!(" · verbosity={}", self.verbosity.as_str())
+        } else {
+            String::new()
+        };
+        format!(
+            "\n✓ Finished in {turn_s} · turn #{} · session {sess_s} · {tool_calls} tool call(s){tok_part}{verb_part} · {}\n",
+            self.turn_no, self.model
+        )
+    }
+}
+
+impl Drop for LiveActivityIndicator {
+    fn drop(&mut self) {
+        self.stop_spinner();
+    }
 }
 
 pub fn format_help(target: &str) -> Option<String> {
@@ -1117,13 +2616,22 @@ impl ShellHistory {
         if has_git {
             let git = std::env::var_os("ROSTER_TEST_GIT")
                 .map_or_else(|| PathBuf::from("git"), PathBuf::from);
-            let status = StdCommand::new(git)
-                .current_dir(&self.repo_root)
-                .args(["check-ignore", "--quiet", "--", ".roster/history"])
-                .status()
+            let mut cmd = StdCommand::new(git);
+            cmd.current_dir(&self.repo_root).args([
+                "check-ignore",
+                "--quiet",
+                "--",
+                ".roster/history",
+            ]);
+            if let Some(git_dir) = wsl_worktree_git_dir(&self.repo_root) {
+                cmd.env("GIT_DIR", git_dir)
+                    .env("GIT_WORK_TREE", &self.repo_root);
+            }
+            let out = cmd
+                .output()
                 .map_err(|error| Error::new("Error", error.to_string()))?;
-            if !status.success() {
-                if status.code() == Some(1) {
+            if !out.status.success() {
+                if out.status.code() == Some(1) {
                     return Err(Error::new(
                         "Error",
                         "Shell history must be untracked and gitignored; ignore .roster/history",
@@ -2369,7 +3877,16 @@ fn run_banner_git(cwd: &Path, args: &[&str]) -> Result<String, Error> {
         .or_else(|| std::env::var_os("ROSTER_TEST_GIT"))
         .map_or_else(|| PathBuf::from("git"), PathBuf::from);
     let mut cmd = StdCommand::new(git_exe);
-    cmd.current_dir(cwd).env_clear().args(args);
+    cmd.current_dir(cwd).env_clear();
+    let cwd_str = cwd.to_string_lossy();
+    if cfg!(windows)
+        && (cwd_str.starts_with(r"\\")
+            || cwd_str.starts_with("//")
+            || cwd_str.to_ascii_lowercase().contains("wsl.localhost"))
+    {
+        cmd.args(["-c", "safe.directory=*", "-c", "core.filemode=false"]);
+    }
+    cmd.args(args);
     if let Some(git_dir) = wsl_worktree_git_dir(cwd) {
         cmd.env("GIT_DIR", git_dir).env("GIT_WORK_TREE", cwd);
     }
@@ -2502,6 +4019,23 @@ pub fn collect_banner_facts(
                 "-".to_owned()
             }
         };
+    let fleet_summary =
+        match crate::fleet::load_with_env(cwd, Some(installation), Some(environment)) {
+            Ok(fl) if !fl.profiles().is_empty() => {
+                let count = fl.profiles().len();
+                let slots: u64 = fl
+                    .profiles()
+                    .iter()
+                    .map(|p| {
+                        domain::safe_integer(p.as_value().get("concurrency"))
+                            .unwrap_or(1)
+                            .clamp(1, 8)
+                    })
+                    .sum();
+                format!("{count} profile(s) · {slots} parallel slot(s) ready")
+            }
+            _ => "-".to_owned(),
+        };
     Value::object(vec![
         ("version", Value::string(&version)),
         ("node", Value::string(&node_ver)),
@@ -2511,6 +4045,7 @@ pub fn collect_banner_facts(
         ("endpoint", Value::string(endpoint)),
         ("model", Value::string(&model)),
         ("host", Value::string(&host)),
+        ("fleet", Value::string(&fleet_summary)),
         ("contracts", Value::string(&contracts)),
         ("update", Value::string("skipped")),
         ("warnings", Value::Array(warnings)),
@@ -2763,6 +4298,360 @@ pub struct ConversationTurn {
     pub target_repo: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Verbosity {
+    Quiet,
+    Normal,
+    Verbose,
+    Trace,
+}
+
+impl Verbosity {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "quiet" | "q" | "0" => Some(Self::Quiet),
+            "normal" | "n" | "1" => Some(Self::Normal),
+            "verbose" | "v" | "2" => Some(Self::Verbose),
+            "trace" | "t" | "debug" | "3" => Some(Self::Trace),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Quiet => "quiet",
+            Self::Normal => "normal",
+            Self::Verbose => "verbose",
+            Self::Trace => "trace",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScheduledJob {
+    pub id: usize,
+    pub interval: String,
+    pub ask: String,
+    pub enabled: bool,
+    pub last_run_epoch: Option<u64>,
+}
+
+pub fn schedule_interval_seconds(interval: &str) -> u64 {
+    let trimmed = interval.trim();
+    match trimmed.to_ascii_lowercase().as_str() {
+        "hourly" => return 3600,
+        "daily" | "weekdays" => return 86_400,
+        "weekly" => return 604_800,
+        _ => {}
+    }
+    let parts: Vec<&str> = trimmed.split_whitespace().collect();
+    if parts.len() == 5 {
+        let (min, hour, dom, _mon, dow) = (parts[0], parts[1], parts[2], parts[3], parts[4]);
+        if let Some(step) = min.strip_prefix("*/").and_then(|s| s.parse::<u64>().ok()) {
+            if step > 0 && hour == "*" {
+                return step.saturating_mul(60);
+            }
+        }
+        if min == "*" && hour == "*" {
+            return 60;
+        }
+        if let Some(step) = hour.strip_prefix("*/").and_then(|s| s.parse::<u64>().ok()) {
+            if step > 0 {
+                return step.saturating_mul(3600);
+            }
+        }
+        if hour == "*" {
+            return 3600;
+        }
+        if dow != "*" && dom == "*" && !dow.contains('-') && !dow.contains(',') {
+            return 604_800;
+        }
+        return 86_400;
+    }
+    3600
+}
+
+pub fn format_schedule_eta(job: &ScheduledJob, now_epoch: u64) -> String {
+    if !job.enabled {
+        return "paused".to_owned();
+    }
+    let Some(last) = job.last_run_epoch else {
+        return "due now".to_owned();
+    };
+    let period = schedule_interval_seconds(&job.interval);
+    let elapsed = now_epoch.saturating_sub(last);
+    if elapsed >= period {
+        return "due now".to_owned();
+    }
+    let rem = period - elapsed;
+    if rem >= 86_400 {
+        format!("in {}d {}h", rem / 86_400, (rem % 86_400) / 3600)
+    } else if rem >= 3600 {
+        format!("in {}h {}m", rem / 3600, (rem % 3600) / 60)
+    } else if rem >= 60 {
+        format!("in {}m", rem / 60)
+    } else {
+        format!("in {rem}s")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FleetBenchmarkEntry {
+    pub profile_id: String,
+    pub model: String,
+    pub latency_ms: u64,
+    pub completion_tokens: u64,
+    pub tok_per_sec: f64,
+    pub status: String,
+}
+
+pub fn build_parallel_fleet_plan(
+    fleet: &crate::fleet::Fleet,
+    asks: &[String],
+    benchmarks: &std::collections::BTreeMap<String, FleetBenchmarkEntry>,
+) -> String {
+    let profiles = fleet.profiles();
+    if profiles.is_empty() {
+        return "1-to-N Fleet Velocity Plan: no profiles configured in .roster/fleet.yml.\n"
+            .to_owned();
+    }
+    let mut slots: Vec<(String, String, u64, f64, String)> = Vec::new();
+    let mut skipped_down: Vec<String> = Vec::new();
+    for p in profiles {
+        let v = p.as_value();
+        let id = clean_display(v.get("id"), "-");
+        if let Some(bench) = benchmarks.get(&id)
+            && bench.status != "UP"
+        {
+            skipped_down.push(format!("{id} ({})", bench.status));
+            continue;
+        }
+        let model = clean_display(v.get("model"), "-");
+        let ctx = domain::safe_integer(v.get("context_max")).unwrap_or(65_536);
+        let conc = domain::safe_integer(v.get("concurrency"))
+            .unwrap_or(1)
+            .clamp(1, 8) as usize;
+        let url = clean_display(v.get("base_url"), "");
+        let tier = if url.contains("127.0.0.1") || url.contains("localhost") {
+            "local $0".to_owned()
+        } else if url.contains("192.168.") || url.contains("10.") {
+            "LAN $0".to_owned()
+        } else {
+            "cloud".to_owned()
+        };
+        let tps = benchmarks
+            .get(&id)
+            .filter(|b| b.tok_per_sec > 0.1)
+            .map_or(if ctx >= 200_000 { 65.0 } else { 45.0 }, |b| b.tok_per_sec);
+        for _ in 0..conc {
+            slots.push((id.clone(), model.clone(), ctx, tps, tier.clone()));
+        }
+    }
+    if slots.is_empty() {
+        return format!(
+            "1-to-N Fleet Velocity Plan: no healthy profiles available (skipped: {}).\n",
+            skipped_down.join(", ")
+        );
+    }
+    let work: Vec<String> = if asks.is_empty() {
+        vec![
+            "[sample] Compact single-file bugfix (Diff 2)".to_owned(),
+            "[sample] Multi-module feature refactor (Diff 4, 8 files)".to_owned(),
+            "[sample] Security regression & test suite hardening (Diff 3)".to_owned(),
+        ]
+    } else {
+        asks.to_vec()
+    };
+    let mut indexed_work: Vec<(usize, &String, bool, f64)> = work
+        .iter()
+        .enumerate()
+        .map(|(idx, ask)| {
+            let lower = ask.to_ascii_lowercase();
+            let heavy = ask.len() > 140
+                || lower.contains("multi")
+                || lower.contains("refactor")
+                || lower.contains("architecture")
+                || lower.contains("diff 4")
+                || lower.contains("diff 5");
+            let est_tokens = if heavy { 6000.0 } else { 2800.0 };
+            (idx, ask, heavy, est_tokens)
+        })
+        .collect();
+    indexed_work.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| b.3.total_cmp(&a.3)));
+
+    let mut slot_loads = vec![0.0_f64; slots.len()];
+    let mut assignments: Vec<(usize, String)> = Vec::new();
+    let mut seq_secs = 0.0_f64;
+    for (idx, ask, heavy, est_tokens) in indexed_work {
+        let best_slot = (0..slots.len())
+            .min_by(|&a, &b| {
+                let ctx_pen_a = if heavy && slots[a].2 < 200_000 {
+                    180.0
+                } else {
+                    0.0
+                };
+                let ctx_pen_b = if heavy && slots[b].2 < 200_000 {
+                    180.0
+                } else {
+                    0.0
+                };
+                let qual_pen_a = if slots[a].1.to_ascii_lowercase().contains("nemotron") {
+                    300.0
+                } else {
+                    0.0
+                };
+                let qual_pen_b = if slots[b].1.to_ascii_lowercase().contains("nemotron") {
+                    300.0
+                } else {
+                    0.0
+                };
+                let finish_a = slot_loads[a] + (est_tokens / slots[a].3) + ctx_pen_a + qual_pen_a;
+                let finish_b = slot_loads[b] + (est_tokens / slots[b].3) + ctx_pen_b + qual_pen_b;
+                finish_a.total_cmp(&finish_b)
+            })
+            .unwrap_or(0);
+        let dur = (est_tokens / slots[best_slot].3).max(15.0);
+        seq_secs += dur;
+        slot_loads[best_slot] += dur;
+        let preview: String = ask.chars().take(72).collect();
+        assignments.push((
+            idx,
+            format!(
+                "  - Ask #{:<2} -> slot {:<2} [{:<16} | {:<8} | {:>5.1} tok/s | ~{:>4.0}s] {preview}",
+                idx + 1,
+                best_slot + 1,
+                slots[best_slot].0,
+                slots[best_slot].4,
+                slots[best_slot].3,
+                dur
+            ),
+        ));
+    }
+    assignments.sort_by_key(|(idx, _)| *idx);
+    let assignment_lines: Vec<String> = assignments.into_iter().map(|(_, s)| s).collect();
+    let wall_secs = slot_loads.into_iter().fold(0.0_f64, f64::max).max(1.0);
+    let speedup = seq_secs / wall_secs;
+    let source = if asks.is_empty() {
+        "sample 3-Ask workload (queue Asks with /queue TEXT to plan your live batch)"
+    } else {
+        "live Ask queue"
+    };
+    let skipped_note = if skipped_down.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "Auto-excluded unhealthy profile(s): {}\n",
+            skipped_down.join(", ")
+        )
+    };
+    format!(
+        "=== 1-to-N Benchmarked Fleet Velocity Plan ({source}) ===\nParallel Worker Slots: {} across {} healthy profile(s) | Queued Asks: {}\n{skipped_note}{}\nProjected Wall Clock: sequential ~{seq_secs:.0}s -> 1-to-N parallel ~{wall_secs:.0}s ({speedup:.2}x fleet speedup)\n",
+        slots.len(),
+        profiles.len().saturating_sub(skipped_down.len()),
+        work.len(),
+        assignment_lines.join("\n")
+    )
+}
+
+pub fn recommend_fleet_profile_for_scope(
+    fleet: &crate::fleet::Fleet,
+    difficulty: u8,
+    file_count: usize,
+) -> Option<(String, String, u64, String)> {
+    recommend_fleet_profile_for_scope_filtered(fleet, difficulty, file_count, None)
+}
+
+pub fn recommend_fleet_profile_for_scope_filtered(
+    fleet: &crate::fleet::Fleet,
+    difficulty: u8,
+    file_count: usize,
+    healthy_ids: Option<&std::collections::BTreeSet<String>>,
+) -> Option<(String, String, u64, String)> {
+    let needs_large_context = difficulty >= 4 || file_count >= 5;
+    let min_ctx = if needs_large_context {
+        200_000_u64
+    } else {
+        32_768_u64
+    };
+    let mut ranked = Vec::new();
+    for p in fleet.profiles() {
+        let v = p.as_value();
+        let id = clean_display(v.get("id"), "-");
+        if let Some(allowed) = healthy_ids
+            && !allowed.is_empty()
+            && !allowed.contains(&id)
+        {
+            continue;
+        }
+        let model = clean_display(v.get("model"), "-");
+        let url = clean_display(v.get("base_url"), "");
+        let ctx = domain::safe_integer(v.get("context_max")).unwrap_or(0);
+        let is_local = url.contains("127.0.0.1") || url.contains("localhost");
+        let is_lan = url.contains("192.168.") || url.contains("10.");
+        let meets_ctx = ctx >= min_ctx;
+        let tier_rank: u8 = if needs_large_context {
+            if meets_ctx && is_lan {
+                0
+            } else if meets_ctx && is_local {
+                1
+            } else if meets_ctx {
+                2
+            } else if is_lan {
+                3
+            } else {
+                4
+            }
+        } else if meets_ctx && is_local {
+            0
+        } else if meets_ctx && is_lan {
+            1
+        } else if meets_ctx {
+            2
+        } else {
+            3
+        };
+        let reason = if needs_large_context {
+            format!(
+                "high-context route for difficulty {difficulty}, {file_count} file(s) (min {min_ctx} ctx)"
+            )
+        } else if is_local {
+            format!("local-first $0 route for difficulty {difficulty}, {file_count} file(s)")
+        } else if is_lan {
+            format!("LAN cluster $0 route for difficulty {difficulty}, {file_count} file(s)")
+        } else {
+            format!("routed endpoint for difficulty {difficulty}, {file_count} file(s)")
+        };
+        ranked.push((tier_rank, std::cmp::Reverse(ctx), id, model, ctx, reason));
+    }
+    ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    ranked
+        .into_iter()
+        .next()
+        .map(|(_, _, id, model, ctx, reason)| (id, model, ctx, reason))
+}
+
+pub fn validate_schedule_interval(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "hourly" | "daily" | "weekdays" | "weekly"
+    ) {
+        return Some(trimmed.to_ascii_lowercase());
+    }
+    let parts: Vec<&str> = trimmed.split_whitespace().collect();
+    if parts.len() == 5
+        && parts.iter().all(|field| {
+            !field.is_empty()
+                && field
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'*' | b',' | b'-' | b'/'))
+        })
+    {
+        return Some(parts.join(" "));
+    }
+    None
+}
+
 #[derive(Debug, Clone)]
 pub struct PendingPermission {
     pub description: String,
@@ -2808,6 +4697,35 @@ pub struct ShellSession {
     pub paste_counter: usize,
     pub steering_inbox: crate::seats::coder::SteeringInbox,
     pub queue_paused: bool,
+    pub verbosity: Verbosity,
+    pub schedules: Vec<ScheduledJob>,
+    pub autonomy_enabled: bool,
+    pub event_log: std::collections::VecDeque<String>,
+    pub session_started_at: std::time::Instant,
+    pub turn_count: usize,
+    pub session_tool_calls: usize,
+    pub session_prompt_tokens: u64,
+    pub session_completion_tokens: u64,
+    pub turn_history: Vec<TurnTelemetry>,
+    pub active_repo_root: Option<PathBuf>,
+    pub pinned_files: Vec<PathBuf>,
+    pub session_todos: Vec<(bool, String)>,
+    pub last_assistant_response: Option<String>,
+    pub theme: String,
+    pub bg_agents: BackgroundAgentRegistry,
+    pub last_turn_state: String,
+    pub last_error: Option<(&'static str, String)>,
+    pub last_failed_prompt: Option<String>,
+    pub last_turn_duration_s: Option<f64>,
+    pub notify_enabled: bool,
+    pub statusline_density: String,
+    pub shell_mode: bool,
+    pub session_title: Option<String>,
+    pub allow_rules: Vec<String>,
+    pub deny_rules: Vec<String>,
+    pub incidents: Vec<IncidentRecord>,
+    pub fleet_routes: std::collections::BTreeMap<String, String>,
+    pub fleet_failures: std::collections::BTreeMap<String, usize>,
 }
 
 impl ShellSession {
@@ -2817,13 +4735,73 @@ impl ShellSession {
         environment: &Value,
         debug_enabled: bool,
     ) -> Result<Self, Error> {
-        let cfg = match config::load(installation, cwd, environment) {
+        let mut cfg = match config::load(installation, cwd, environment) {
             Ok(loaded) => loaded.config.as_value().clone(),
             Err(_) => config::defaults()?.as_value().clone(),
         };
         let project_root = paths::resolve_project_root(cwd).unwrap_or_else(|_| cwd.to_path_buf());
         let branch = run_banner_git(&project_root, &["rev-parse", "--abbrev-ref", "HEAD"])
             .unwrap_or_else(|_| "-".to_owned());
+        let mut initial_fleet_profile_id: Option<String> = None;
+        let has_model = cfg
+            .get("llm")
+            .and_then(|l| l.get("model"))
+            .and_then(Value::as_string)
+            .and_then(|t| t.to_utf8().ok())
+            .is_some_and(|s| !s.trim().is_empty());
+        let has_base = cfg
+            .get("llm")
+            .and_then(|l| l.get("base_url"))
+            .and_then(Value::as_string)
+            .and_then(|t| t.to_utf8().ok())
+            .is_some_and(|s| !s.trim().is_empty());
+        if !has_model || !has_base {
+            if let Ok(fl) =
+                crate::fleet::load_with_env(&project_root, Some(installation), Some(environment))
+            {
+                if let Some(first) = fl.profiles().first() {
+                    let pv = first.as_value();
+                    let pid = pv
+                        .get("id")
+                        .and_then(Value::as_string)
+                        .and_then(|t| t.to_utf8().ok())
+                        .unwrap_or_default();
+                    let pmodel = pv
+                        .get("model")
+                        .and_then(Value::as_string)
+                        .and_then(|t| t.to_utf8().ok())
+                        .unwrap_or_default();
+                    let pbase = pv
+                        .get("base_url")
+                        .and_then(Value::as_string)
+                        .and_then(|t| t.to_utf8().ok())
+                        .unwrap_or_default();
+                    let pctx = domain::safe_integer(pv.get("context_max"));
+                    let pkey = pv
+                        .get("api_key_env")
+                        .and_then(Value::as_string)
+                        .and_then(|t| t.to_utf8().ok());
+                    if !pmodel.is_empty() && !pbase.is_empty() {
+                        let mut llm = cfg
+                            .get("llm")
+                            .cloned()
+                            .unwrap_or_else(|| Value::object(Vec::new()));
+                        let _ = domain::put(&mut llm, "model", Value::string(&pmodel));
+                        let _ = domain::put(&mut llm, "base_url", Value::string(&pbase));
+                        if let Some(ctx) = pctx {
+                            let _ = domain::put(&mut llm, "context_max", Value::Number(ctx as f64));
+                        }
+                        if let Some(k) = pkey.filter(|s| !s.trim().is_empty()) {
+                            let _ = domain::put(&mut llm, "api_key_env", Value::string(&k));
+                        }
+                        let _ = domain::put(&mut cfg, "llm", llm);
+                        if !pid.is_empty() {
+                            initial_fleet_profile_id = Some(pid);
+                        }
+                    }
+                }
+            }
+        }
         let llm = cfg.get("llm");
         let model = llm
             .and_then(|l| l.get("model"))
@@ -2890,7 +4868,7 @@ impl ShellSession {
             if debug_enabled { Some(true) } else { None },
             None,
         )?;
-        Ok(Self {
+        let mut session = Self {
             cwd: cwd.to_path_buf(),
             installation: installation.to_path_buf(),
             environment: environment.clone(),
@@ -2899,9 +4877,9 @@ impl ShellSession {
             statusbar: true,
             debug,
             history,
-            ask_queue: Vec::new(),
+            ask_queue: Self::load_queue_from_root(&history_root),
             queued_input: Vec::new(),
-            fleet_profile_id: None,
+            fleet_profile_id: initial_fleet_profile_id,
             route_next: false,
             pending_secret: None,
             pending_retry_command: None,
@@ -2921,15 +4899,61 @@ impl ShellSession {
             last_ask_file: None,
             last_ask_text: None,
             pending_confirm: false,
-            conversation_turns: Vec::new(),
+            conversation_turns: {
+                let turns_root = config::machine_config_root(Some(environment))
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| history_root.clone());
+                Self::load_session_turns_from_root(&turns_root)
+            },
             loaded_context_hint_dirs: std::collections::BTreeSet::new(),
             auto_route_mode: "auto".to_owned(),
             last_route_summary: None,
             attachments: Vec::new(),
             paste_counter: 0,
-            steering_inbox: crate::seats::coder::new_steering_inbox(),
+            steering_inbox: Self::load_steering_from_root(&history_root),
             queue_paused: false,
-        })
+            verbosity: if debug_enabled {
+                Verbosity::Trace
+            } else {
+                config::environment_value(environment, "ROSTER_VERBOSITY")
+                    .ok()
+                    .flatten()
+                    .and_then(|t| t.to_utf8().ok())
+                    .and_then(|s| Verbosity::parse(&s))
+                    .unwrap_or(Verbosity::Normal)
+            },
+            schedules: Self::load_schedules_from_root(&history_root),
+            autonomy_enabled: false,
+            event_log: std::collections::VecDeque::with_capacity(200),
+            session_started_at: std::time::Instant::now(),
+            turn_count: 0,
+            session_tool_calls: 0,
+            session_prompt_tokens: 0,
+            session_completion_tokens: 0,
+            turn_history: Vec::new(),
+            active_repo_root: None,
+            pinned_files: Vec::new(),
+            session_todos: Vec::new(),
+            last_assistant_response: None,
+            theme: "default".to_owned(),
+            bg_agents: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            last_turn_state: "ready".to_owned(),
+            last_error: None,
+            last_failed_prompt: None,
+            last_turn_duration_s: None,
+            notify_enabled: false,
+            statusline_density: "full".to_owned(),
+            shell_mode: false,
+            session_title: None,
+            allow_rules: Vec::new(),
+            deny_rules: Vec::new(),
+            incidents: Vec::new(),
+            fleet_routes: std::collections::BTreeMap::new(),
+            fleet_failures: std::collections::BTreeMap::new(),
+        };
+        session.load_ui_prefs();
+        Ok(session)
     }
 
     fn current_root(&self) -> PathBuf {
@@ -2950,6 +4974,16 @@ impl ShellSession {
             }
         }
         if !text.trim().is_empty() {
+            let cur_candidate = self.active_repo_root.as_deref().unwrap_or(&self.cwd);
+            if let Some(cur_name) = cur_candidate.file_name().and_then(|n| n.to_str())
+                && cur_name.len() >= 3
+                && text
+                    .to_ascii_lowercase()
+                    .contains(&cur_name.to_ascii_lowercase())
+                && cur_candidate.join(".git").exists()
+            {
+                return cur_candidate.to_path_buf();
+            }
             if let Some(cloned) = self.ensure_repo_cloned_in_workspace(text) {
                 return cloned;
             }
@@ -2961,6 +4995,11 @@ impl ShellSession {
             {
                 return PathBuf::from(&git_repo.path);
             }
+        }
+        if let Some(ref active) = self.active_repo_root
+            && active.is_dir()
+        {
+            return active.clone();
         }
         if let Some(ref ask_f) = self.last_ask_file {
             if let Some(anc) = ask_f.ancestors().find(|a| a.join(".git").exists()) {
@@ -3353,16 +5392,20 @@ impl ShellSession {
         let text = expanded_line.trim();
         if let Some(perm) = self.pending_permission.take() {
             let ans = text.to_lowercase();
-            if matches!(ans.as_str(), "y" | "yes" | "approve") {
-                let act = Box::pin(self.dispatch_line(&perm.command)).await?;
+            if matches!(ans.as_str(), "y" | "yes" | "approve" | "once" | "1") {
+                let prev_mode = self.permission_mode.clone();
+                self.permission_mode = "auto".to_owned();
+                let res = Box::pin(self.dispatch_line(&perm.command)).await;
+                self.permission_mode = prev_mode;
+                let act = res?;
                 return match act {
                     ShellAction::Continue(out) => Ok(ShellAction::Continue(format!(
-                        "Permission approved for: {}\n{out}",
+                        "Permission approved (once) for: {}\n{out}",
                         perm.description
                     ))),
                     other => Ok(other),
                 };
-            } else if matches!(ans.as_str(), "always" | "all") {
+            } else if matches!(ans.as_str(), "a" | "always" | "all" | "2") {
                 self.permission_mode = "auto".to_owned();
                 let act = Box::pin(self.dispatch_line(&perm.command)).await?;
                 return match act {
@@ -3374,7 +5417,7 @@ impl ShellSession {
                 };
             }
             return Ok(ShellAction::Continue(format!(
-                "Cancelled sensitive action: {}\n",
+                "Denied permission for: {}\n",
                 perm.description
             )));
         }
@@ -3404,13 +5447,74 @@ impl ShellSession {
             }
             return Ok(ShellAction::Continue(String::new()));
         }
-        let _ = self.history.record(text, false);
+        if !text.starts_with('/') && text != "exit" {
+            let _ = self.history.record(text, false);
+        }
         if text == "exit" {
             return Ok(ShellAction::Exit);
         }
+        if let Some(mem_note) = text.strip_prefix('#').map(str::trim)
+            && !mem_note.is_empty()
+        {
+            if mem_note.len() > 2048 || self.redact_text(mem_note)? != mem_note {
+                return Err(Error::type_error(
+                    "Memory note must be <=2048 chars and contain no secrets.",
+                ));
+            }
+            let dir = self.session_storage_root();
+            let _ = files::create_private_directories(&dir);
+            let mem_path = dir.join("memory.md");
+            let mut existing = fs::read_to_string(&mem_path).unwrap_or_default();
+            if !existing.is_empty() && !existing.ends_with('\n') {
+                existing.push('\n');
+            }
+            existing.push_str(&format!("- {mem_note}\n"));
+            let _ = files::atomic_write_file(&mem_path, &Text::from(existing.as_str()))?;
+            return Ok(ShellAction::Continue(format!(
+                "✓ Remembered in {}: {mem_note}\n",
+                mem_path.display()
+            )));
+        }
         if text == "/" {
-            let help = format_help("").unwrap_or_default();
-            return Ok(ShellAction::Continue(help));
+            return Ok(ShellAction::Continue(format_command_palette()));
+        }
+        if text == "!!" {
+            let last_prompt = self
+                .history
+                .lines()
+                .iter()
+                .rev()
+                .find(|l| {
+                    let t = l.trim();
+                    !t.is_empty() && !t.starts_with('/') && t != "!!"
+                })
+                .cloned()
+                .ok_or_else(|| Error::new("Error", "No previous non-slash prompt to repeat."))?;
+            let act = Box::pin(self.dispatch_line(&last_prompt)).await?;
+            return match act {
+                ShellAction::Continue(out) => Ok(ShellAction::Continue(format!(
+                    "Repeating last prompt -> {last_prompt}\n{out}"
+                ))),
+                other => Ok(other),
+            };
+        }
+        if text == "!" {
+            self.shell_mode = !self.shell_mode;
+            return Ok(ShellAction::Continue(if self.shell_mode {
+                "Entered persistent shell mode (prompt: shell!>). Type shell commands directly; enter `!` or `exit` to return to roster>.\n".to_owned()
+            } else {
+                "Exited persistent shell mode (returned to roster>).\n".to_owned()
+            }));
+        }
+        if self.shell_mode && !text.starts_with('/') {
+            if text.eq_ignore_ascii_case("exit") || text.eq_ignore_ascii_case("quit") {
+                self.shell_mode = false;
+                return Ok(ShellAction::Continue(
+                    "Exited persistent shell mode (returned to roster>).\n".to_owned(),
+                ));
+            }
+            let out = self.execute_bang_shell_command(text)?;
+            return Ok(ShellAction::Continue(out));
         }
         if let Some(shell_cmd) = text.strip_prefix('!') {
             let cmd_trimmed = shell_cmd.trim();
@@ -3423,13 +5527,16 @@ impl ShellSession {
             .is_ok_and(|re| re.is_match(cmd_trimmed));
             let has_yes = cmd_trimmed.ends_with(" --yes");
             let effective_cmd = cmd_trimmed.strip_suffix(" --yes").unwrap_or(cmd_trimmed);
-            if is_destructive && self.permission_mode == "prompt" && !has_yes {
+            if is_destructive
+                && (self.permission_mode == "prompt" || self.permission_mode == "ask")
+                && !has_yes
+            {
                 self.pending_permission = Some(PendingPermission {
                     description: format!("Execute destructive shell command `!{effective_cmd}`"),
                     command: format!("!{effective_cmd} --yes"),
                 });
                 return Ok(ShellAction::Continue(format!(
-                    "[Permission Required] Destructive shell command `!{effective_cmd}` in {}. Approve? (y/n/always):\n",
+                    "⚠ [Permission Required] Execute destructive shell command `!{effective_cmd}` in {}.\n  Approve? [y] once · [a] always (session) · [n] deny:\n",
                     self.cwd.display()
                 )));
             }
@@ -3440,6 +5547,7 @@ impl ShellSession {
         if !dropped.is_empty() {
             let mut badges = Vec::new();
             let mut summary_lines = Vec::new();
+            let mut dropped_meta: Vec<(usize, String, PathBuf)> = Vec::new();
             let trailing_prompt = dropped
                 .last()
                 .map(|m| m.remainder.clone())
@@ -3456,6 +5564,7 @@ impl ShellSession {
                 let badge = crate::attachments::format_attachment_badge(&att);
                 let name = att.name.clone();
                 let path_str = att.path.display().to_string();
+                dropped_meta.push((next_id, name.clone(), att.path.clone()));
                 self.attachments.push(att);
                 if self.live_output && !trailing_prompt.is_empty() {
                     use std::io::Write;
@@ -3468,6 +5577,45 @@ impl ShellSession {
                 ));
             }
             if trailing_prompt.is_empty() {
+                if dropped_meta.len() == 1
+                    && self.has_configured_endpoint()
+                    && let Some((only_id, only_name, only_path)) = dropped_meta.first()
+                    && is_dropped_prompt_file(only_path)
+                    && let Ok(raw_body) = fs::read_to_string(only_path)
+                    && !raw_body.trim().is_empty()
+                {
+                    let bounded: String = raw_body.chars().take(32_000).collect();
+                    let redacted_body = self.redact_text(&bounded)?;
+                    if self.live_output {
+                        use std::io::Write;
+                        let notice = format!(
+                            "{}\n  ● Executing dropped prompt file `{only_name}` ({} chars)...\n",
+                            badges.join("\n"),
+                            redacted_body.chars().count()
+                        );
+                        let _ = std::io::stdout().write_all(notice.as_bytes());
+                        let _ = std::io::stdout().flush();
+                    }
+                    let synthesized = format!(
+                        "Execute the prompt/instructions from dropped file `{only_name}` (Attachment #{only_id}, path `{}`):\n\n{redacted_body}",
+                        only_path.display()
+                    );
+                    if let Some(agent_out) = self.run_agentic_nlp_turn(&synthesized).await? {
+                        self.last_assistant_response = Some(agent_out.clone());
+                        return Ok(ShellAction::Continue(if self.live_output {
+                            agent_out
+                        } else {
+                            format!("{}\n{agent_out}", badges.join("\n"))
+                        }));
+                    }
+                    let out = self.run_ask_text(&synthesized).await?;
+                    self.last_assistant_response = Some(out.clone());
+                    return Ok(ShellAction::Continue(if self.live_output {
+                        out
+                    } else {
+                        format!("{}\n{out}", badges.join("\n"))
+                    }));
+                }
                 let mut out = badges.join("\n");
                 out.push('\n');
                 out.push_str(&summary_lines.join("\n"));
@@ -3490,6 +5638,22 @@ impl ShellSession {
             };
         }
         if !text.starts_with('/') {
+            for pinned in &self.pinned_files {
+                let already_attached = self.attachments.iter().any(|a| &a.path == pinned);
+                if !already_attached && pinned.is_file() {
+                    let next_id = self.attachments.len() + 1;
+                    if let Ok(mut att) =
+                        crate::attachments::build_session_attachment(next_id, pinned)
+                    {
+                        if let Some(ref excerpt) = att.text_excerpt {
+                            if let Ok(redacted) = self.redact_text(excerpt) {
+                                att.text_excerpt = Some(redacted);
+                            }
+                        }
+                        self.attachments.push(att);
+                    }
+                }
+            }
             let inline_mentions =
                 crate::attachments::extract_inline_at_mentions(text, &self.cwd, &self.environment);
             for mention in inline_mentions {
@@ -3510,6 +5674,30 @@ impl ShellSession {
                     }
                 }
             }
+            let pasted_paths =
+                crate::attachments::extract_inline_pasted_paths(text, &self.cwd, &self.environment);
+            for path in pasted_paths {
+                let already_attached = self.attachments.iter().any(|a| a.path == path);
+                if !already_attached {
+                    let next_id = self.attachments.len() + 1;
+                    if let Ok(mut att) =
+                        crate::attachments::build_session_attachment(next_id, &path)
+                    {
+                        if let Some(ref excerpt) = att.text_excerpt {
+                            if let Ok(redacted) = self.redact_text(excerpt) {
+                                att.text_excerpt = Some(redacted);
+                            }
+                        }
+                        if self.live_output {
+                            use std::io::Write;
+                            let badge = crate::attachments::format_attachment_badge(&att);
+                            let _ = writeln!(std::io::stdout(), "{badge}");
+                            let _ = std::io::stdout().flush();
+                        }
+                        self.attachments.push(att);
+                    }
+                }
+            }
             if let Some(cmd) = translate_natural_language_command(text) {
                 let act = Box::pin(self.dispatch_line(&cmd)).await?;
                 return match act {
@@ -3519,38 +5707,58 @@ impl ShellSession {
                     other => Ok(other),
                 };
             }
+            let is_followup_or_redo = regex_lite::Regex::new(
+                r"(?i)\b(?:redo|re-do|re-run|rerun|repeat|do\s+(?:it|that|them|those)\s+again|last\s+(?:\w+\s+)?asks?|previous\s+(?:\w+\s+)?asks?|prior\s+asks?|using\s+this\s+(?:mono)?repo\s+instead|in\s+this\s+(?:mono)?repo\s+instead|same\s+thing)\b",
+            )
+            .is_ok_and(|re| re.is_match(text));
+            if is_followup_or_redo && self.has_configured_endpoint() {
+                if let Some(agent_out) = self.run_agentic_nlp_turn(text).await? {
+                    self.last_assistant_response = Some(agent_out.clone());
+                    return Ok(ShellAction::Continue(agent_out));
+                }
+            }
             if is_workspace_inventory_ask(text)? {
                 let out = self.execute_workspace_inventory(text).await?;
+                self.last_assistant_response = Some(out.clone());
                 return Ok(ShellAction::Continue(out));
             }
             if crate::ask::is_repository_question_ask(text)? {
                 let ans = self.run_question_text(text).await?;
+                self.last_assistant_response = Some(ans.clone());
                 return Ok(ShellAction::Continue(ans));
             }
             let reqs = crate::planning::intake::requirements(&Value::string(text), true)?;
             let target_root = self.resolve_target_repo_root(text);
             let target_has_git = target_root.join(".git").exists();
+            let wants_eval_or_explore = regex_lite::Regex::new(
+                r"(?i)\b(?:evaluate|architecture|frameworks?|what\s+shape|print\s+it\s+out|overview|summarize|analy[sz]e|audit|move\s+into|switch\s+to|inspect)\b",
+            )
+            .is_ok_and(|re| re.is_match(text));
             if !reqs.explicit
                 && reqs.output_directory.is_none()
                 && self.has_configured_endpoint()
-                && (!target_has_git || extract_referenced_project_number(text).is_some())
+                && (!target_has_git
+                    || wants_eval_or_explore
+                    || extract_referenced_project_number(text).is_some())
             {
                 if let Some(agent_out) = self.run_agentic_nlp_turn(text).await? {
+                    self.last_assistant_response = Some(agent_out.clone());
                     return Ok(ShellAction::Continue(agent_out));
                 }
             }
             let out = self.run_ask_text(text).await?;
+            self.last_assistant_response = Some(out.clone());
             return Ok(ShellAction::Continue(out));
         }
         let unknown = "Unknown command. /help lists commands.\n";
-        let re = regex_lite::Regex::new(r"(?s)^/([a-z]+)(?:\s+(.*))?$")
+        let re = regex_lite::Regex::new(r"(?s)^/([a-zA-Z0-9_-]+)(?:\s+(.*))?$")
             .map_err(|error| Error::new("Error", error.to_string()))?;
         let Some(caps) = re.captures(text) else {
             return Err(Error::new("Error", unknown.trim()));
         };
-        let input_cmd = caps.get(1).map_or("", |m| m.as_str());
+        let input_cmd = caps.get(1).map_or("", |m| m.as_str()).to_ascii_lowercase();
         let raw_args = caps.get(2).map_or("", |m| m.as_str()).trim();
-        let command = canonical_command(input_cmd);
+        let command = canonical_command(&input_cmd);
         match command {
             "quit" => {
                 if !raw_args.is_empty() {
@@ -3567,6 +5775,105 @@ impl ShellSession {
                     None => Err(Error::new("Error", unknown.trim())),
                 }
             }
+            "verbosity" => {
+                if raw_args.is_empty() {
+                    return Ok(ShellAction::Continue(format!(
+                        "Verbosity: {} (levels: quiet, normal, verbose, trace)\n",
+                        self.verbosity.as_str()
+                    )));
+                }
+                let Some(level) = Verbosity::parse(raw_args) else {
+                    return Err(Error::type_error(
+                        "Use /verbosity [quiet|normal|verbose|trace].",
+                    ));
+                };
+                self.verbosity = level;
+                Ok(ShellAction::Continue(format!(
+                    "Verbosity set to {}.\n",
+                    level.as_str()
+                )))
+            }
+            "insight" => {
+                if raw_args == "--json" || raw_args == "json" {
+                    let out = self.format_orchestration_insight_json()?;
+                    return Ok(ShellAction::Continue(self.redact_text(&out)?));
+                }
+                if let Some(ev_rest) = raw_args.strip_prefix("--events").map(str::trim) {
+                    let count = if ev_rest.is_empty() {
+                        20_usize
+                    } else {
+                        ev_rest.parse::<usize>().unwrap_or(20).clamp(1, 200)
+                    };
+                    let out = self.format_event_ring_buffer(count);
+                    return Ok(ShellAction::Continue(self.redact_text(&out)?));
+                }
+                if raw_args == "--plan"
+                    || raw_args == "plan"
+                    || raw_args == "--plan --probe"
+                    || raw_args == "--probe --plan"
+                {
+                    let live_probe = raw_args.contains("--probe");
+                    let out = self.format_fleet_velocity_plan_live(live_probe).await?;
+                    return Ok(ShellAction::Continue(self.redact_text(&out)?));
+                }
+                if raw_args == "--bench" || raw_args == "bench" {
+                    let out = self.benchmark_fleet_endpoints().await?;
+                    return Ok(ShellAction::Continue(self.redact_text(&out)?));
+                }
+                if let Some(route_rest) = raw_args.strip_prefix("--route").map(str::trim) {
+                    let parts: Vec<&str> = route_rest.split_whitespace().collect();
+                    let (diff, files) = if parts.len() == 2
+                        && let (Ok(d), Ok(f)) = (parts[0].parse::<u8>(), parts[1].parse::<usize>())
+                        && (1..=5).contains(&d)
+                    {
+                        (d, f.max(1))
+                    } else {
+                        return Err(Error::type_error(
+                            "Use /insight --route <1-5> <FILE_COUNT>.",
+                        ));
+                    };
+                    let root = self.current_root();
+                    let fleet = crate::fleet::load_with_env(
+                        &root,
+                        Some(&self.installation),
+                        Some(&self.environment),
+                    )?;
+                    let out = match recommend_fleet_profile_for_scope(&fleet, diff, files) {
+                        Some((id, model, ctx, reason)) => format!(
+                            "Recommended 1-to-N Route: {id} (model={model}, ctx={ctx}) — {reason}\n"
+                        ),
+                        None => "No fleet profiles configured.\n".to_owned(),
+                    };
+                    self.record_event(format!("insight --route {diff} {files}"));
+                    return Ok(ShellAction::Continue(self.redact_text(&out)?));
+                }
+                let probe = raw_args == "--probe" || raw_args == "probe";
+                if !raw_args.is_empty() && !probe {
+                    return Err(Error::type_error(
+                        "Use /insight [--probe|--bench|--plan|--route DIFF FILES|--events [N]].",
+                    ));
+                }
+                let out = self.format_orchestration_insight_live(probe).await?;
+                Ok(ShellAction::Continue(self.redact_text(&out)?))
+            }
+            "autonomy" => {
+                let out = self.handle_autonomy_command(raw_args)?;
+                Ok(ShellAction::Continue(self.redact_text(&out)?))
+            }
+            "schedule" => {
+                let out = self.handle_schedule_command(raw_args)?;
+                Ok(ShellAction::Continue(self.redact_text(&out)?))
+            }
+            "watch" => {
+                let json_out = raw_args.split_whitespace().any(|t| t == "--json");
+                let limit = raw_args
+                    .split_whitespace()
+                    .find_map(|t| t.parse::<usize>().ok())
+                    .unwrap_or(10)
+                    .clamp(1, 100);
+                let out = self.format_live_watch_snapshot(limit, json_out)?;
+                Ok(ShellAction::Continue(self.redact_text(&out)?))
+            }
             "clear" => {
                 if !raw_args.is_empty() {
                     return Err(Error::type_error("Use /clear."));
@@ -3575,16 +5882,35 @@ impl ShellSession {
                 Ok(ShellAction::ClearScreen)
             }
             "compact" => {
-                if !raw_args.is_empty() && raw_args != "--aggressive" {
-                    return Err(Error::type_error("Use /compact [--aggressive]."));
-                }
-                let aggressive = raw_args == "--aggressive";
+                let mut focus = raw_args.trim();
+                let aggressive = if let Some(rest) = focus.strip_prefix("--aggressive") {
+                    focus = rest.trim();
+                    true
+                } else {
+                    false
+                };
                 let (before, after, freed_chars) = self.compact_conversation_history(aggressive);
                 if aggressive {
                     self.loaded_context_hint_dirs.clear();
                 }
+                if !focus.is_empty() {
+                    self.record_conversation_turn(ConversationTurn {
+                        user: format!("[Compaction focus directive]: {focus}"),
+                        tool_summary: "compact_focus".to_owned(),
+                        assistant: format!("Preserved focus across compaction: {focus}"),
+                        target_repo: self
+                            .active_repo_root
+                            .as_ref()
+                            .map(|p| p.display().to_string()),
+                    });
+                }
+                let focus_note = if focus.is_empty() {
+                    String::new()
+                } else {
+                    format!(" Focus preserved: \"{focus}\".")
+                };
                 let out = format!(
-                    "Compacted conversation history: {before} -> {after} turn(s) (~{freed_chars} chars freed). System prompt prefix cache remains byte-stable.\n"
+                    "Compacted conversation history: {before} -> {after} turn(s) (~{freed_chars} chars freed).{focus_note} System prompt prefix cache remains byte-stable.\n"
                 );
                 Ok(ShellAction::Continue(out))
             }
@@ -3743,7 +6069,30 @@ impl ShellSession {
                     .last_measured_seat
                     .as_ref()
                     .or(fallback_measured.as_ref());
-                let out = format_context_readout(measured, budget, Some(&self.environment))?;
+                let mut out = format_context_readout(measured, budget, Some(&self.environment))?;
+                let ctx_max =
+                    domain::safe_integer(self.config.get("llm").and_then(|l| l.get("context_max")))
+                        .unwrap_or(0);
+                let ctx_used = domain::safe_integer(self.display.get("contextUsed"))
+                    .unwrap_or(self.session_prompt_tokens);
+                if ctx_max > 0 {
+                    let ratio = (ctx_used as f64 / ctx_max as f64).clamp(0.0, 1.0);
+                    let filled = (ratio * 24.0).round() as usize;
+                    let bar = format!(
+                        "{}{}",
+                        "█".repeat(filled),
+                        "░".repeat(24_usize.saturating_sub(filled))
+                    );
+                    out.push_str(&format!(
+                        "Window: [{bar}] {:.1}% ({} / {}) · turns: {} · pinned: {} · attachments: {}\n",
+                        ratio * 100.0,
+                        format_context_compact(ctx_used),
+                        format_context_compact(ctx_max),
+                        self.conversation_turns.len(),
+                        self.pinned_files.len(),
+                        self.attachments.len()
+                    ));
+                }
                 Ok(ShellAction::Continue(self.redact_text(&out)?))
             }
             "usage" => {
@@ -3753,7 +6102,22 @@ impl ShellSession {
                 let now_ms = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(0.0, |d| d.as_secs_f64() * 1000.0);
-                let out = format_usage(&self.display, self.last_measured_seat.as_ref(), now_ms);
+                let mut out = format_usage(&self.display, self.last_measured_seat.as_ref(), now_ms);
+                let sess_s =
+                    format_elapsed_compact(self.session_started_at.elapsed().as_secs_f64());
+                out.push_str(&format!(
+                    "Session Time: {sess_s} | Turns: {} | Tool Calls: {} | Verbosity: {}\n",
+                    self.turn_count,
+                    self.session_tool_calls,
+                    self.verbosity.as_str()
+                ));
+                if self.session_prompt_tokens > 0 || self.session_completion_tokens > 0 {
+                    out.push_str(&format!(
+                        "Session Tokens: {} in / {} out\n",
+                        format_context_compact(self.session_prompt_tokens),
+                        format_context_compact(self.session_completion_tokens)
+                    ));
+                }
                 Ok(ShellAction::Continue(self.redact_text(&out)?))
             }
             "status" => {
@@ -3790,7 +6154,31 @@ impl ShellSession {
                             },
                         ),
                     ]);
-                    let out = format_session_status(&state_val, Some(&self.environment))?;
+                    let mut out = format_session_status(&state_val, Some(&self.environment))?;
+                    out.push_str(&format!("Verbosity: {}\n", self.verbosity.as_str()));
+                    let steer_count = match self.steering_inbox.lock() {
+                        Ok(guard) => guard.len(),
+                        Err(poisoned) => poisoned.into_inner().len(),
+                    };
+                    let active_schedules = self.schedules.iter().filter(|j| j.enabled).count();
+                    if !self.attachments.is_empty()
+                        || steer_count > 0
+                        || !self.ask_queue.is_empty()
+                        || !self.schedules.is_empty()
+                    {
+                        let q_state = if self.queue_paused {
+                            "paused"
+                        } else {
+                            "active"
+                        };
+                        out.push_str(&format!(
+                            "Attachments: {} | Pending steer: {} | Queued Asks: {} ({q_state}) | Schedules: {active_schedules}/{} active\n",
+                            self.attachments.len(),
+                            steer_count,
+                            self.ask_queue.len(),
+                            self.schedules.len()
+                        ));
+                    }
                     return Ok(ShellAction::Continue(out));
                 }
                 let number = crate::start::parse_issue_number(numbers[0])?;
@@ -3820,7 +6208,153 @@ impl ShellSession {
                 };
                 Ok(ShellAction::Continue(snap.format(false)?))
             }
+            "new" => {
+                let cleared = self.conversation_turns.len();
+                self.conversation_turns.clear();
+                let _ = fs::remove_file(self.session_storage_root().join("session-turns.jsonl"));
+                Ok(ShellAction::Continue(format!(
+                    "Started fresh conversation context (cleared {cleared} prior turn(s)).\n"
+                )))
+            }
+            "cd" => {
+                let target_arg = raw_args.trim();
+                let repos = discover_repositories(&self.cwd, &self.environment);
+                if target_arg.is_empty() {
+                    let active = self
+                        .active_repo_root
+                        .as_ref()
+                        .unwrap_or(&self.cwd)
+                        .display()
+                        .to_string();
+                    let mut out = format!("Active repository: {active}\n");
+                    if !repos.is_empty() {
+                        out.push_str("\nDiscovered repositories (use /cd <name|path>):\n");
+                        for r in repos.iter().take(15) {
+                            out.push_str(&format!("  - {:<28} {}\n", r.name, r.path));
+                        }
+                    }
+                    return Ok(ShellAction::Continue(out));
+                }
+                let direct_path = paths::resolve(&self.cwd, Path::new(target_arg)).ok();
+                let resolved = if let Some(dp) = direct_path.filter(|p| p.is_dir()) {
+                    dp
+                } else {
+                    let needle = target_arg.to_ascii_lowercase();
+                    repos
+                        .iter()
+                        .find(|r| r.name.eq_ignore_ascii_case(target_arg))
+                        .or_else(|| {
+                            repos
+                                .iter()
+                                .find(|r| r.name.to_ascii_lowercase().contains(&needle))
+                        })
+                        .map(|r| PathBuf::from(&r.path))
+                        .ok_or_else(|| {
+                            Error::new(
+                                "Error",
+                                format!(
+                                    "Directory or repository '{target_arg}' not found. Run /cd with no arguments to list discovered repositories."
+                                ),
+                            )
+                        })?
+                };
+                self.cwd = resolved.clone();
+                self.active_repo_root = Some(resolved.clone());
+                let branch = run_banner_git(&resolved, &["rev-parse", "--abbrev-ref", "HEAD"])
+                    .unwrap_or_else(|_| "-".to_owned());
+                let _ = domain::put(&mut self.display, "branch", Value::string(&branch));
+                Ok(ShellAction::Continue(format!(
+                    "Switched active workspace -> {} (branch: {branch})\n",
+                    resolved.display()
+                )))
+            }
+            "bg" => Ok(ShellAction::Continue(self.handle_bg_command(raw_args)?)),
+            "agents" => Ok(ShellAction::Continue(self.handle_agents_command(raw_args)?)),
+            "chat" => Ok(ShellAction::Continue(self.handle_chat_command(raw_args)?)),
+            "rename" => Ok(ShellAction::Continue(self.handle_rename_command(raw_args)?)),
+            "search" => Ok(ShellAction::Continue(self.handle_search_command(raw_args)?)),
+            "hooks" => Ok(ShellAction::Continue(self.handle_hooks_command(raw_args)?)),
+            "mcp" => Ok(ShellAction::Continue(self.handle_mcp_command(raw_args)?)),
+            "profiles" => Ok(ShellAction::Continue(
+                self.handle_profiles_command(raw_args)?,
+            )),
+            "memory" => Ok(ShellAction::Continue(self.handle_memory_command(raw_args)?)),
+            "instructions" => Ok(ShellAction::Continue(
+                self.handle_instructions_command(raw_args)?,
+            )),
+            "skills" => Ok(ShellAction::Continue(self.handle_skills_command(raw_args)?)),
+            "fork" => Ok(ShellAction::Continue(self.handle_fork_command(raw_args)?)),
+            "test" => Ok(ShellAction::Continue(self.handle_test_command(raw_args)?)),
+            "lint" => Ok(ShellAction::Continue(self.handle_lint_command()?)),
+            "architect" => {
+                let out = self.handle_architect_command(raw_args).await?;
+                Ok(ShellAction::Continue(out))
+            }
+            "statusline" => Ok(ShellAction::Continue(
+                self.handle_statusline_command(raw_args)?,
+            )),
+            "share" => Ok(ShellAction::Continue(self.handle_share_command(raw_args)?)),
+            "walkthrough" => Ok(ShellAction::Continue(self.handle_walkthrough_command())),
+            "tools" => Ok(ShellAction::Continue(self.handle_tools_command())),
+            "notify" => Ok(ShellAction::Continue(self.handle_notify_command(raw_args)?)),
+            "distribute" => Ok(ShellAction::Continue(
+                self.handle_distribute_command(raw_args)?,
+            )),
+            "why" => Ok(ShellAction::Continue(self.handle_why_command(raw_args))),
+            "incidents" => Ok(ShellAction::Continue(
+                self.handle_incidents_command(raw_args),
+            )),
+            "cost" => Ok(ShellAction::Continue(self.handle_cost_command())),
+            "pin" => Ok(ShellAction::Continue(self.handle_pin_command(raw_args)?)),
+            "unpin" => Ok(ShellAction::Continue(self.handle_unpin_command(raw_args)?)),
+            "todos" => Ok(ShellAction::Continue(self.handle_todos_command(raw_args)?)),
+            "think" => {
+                let forwarded = if raw_args.is_empty() {
+                    "/effort".to_owned()
+                } else {
+                    format!("/effort {raw_args}")
+                };
+                Box::pin(self.dispatch_line(&forwarded)).await
+            }
+            "theme" => Ok(ShellAction::Continue(self.handle_theme_command(raw_args)?)),
+            "shortcuts" => Ok(ShellAction::Continue(format_shortcuts())),
+            "turns" => {
+                let limit = raw_args.trim().parse::<usize>().unwrap_or(15).clamp(1, 100);
+                if self.turn_history.is_empty() {
+                    return Ok(ShellAction::Continue(
+                        "No completed turns in this session yet.\n".to_owned(),
+                    ));
+                }
+                let mut out = format!(
+                    "Session Turn Timeline ({} total, session {}):\n",
+                    self.turn_history.len(),
+                    format_elapsed_compact(self.session_started_at.elapsed().as_secs_f64())
+                );
+                let start = self.turn_history.len().saturating_sub(limit);
+                for t in &self.turn_history[start..] {
+                    let preview: String = t.prompt.chars().take(72).collect();
+                    out.push_str(&format!(
+                        "  #{} [{}] {} · {} tool(s) · {}/{} tok · {} — {preview}\n",
+                        t.turn_no,
+                        t.status,
+                        format_elapsed_compact(t.duration_ms as f64 / 1000.0),
+                        t.tool_calls,
+                        format_context_compact(t.prompt_tokens),
+                        format_context_compact(t.completion_tokens),
+                        t.model
+                    ));
+                }
+                Ok(ShellAction::Continue(out))
+            }
             "model" => {
+                let root = self.current_root();
+                let loaded_fleet = crate::fleet::load_with_env(
+                    &root,
+                    Some(&self.installation),
+                    Some(&self.environment),
+                )
+                .ok();
+                let benchmarks = self.load_fleet_benchmarks();
                 if raw_args.is_empty() {
                     let model = self
                         .config
@@ -3830,7 +6364,62 @@ impl ShellSession {
                         .and_then(|t| t.to_utf8().ok())
                         .filter(|s| !s.is_empty())
                         .unwrap_or_else(|| "(unset)".to_owned());
-                    let out = format!("Model: {model}\nHost: {}\n", self.host_str());
+                    let ctx = domain::safe_integer(
+                        self.config.get("llm").and_then(|l| l.get("context_max")),
+                    )
+                    .map(format_context_compact)
+                    .unwrap_or_else(|| "-".to_owned());
+                    let mut out = format!(
+                        "Model: {model}\nHost: {} | Context: {ctx} | Mode: {}\n",
+                        self.host_str(),
+                        self.auto_route_mode
+                    );
+                    if let Some(ref fl) = loaded_fleet
+                        && !fl.profiles().is_empty()
+                    {
+                        out.push_str("\nConfigured 1-to-N Fleet Profiles:\n");
+                        for (idx, p) in fl.profiles().iter().enumerate() {
+                            let pv = p.as_value();
+                            let pid = pv
+                                .get("id")
+                                .and_then(Value::as_string)
+                                .and_then(|t| t.to_utf8().ok())
+                                .unwrap_or_default();
+                            let pmodel = pv
+                                .get("model")
+                                .and_then(Value::as_string)
+                                .and_then(|t| t.to_utf8().ok())
+                                .unwrap_or_default();
+                            let hw = pv
+                                .get("hardware")
+                                .and_then(Value::as_string)
+                                .and_then(|t| t.to_utf8().ok())
+                                .unwrap_or_else(|| "-".to_owned());
+                            let pctx = domain::safe_integer(pv.get("context_max"))
+                                .map(format_context_compact)
+                                .unwrap_or_else(|| "-".to_owned());
+                            let slots = domain::safe_integer(pv.get("concurrency")).unwrap_or(1);
+                            let tps = benchmarks
+                                .get(&pid)
+                                .filter(|b| b.tok_per_sec > 0.1)
+                                .map(|b| format!("{:.1} tok/s", b.tok_per_sec))
+                                .unwrap_or_else(|| "unbenchmarked".to_owned());
+                            let is_active = self.fleet_profile_id.as_deref() == Some(pid.as_str())
+                                || pmodel == model;
+                            let marker = if is_active { " [active]" } else { "" };
+                            out.push_str(&format!(
+                                "  {}. {:<19} {:<34} hw={:<15} ctx={:<5} slots={slots} ({tps}){marker}\n",
+                                idx + 1,
+                                pid,
+                                pmodel,
+                                hw,
+                                pctx
+                            ));
+                        }
+                        out.push_str(
+                            "\nSwitch instantly: /model <1..N | profile_id | model_id | auto> [--save]\n",
+                        );
+                    }
                     return Ok(ShellAction::Continue(self.redact_text(&out)?));
                 }
                 let parts = raw_args.split_whitespace().collect::<Vec<_>>();
@@ -3839,10 +6428,97 @@ impl ShellSession {
                     || parts[0].starts_with('-')
                     || (parts.len() == 2 && parts[1] != "--save")
                 {
-                    return Err(Error::type_error("Use /model [ID|clear] [--save]."));
+                    return Err(Error::type_error(
+                        "Use /model [#|profile_id|model_id|auto|clear] [--save].",
+                    ));
                 }
                 let save = parts.len() == 2;
+                if parts[0].eq_ignore_ascii_case("auto") {
+                    self.auto_route_mode = "auto".to_owned();
+                    self.route_next = true;
+                    return Ok(ShellAction::Continue(
+                        "Model routing set to auto (selects optimal live 1-to-N fleet endpoint per task difficulty & file scope).\n"
+                            .to_owned(),
+                    ));
+                }
+                if let Some(ref fl) = loaded_fleet {
+                    let matched_profile = if let Ok(num) = parts[0].parse::<usize>()
+                        && num >= 1
+                        && num <= fl.profiles().len()
+                    {
+                        Some(&fl.profiles()[num - 1])
+                    } else {
+                        fl.profiles().iter().find(|p| {
+                            p.as_value()
+                                .get("id")
+                                .and_then(Value::as_string)
+                                .and_then(|t| t.to_utf8().ok())
+                                .is_some_and(|id| id.eq_ignore_ascii_case(parts[0]))
+                        })
+                    };
+                    if let Some(profile) = matched_profile {
+                        let pv = profile.as_value();
+                        let pid = pv
+                            .get("id")
+                            .and_then(Value::as_string)
+                            .and_then(|t| t.to_utf8().ok())
+                            .unwrap_or_default();
+                        let pmodel = pv
+                            .get("model")
+                            .and_then(Value::as_string)
+                            .and_then(|t| t.to_utf8().ok())
+                            .unwrap_or_default();
+                        let pbase = pv
+                            .get("base_url")
+                            .and_then(Value::as_string)
+                            .and_then(|t| t.to_utf8().ok())
+                            .unwrap_or_default();
+                        let pctx = domain::safe_integer(pv.get("context_max"));
+                        let pkey = pv
+                            .get("api_key_env")
+                            .and_then(Value::as_string)
+                            .and_then(|t| t.to_utf8().ok());
+                        if save {
+                            let source = crate::cancel::CancellationSource::default();
+                            set_config_value(
+                                &self.installation,
+                                &self.cwd,
+                                "model",
+                                &pmodel,
+                                Some(&source.token()),
+                            )
+                            .await?;
+                        }
+                        let mut llm = self
+                            .config
+                            .get("llm")
+                            .cloned()
+                            .unwrap_or_else(|| Value::object(Vec::new()));
+                        domain::put(&mut llm, "model", Value::string(&pmodel))?;
+                        domain::put(&mut llm, "base_url", Value::string(&pbase))?;
+                        if let Some(ctx) = pctx {
+                            domain::put(&mut llm, "context_max", Value::Number(ctx as f64))?;
+                        }
+                        if let Some(k) = pkey.filter(|s| !s.trim().is_empty()) {
+                            domain::put(&mut llm, "api_key_env", Value::string(&k))?;
+                        }
+                        domain::put(&mut self.config, "llm", llm)?;
+                        self.fleet_profile_id = Some(pid.clone());
+                        self.auto_route_mode = "pinned".to_owned();
+                        self.route_next = false;
+                        self.sync_model_display();
+                        let ctx_str = pctx
+                            .map(format_context_compact)
+                            .unwrap_or_else(|| "-".to_owned());
+                        let out = format!(
+                            "Switched to fleet profile '{pid}':\nModel: {pmodel}\nHost: {} | Context: {ctx_str}\n",
+                            self.host_str()
+                        );
+                        return Ok(ShellAction::Continue(self.redact_text(&out)?));
+                    }
+                }
                 let selected = if parts[0] == "clear" {
+                    self.fleet_profile_id = None;
                     String::new()
                 } else {
                     let resolved = crate::run::resolve_publish_model(
@@ -3937,6 +6613,36 @@ impl ShellSession {
                     .collect::<Result<Vec<_>, _>>()?;
                 let sub = words.first().map_or("list", String::as_str);
                 let root = self.current_root();
+                if sub == "status" {
+                    return Ok(ShellAction::Continue(self.handle_fleet_status_command()?));
+                }
+                if sub == "health" {
+                    return Ok(ShellAction::Continue(self.handle_fleet_health_command()?));
+                }
+                if sub == "board" {
+                    return Ok(ShellAction::Continue(self.handle_fleet_board_command()?));
+                }
+                if sub == "route" {
+                    let rest = raw_args.trim().strip_prefix("route").unwrap_or("").trim();
+                    return Ok(ShellAction::Continue(
+                        self.handle_fleet_route_command(rest)?,
+                    ));
+                }
+                if sub == "balance" {
+                    return Ok(ShellAction::Continue(self.handle_fleet_balance_command()?));
+                }
+                if sub == "assign" {
+                    let rest = raw_args.trim().strip_prefix("assign").unwrap_or("").trim();
+                    let Some((prof_id, task_ask)) = rest.split_once(char::is_whitespace) else {
+                        return Err(Error::type_error("Use /fleet assign <PROFILE_ID> <ASK>."));
+                    };
+                    let spawned = self.spawn_bg_agent_with_options(
+                        task_ask.trim(),
+                        Some(prof_id.trim()),
+                        "worker",
+                    )?;
+                    return Ok(ShellAction::Continue(spawned));
+                }
                 if sub == "list" {
                     if words.len() > 1 {
                         return Err(Error::type_error("Use /fleet or /fleet list."));
@@ -4388,7 +7094,17 @@ impl ShellSession {
                 }
                 if raw_args == "clear" {
                     self.ask_queue.clear();
+                    let _ = self.save_queue();
                     return Ok(ShellAction::Continue("Ask queue cleared.\n".to_owned()));
+                }
+                if raw_args == "pop" {
+                    return Ok(ShellAction::Continue(match self.ask_queue.pop() {
+                        Some(removed) => {
+                            let _ = self.save_queue();
+                            format!("Removed last queued Ask: {removed}\n")
+                        }
+                        None => "No Asks queued.\n".to_owned(),
+                    }));
                 }
                 if raw_args == "pause" {
                     self.queue_paused = true;
@@ -4404,15 +7120,149 @@ impl ShellSession {
                         self.ask_queue.len()
                     )));
                 }
+                if raw_args == "step" {
+                    if self.ask_queue.is_empty() {
+                        return Ok(ShellAction::Continue("No Asks queued.\n".to_owned()));
+                    }
+                    let next = self.ask_queue.remove(0);
+                    let _ = self.save_queue();
+                    self.queue_paused = true;
+                    let clean_ask = strip_queue_priority_tag(&next);
+                    let out = self.run_ask_text(clean_ask).await?;
+                    return Ok(ShellAction::Continue(format!(
+                        "[Queue step] Executed 1 Ask ({} remaining, queue kept paused): {next}\n{out}",
+                        self.ask_queue.len()
+                    )));
+                }
                 if raw_args == "run" {
                     if self.ask_queue.is_empty() {
                         return Ok(ShellAction::Continue("No Asks queued.\n".to_owned()));
                     }
                     let next = self.ask_queue.remove(0);
-                    let out = self.run_ask_text(&next).await?;
+                    let _ = self.save_queue();
+                    let clean_ask = strip_queue_priority_tag(&next);
+                    let out = self.run_ask_text(clean_ask).await?;
                     return Ok(ShellAction::Continue(format!(
                         "Starting queued Ask: {next}\n{out}"
                     )));
+                }
+                if raw_args == "run-all" || raw_args.starts_with("run-all ") {
+                    if self.ask_queue.is_empty() {
+                        return Ok(ShellAction::Continue("No Asks queued.\n".to_owned()));
+                    }
+                    let max_par = raw_args
+                        .split_whitespace()
+                        .skip_while(|t| *t != "--parallel")
+                        .nth(1)
+                        .and_then(|n| n.parse::<usize>().ok())
+                        .unwrap_or(4)
+                        .clamp(1, 8);
+                    let count = self.ask_queue.len().min(max_par);
+                    let batch: Vec<String> = self.ask_queue.drain(0..count).collect();
+                    let _ = self.save_queue();
+                    let mut out = format!(
+                        "⚡ Launching {} queued Ask(s) in parallel (cap {max_par}, {} still queued):\n",
+                        batch.len(),
+                        self.ask_queue.len()
+                    );
+                    for (i, item) in batch.iter().enumerate() {
+                        let clean_ask = strip_queue_priority_tag(item);
+                        let spawned =
+                            self.spawn_bg_agent_with_options(clean_ask, None, "worker")?;
+                        let first = spawned.lines().next().unwrap_or(&spawned);
+                        out.push_str(&format!("  [{}/{}] {first}\n", i + 1, batch.len()));
+                    }
+                    out.push_str("Monitor live: /agents top · Wait all: /agents wait all\n");
+                    return Ok(ShellAction::Continue(out));
+                }
+                if let Some(prio_args) = raw_args.strip_prefix("priority ").map(str::trim) {
+                    let mut sp = prio_args.split_whitespace();
+                    let idx_opt = sp
+                        .next()
+                        .and_then(|s| s.trim_start_matches('#').parse::<usize>().ok());
+                    let tier_opt = sp.next().map(str::to_ascii_lowercase);
+                    if let (Some(idx), Some(tier)) = (idx_opt, tier_opt)
+                        && idx >= 1
+                        && idx <= self.ask_queue.len()
+                        && matches!(tier.as_str(), "high" | "normal" | "low")
+                    {
+                        let base = strip_queue_priority_tag(&self.ask_queue[idx - 1]).to_owned();
+                        let tagged = match tier.as_str() {
+                            "high" => format!("[HIGH] {base}"),
+                            "low" => format!("[LOW] {base}"),
+                            _ => base,
+                        };
+                        self.ask_queue[idx - 1] = tagged.clone();
+                        sort_ask_queue_by_priority(&mut self.ask_queue);
+                        let _ = self.save_queue();
+                        return Ok(ShellAction::Continue(format!(
+                            "Set queued Ask #{idx} priority -> {tier}: {tagged}\n"
+                        )));
+                    }
+                    return Err(Error::type_error(
+                        "Use /queue priority <N> <high|normal|low>.",
+                    ));
+                }
+                if let Some(num_str) = raw_args
+                    .strip_prefix("promote ")
+                    .or_else(|| raw_args.strip_prefix("next "))
+                    .map(str::trim)
+                {
+                    if let Ok(idx) = num_str.trim_start_matches('#').parse::<usize>()
+                        && idx >= 1
+                        && idx <= self.ask_queue.len()
+                    {
+                        let item = self.ask_queue.remove(idx - 1);
+                        self.ask_queue.insert(0, item.clone());
+                        let _ = self.save_queue();
+                        return Ok(ShellAction::Continue(format!(
+                            "Promoted queued Ask {idx} -> 1: {item}\n"
+                        )));
+                    }
+                    return Err(Error::type_error(
+                        "Use /queue promote <N> with a valid queue position. Use /queue list.",
+                    ));
+                }
+                if let Some(move_args) = raw_args.strip_prefix("move ").map(str::trim) {
+                    let mut nums = move_args.split_whitespace();
+                    let from_idx = nums
+                        .next()
+                        .and_then(|s| s.trim_start_matches('#').parse::<usize>().ok());
+                    let to_idx = nums
+                        .next()
+                        .and_then(|s| s.trim_start_matches('#').parse::<usize>().ok());
+                    if let (Some(f), Some(t)) = (from_idx, to_idx)
+                        && f >= 1
+                        && f <= self.ask_queue.len()
+                        && t >= 1
+                        && t <= self.ask_queue.len()
+                    {
+                        let item = self.ask_queue.remove(f - 1);
+                        self.ask_queue.insert(t - 1, item.clone());
+                        let _ = self.save_queue();
+                        return Ok(ShellAction::Continue(format!(
+                            "Moved queued Ask {f} -> {t}: {item}\n"
+                        )));
+                    }
+                    return Err(Error::type_error("Use /queue move <FROM> <TO>."));
+                }
+                if let Some(edit_args) = raw_args.strip_prefix("edit ").map(str::trim) {
+                    if let Some((num_str, replacement)) = edit_args.split_once(char::is_whitespace)
+                        && let Ok(idx) = num_str.trim().parse::<usize>()
+                        && idx >= 1
+                        && idx <= self.ask_queue.len()
+                        && !replacement.trim().is_empty()
+                    {
+                        let updated = replacement.trim().to_owned();
+                        self.ask_queue[idx - 1] = updated.clone();
+                        let _ = self.save_queue();
+                        return Ok(ShellAction::Continue(format!(
+                            "Updated queued Ask #{idx}: {updated}\n"
+                        )));
+                    }
+                    return Err(Error::type_error(
+                        "Use /queue edit N <NEW_ASK> with a valid queue position. Use /queue list.",
+                    ));
                 }
                 if let Some(num_str) = raw_args.strip_prefix("next ").map(str::trim) {
                     if let Ok(idx) = num_str.parse::<usize>()
@@ -4421,6 +7271,7 @@ impl ShellSession {
                     {
                         let item = self.ask_queue.remove(idx - 1);
                         self.ask_queue.insert(0, item.clone());
+                        let _ = self.save_queue();
                         return Ok(ShellAction::Continue(format!(
                             "Promoted queued Ask {idx} -> 1: {item}\n"
                         )));
@@ -4441,6 +7292,7 @@ impl ShellSession {
                     {
                         let item = self.ask_queue.remove(from - 1);
                         self.ask_queue.insert(to - 1, item.clone());
+                        let _ = self.save_queue();
                         return Ok(ShellAction::Continue(format!(
                             "Moved queued Ask {from} -> {to}: {item}\n"
                         )));
@@ -4458,6 +7310,7 @@ impl ShellSession {
                                 ));
                             }
                             let removed = self.ask_queue.remove(idx - 1);
+                            let _ = self.save_queue();
                             return Ok(ShellAction::Continue(format!(
                                 "Dropped {idx}. {removed}\n"
                             )));
@@ -4475,6 +7328,7 @@ impl ShellSession {
                     ));
                 }
                 self.ask_queue.push(raw_args.to_owned());
+                let _ = self.save_queue();
                 let preview: String = raw_args.chars().take(120).collect();
                 Ok(ShellAction::Continue(format!(
                     "Queued Ask {}: {preview}\n",
@@ -4604,13 +7458,110 @@ impl ShellSession {
                 )))
             }
             "diff" => {
-                if !raw_args.is_empty() {
-                    return Err(Error::type_error("Use /diff."));
-                }
                 let wt = self
                     .last_worktree
                     .clone()
+                    .or_else(|| self.active_repo_root.clone())
                     .unwrap_or_else(|| self.current_root());
+                if raw_args == "--stat" {
+                    let stat = run_banner_git(
+                        &wt,
+                        &[
+                            "-c",
+                            "safe.directory=*",
+                            "--no-pager",
+                            "diff",
+                            "--stat",
+                            "HEAD",
+                        ],
+                    )
+                    .or_else(|_| {
+                        run_banner_git(
+                            &wt,
+                            &["-c", "safe.directory=*", "--no-pager", "diff", "--stat"],
+                        )
+                    })
+                    .unwrap_or_default();
+                    let status = run_banner_git(
+                        &wt,
+                        &["-c", "safe.directory=*", "--no-pager", "status", "-sb"],
+                    )
+                    .unwrap_or_default();
+                    let combined = format!("{status}\n{stat}");
+                    if combined.trim().is_empty() {
+                        return Ok(ShellAction::Continue(
+                            "Clean working tree (no diff).\n".to_owned(),
+                        ));
+                    }
+                    return Ok(ShellAction::Continue(format!("{}\n", combined.trim_end())));
+                }
+                if raw_args == "--patch" || raw_args == "-p" {
+                    let patch = run_banner_git(
+                        &wt,
+                        &["-c", "safe.directory=*", "--no-pager", "diff", "HEAD"],
+                    )
+                    .unwrap_or_default();
+                    if patch.trim().is_empty() {
+                        return Ok(ShellAction::Continue("No tracked diff.\n".to_owned()));
+                    }
+                    let bounded: String = patch.chars().take(8000).collect();
+                    let redacted = self.redact_text(&bounded)?;
+                    return Ok(ShellAction::Continue(format!("{redacted}\n")));
+                }
+                if raw_args == "--staged" || raw_args == "--cached" {
+                    let staged = run_banner_git(
+                        &wt,
+                        &[
+                            "-c",
+                            "safe.directory=*",
+                            "--no-pager",
+                            "diff",
+                            "--cached",
+                            "--stat",
+                        ],
+                    )
+                    .unwrap_or_default();
+                    if staged.trim().is_empty() {
+                        return Ok(ShellAction::Continue("No staged changes.\n".to_owned()));
+                    }
+                    return Ok(ShellAction::Continue(format!("{}\n", staged.trim_end())));
+                }
+                if raw_args == "--branch" {
+                    let br = run_banner_git(
+                        &wt,
+                        &[
+                            "-c",
+                            "safe.directory=*",
+                            "--no-pager",
+                            "diff",
+                            "--stat",
+                            "main...HEAD",
+                        ],
+                    )
+                    .or_else(|_| {
+                        run_banner_git(
+                            &wt,
+                            &[
+                                "-c",
+                                "safe.directory=*",
+                                "--no-pager",
+                                "diff",
+                                "--stat",
+                                "HEAD~1..HEAD",
+                            ],
+                        )
+                    })
+                    .unwrap_or_default();
+                    if br.trim().is_empty() {
+                        return Ok(ShellAction::Continue("No branch diff.\n".to_owned()));
+                    }
+                    return Ok(ShellAction::Continue(format!("{}\n", br.trim_end())));
+                }
+                if !raw_args.is_empty() {
+                    return Err(Error::type_error(
+                        "Use /diff [--stat|--patch|--staged|--branch].",
+                    ));
+                }
                 let raw = run_banner_git(
                     &wt,
                     &[
@@ -4634,7 +7585,8 @@ impl ShellSession {
             }
             "worktrees" => {
                 if !raw_args.is_empty() {
-                    return Err(Error::type_error("Use /worktrees."));
+                    let out = self.handle_worktrees_subcommand(raw_args)?;
+                    return Ok(ShellAction::Continue(out));
                 }
                 let root = self.current_root();
                 let raw = run_banner_git(&root, &["worktree", "list", "--porcelain", "-z"])
@@ -4895,8 +7847,19 @@ impl ShellSession {
                 let arg = raw_args.trim();
                 if arg.is_empty() {
                     return Err(Error::type_error(
-                        "Use /steer TEXT, /steer list, or /steer clear.",
+                        "Use /steer TEXT, /steer list, /steer pop, or /steer clear.",
                     ));
+                }
+                if arg == "pop" {
+                    let popped = match self.steering_inbox.lock() {
+                        Ok(mut guard) => guard.pop_back(),
+                        Err(poisoned) => poisoned.into_inner().pop_back(),
+                    };
+                    let _ = self.save_steering();
+                    return Ok(ShellAction::Continue(match popped {
+                        Some(note) => format!("Removed last pending steering note: {note}\n"),
+                        None => "No pending steering notes to pop.\n".to_owned(),
+                    }));
                 }
                 if arg == "list" {
                     let notes = match self.steering_inbox.lock() {
@@ -4928,6 +7891,7 @@ impl ShellSession {
                             n
                         }
                     };
+                    let _ = self.save_steering();
                     return Ok(ShellAction::Continue(format!(
                         "Cleared {cleared} pending steering note(s).\n"
                     )));
@@ -4948,10 +7912,151 @@ impl ShellSession {
                         guard.len()
                     }
                 };
+                let _ = self.save_steering();
                 let preview: String = arg.chars().take(120).collect();
                 Ok(ShellAction::Continue(format!(
                     "Queued steering note #{count} (applies on next coder turn; Allowed Files and TASK.md remain unchanged): {preview}\n"
                 )))
+            }
+            "decompose" => {
+                let arg = raw_args.trim();
+                if arg.is_empty() {
+                    return Err(Error::type_error(
+                        "Use /decompose <EPIC_PATH> or /decompose --llm <EPIC_ASK>.",
+                    ));
+                }
+                let root = self.current_root();
+                let plan = if let Some(ask_txt) = arg.strip_prefix("--llm").map(str::trim) {
+                    if ask_txt.is_empty() {
+                        return Err(Error::type_error("Use /decompose --llm <EPIC_ASK>."));
+                    }
+                    let (healthy, _) = crate::dispatch::probe_live_fleet(
+                        &root,
+                        &self.installation,
+                        &self.environment,
+                    )
+                    .await?;
+                    let chosen = crate::dispatch::select_profiles_for_task(&healthy, 4, 6)
+                        .into_iter()
+                        .next()
+                        .ok_or_else(|| {
+                            Error::new(
+                                "FleetUnavailable",
+                                "No healthy LLM endpoint available for /decompose --llm",
+                            )
+                        })?;
+                    let api_key = chosen
+                        .api_key_env
+                        .as_deref()
+                        .and_then(|k| {
+                            config::environment_value(&self.environment, k)
+                                .ok()
+                                .flatten()
+                                .and_then(|t| t.to_utf8().ok())
+                        })
+                        .filter(|v| !v.trim().is_empty());
+                    crate::board::decompose_epic_with_llm(
+                        ask_txt,
+                        &root,
+                        &chosen.base_url,
+                        &chosen.model,
+                        api_key.as_deref(),
+                        None,
+                        None,
+                    )
+                    .await?
+                } else {
+                    let resolved = crate::attachments::resolve_attachment_candidate(
+                        arg,
+                        &self.cwd,
+                        &self.environment,
+                    )
+                    .unwrap_or_else(|| self.cwd.join(arg));
+                    crate::board::load_plan_file(&resolved)?
+                };
+                let storage = self.session_storage_root();
+                let _ = files::create_private_directories(&storage);
+                let plan_dest = storage.join("last-plan.json");
+                let plan_val = plan.to_value()?;
+                let _ = files::atomic_write_file(
+                    &plan_dest,
+                    &Text::from(format!("{}\n", plan_val.pretty()).as_str()),
+                );
+                self.record_event(format!("decompose ({} tasks)", plan.tasks.len()));
+                let summary = crate::board::format_plan_summary(&plan)?;
+                Ok(ShellAction::Continue(format!(
+                    "{summary}\nSaved DAG plan to {}\nRun /dispatch --dry-run or /dispatch --max-parallel 4 to execute.\n",
+                    plan_dest.display()
+                )))
+            }
+            "dispatch" => {
+                let root = self.current_root();
+                let mut opts = crate::dispatch::DispatchOptions {
+                    no_fetch: true,
+                    ..crate::dispatch::DispatchOptions::default()
+                };
+                let tokens: Vec<&str> = raw_args.split_whitespace().collect();
+                let mut i = 0_usize;
+                while i < tokens.len() {
+                    match tokens[i] {
+                        "--plan" => {
+                            let Some(p) = tokens.get(i + 1) else {
+                                return Err(Error::type_error("Use /dispatch --plan PATH"));
+                            };
+                            opts.plan_path = Some(PathBuf::from(p));
+                            i += 2;
+                        }
+                        "--max-parallel" => {
+                            let Some(v) = tokens.get(i + 1) else {
+                                return Err(Error::type_error("Use --max-parallel N"));
+                            };
+                            opts.max_parallel = v.parse::<usize>().map_err(|_| {
+                                Error::type_error("--max-parallel must be an integer 1..=16")
+                            })?;
+                            i += 2;
+                        }
+                        "--max-retries" => {
+                            let Some(v) = tokens.get(i + 1) else {
+                                return Err(Error::type_error("Use --max-retries N"));
+                            };
+                            opts.max_retries = v.parse::<usize>().map_err(|_| {
+                                Error::type_error("--max-retries must be an integer 0..=3")
+                            })?;
+                            i += 2;
+                        }
+                        "--dry-run" => {
+                            opts.dry_run = true;
+                            i += 1;
+                        }
+                        "--integrate-origin" => {
+                            opts.integrate_origin = true;
+                            i += 1;
+                        }
+                        other => {
+                            return Err(Error::type_error(format!(
+                                "Unsupported /dispatch flag '{other}'."
+                            )));
+                        }
+                    }
+                }
+                let plan_path = opts
+                    .plan_path
+                    .clone()
+                    .unwrap_or_else(|| self.session_storage_root().join("last-plan.json"));
+                let plan = crate::board::load_plan_file(&plan_path)?;
+                let report = crate::dispatch::run_dispatch(
+                    &root,
+                    &self.installation,
+                    &self.environment,
+                    &plan,
+                    &opts,
+                )
+                .await?;
+                self.record_event(format!(
+                    "dispatch ({}/{} verified)",
+                    report.verified, report.total
+                ));
+                Ok(ShellAction::Continue(report.format_text()))
             }
             "checkpoints" | "rewind" => {
                 let Some(wt) = &self.last_worktree else {
@@ -5207,18 +8312,132 @@ impl ShellSession {
             }
             "run" | "review" | "retry" => {
                 if command == "retry" {
-                    if !raw_args.is_empty() {
-                        return Err(Error::type_error("Use /retry."));
+                    let mut rest = raw_args.trim();
+                    let mut incident_id: Option<usize> = None;
+                    let mut model_override: Option<String> = None;
+                    let mut hint_override: Option<String> = None;
+                    while !rest.is_empty() {
+                        if let Some(after) = rest.strip_prefix("--model ") {
+                            let mut sp = after.trim_start().splitn(2, char::is_whitespace);
+                            let val = sp.next().unwrap_or("").trim();
+                            if val.is_empty() {
+                                return Err(Error::type_error(
+                                    "Use /retry [#N] [--model MODEL_OR_PROFILE] [--with HINT].",
+                                ));
+                            }
+                            model_override = Some(val.to_owned());
+                            rest = sp.next().unwrap_or("").trim();
+                            continue;
+                        }
+                        if let Some(after) = rest.strip_prefix("--with ") {
+                            let hint_val = after.trim().trim_matches('"').trim_matches('\'');
+                            if hint_val.is_empty() {
+                                return Err(Error::type_error(
+                                    "Use /retry [--model M] --with \"<HINT>\".",
+                                ));
+                            }
+                            hint_override = Some(hint_val.to_owned());
+                            break;
+                        }
+                        let mut sp = rest.splitn(2, char::is_whitespace);
+                        let tok = sp.next().unwrap_or("").trim();
+                        if let Ok(id) = tok.trim_start_matches('#').parse::<usize>()
+                            && incident_id.is_none()
+                        {
+                            incident_id = Some(id);
+                            rest = sp.next().unwrap_or("").trim();
+                            continue;
+                        }
+                        return Err(Error::type_error(
+                            "Use /retry [#N] [--model MODEL_OR_PROFILE] [--with \"<HINT>\"].",
+                        ));
                     }
-                    if self.last_ask_file.is_some() {
-                        let out = self.execute_local_ask_delivery().await?;
-                        return Ok(ShellAction::Continue(out));
+                    let target_prompt = if let Some(inc_id) = incident_id {
+                        let inc = self
+                            .incidents
+                            .iter_mut()
+                            .find(|i| i.id == inc_id)
+                            .ok_or_else(|| {
+                                Error::new("Error", format!("Incident #{inc_id} not found."))
+                            })?;
+                        inc.retried = true;
+                        Some(inc.prompt.clone())
+                    } else if let Some(failed) = self.last_failed_prompt.clone() {
+                        if let Some(last_inc) = self.incidents.last_mut() {
+                            last_inc.retried = true;
+                        }
+                        self.last_failed_prompt = None;
+                        Some(failed)
+                    } else {
+                        None
+                    };
+                    let prev_cfg = self.config.clone();
+                    let prev_prof = self.fleet_profile_id.clone();
+                    let mut switched_note = String::new();
+                    if let Some(ref target_m) = model_override {
+                        let root = self.current_root();
+                        let loaded = crate::fleet::load_with_env(
+                            &root,
+                            Some(&self.installation),
+                            Some(&self.environment),
+                        )
+                        .ok();
+                        if let Some(ref fl) = loaded
+                            && let Ok(prof) =
+                                crate::fleet::get_profile(fl, &Value::string(target_m))
+                            && let Ok(next_cfg) =
+                                crate::fleet::with_profile(&self.config, prof.as_value())
+                        {
+                            self.config = next_cfg;
+                            self.fleet_profile_id = Some(target_m.clone());
+                            self.sync_model_display();
+                            switched_note = format!("[Retry profile override: {target_m}]\n");
+                        } else {
+                            let mut llm = self
+                                .config
+                                .get("llm")
+                                .cloned()
+                                .unwrap_or_else(|| Value::object(Vec::new()));
+                            let _ = domain::put(&mut llm, "model", Value::string(target_m));
+                            let _ = domain::put(&mut self.config, "llm", llm);
+                            self.sync_model_display();
+                            switched_note = format!("[Retry model override: {target_m}]\n");
+                        }
                     }
-                    if let Some(ask_text) = self.last_ask_text.clone() {
-                        let out = self.run_ask_text(&ask_text).await?;
-                        return Ok(ShellAction::Continue(out));
+                    let res = if let Some(mut prompt) = target_prompt {
+                        if let Some(ref hint) = hint_override
+                            && !prompt.trim_start().starts_with('/')
+                            && !prompt.trim_start().starts_with('!')
+                        {
+                            prompt = format!("{prompt}\n\nAdditional recovery guidance: {hint}");
+                        }
+                        Box::pin(self.dispatch_line(&prompt)).await
+                    } else if self.last_ask_file.is_some() {
+                        self.execute_local_ask_delivery()
+                            .await
+                            .map(ShellAction::Continue)
+                    } else if let Some(mut ask_text) = self.last_ask_text.clone() {
+                        if let Some(ref hint) = hint_override {
+                            ask_text =
+                                format!("{ask_text}\n\nAdditional recovery guidance: {hint}");
+                        }
+                        self.run_ask_text(&ask_text)
+                            .await
+                            .map(ShellAction::Continue)
+                    } else {
+                        Err(Error::new("Error", "No previous command to retry."))
+                    };
+                    if model_override.is_some() {
+                        self.config = prev_cfg;
+                        self.fleet_profile_id = prev_prof;
+                        self.sync_model_display();
                     }
-                    return Err(Error::new("Error", "No previous command to retry."));
+                    return match res? {
+                        ShellAction::Continue(out) => {
+                            Ok(ShellAction::Continue(format!("{switched_note}{out}")))
+                        }
+                        other => Ok(other),
+                    };
                 }
                 if command == "review" {
                     let out = self.handle_review_command(raw_args)?;
@@ -5253,7 +8472,20 @@ impl ShellSession {
                 let out = self.handle_permissions_command(raw_args)?;
                 Ok(ShellAction::Continue(out))
             }
-            _ => Err(Error::new("Error", unknown.trim())),
+            _ => {
+                let suggestions = suggest_commands(&input_cmd);
+                let msg = if suggestions.is_empty() {
+                    format!(
+                        "Unknown command '/{input_cmd}'. Type / for the command palette or /help for all commands."
+                    )
+                } else {
+                    format!(
+                        "Unknown command '/{input_cmd}'. Did you mean {}? (Type / or /help for all commands.)",
+                        suggestions.join(", ")
+                    )
+                };
+                Err(Error::new("Error", msg))
+            }
         }
     }
 
@@ -5263,6 +8495,4170 @@ impl ShellSession {
             .flatten()
             .unwrap_or_else(|| self.current_root())
             .join(".roster")
+    }
+
+    fn load_session_turns_from_root(root: &Path) -> Vec<ConversationTurn> {
+        let path = root.join(".roster").join("session-turns.jsonl");
+        let Ok(raw) = fs::read_to_string(&path) else {
+            return Vec::new();
+        };
+        let mut turns = Vec::new();
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(val) = crate::json::parse(&Text::from(trimmed)) else {
+                continue;
+            };
+            let user = val
+                .get("user")
+                .and_then(Value::as_string)
+                .and_then(|t| t.to_utf8().ok())
+                .unwrap_or_default();
+            let assistant = val
+                .get("assistant")
+                .and_then(Value::as_string)
+                .and_then(|t| t.to_utf8().ok())
+                .unwrap_or_default();
+            if user.is_empty() {
+                continue;
+            }
+            let tool_summary = val
+                .get("tool_summary")
+                .and_then(Value::as_string)
+                .and_then(|t| t.to_utf8().ok())
+                .unwrap_or_default();
+            let target_repo = val
+                .get("target_repo")
+                .and_then(Value::as_string)
+                .and_then(|t| t.to_utf8().ok())
+                .filter(|s| !s.is_empty());
+            turns.push(ConversationTurn {
+                user,
+                tool_summary,
+                assistant,
+                target_repo,
+            });
+        }
+        if turns.len() > 8 {
+            let drain = turns.len() - 8;
+            turns.drain(0..drain);
+        }
+        turns
+    }
+
+    fn persist_session_turns(&self) {
+        let dir = self.session_storage_root();
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("session-turns.jsonl");
+        let mut out = String::new();
+        let start = self.conversation_turns.len().saturating_sub(12);
+        for turn in &self.conversation_turns[start..] {
+            let safe_u = self
+                .redact_text(&turn.user)
+                .unwrap_or_else(|_| turn.user.clone());
+            let safe_a = self
+                .redact_text(&turn.assistant)
+                .unwrap_or_else(|_| turn.assistant.clone());
+            let rec = Value::object(vec![
+                ("user", Value::string(&safe_u)),
+                ("tool_summary", Value::string(&turn.tool_summary)),
+                ("assistant", Value::string(&safe_a)),
+                (
+                    "target_repo",
+                    turn.target_repo
+                        .as_deref()
+                        .map(Value::string)
+                        .unwrap_or(Value::Null),
+                ),
+            ]);
+            out.push_str(&rec.json());
+            out.push('\n');
+        }
+        let _ = fs::write(&path, out.as_bytes());
+    }
+
+    fn record_conversation_turn(&mut self, turn: ConversationTurn) {
+        self.conversation_turns.push(turn);
+        if self.conversation_turns.len() > 12 {
+            let drain = self.conversation_turns.len() - 12;
+            self.conversation_turns.drain(0..drain);
+        }
+        self.persist_session_turns();
+    }
+
+    fn recent_prompt_history_block(&self, current_text: &str) -> String {
+        let cur = current_text.trim();
+        let mut recent: Vec<String> = self
+            .history
+            .lines()
+            .iter()
+            .rev()
+            .map(|l| l.trim())
+            .filter(|l| {
+                !l.is_empty()
+                    && !l.starts_with('/')
+                    && !l.starts_with('!')
+                    && *l != "!!"
+                    && *l != cur
+            })
+            .take(8)
+            .map(str::to_owned)
+            .collect();
+        recent.reverse();
+        if recent.is_empty() {
+            return String::new();
+        }
+        let mut block = String::from(
+            "\nRecent User Asks from Persistent Session History (oldest to newest; use these if the user references 'last ask', 'last two asks', or 'previous ask'):\n",
+        );
+        for (i, line) in recent.iter().enumerate() {
+            block.push_str(&format!("{}. {line}\n", i + 1));
+        }
+        block
+    }
+
+    fn load_queue_from_root(root: &Path) -> Vec<String> {
+        let path = root.join(".roster").join("queue.json");
+        let Ok(raw) = fs::read_to_string(&path) else {
+            return Vec::new();
+        };
+        let Ok(val) = crate::json::parse(&Text::from(raw.as_str())) else {
+            return Vec::new();
+        };
+        let Some(items) = domain::items(&val) else {
+            return Vec::new();
+        };
+        items
+            .iter()
+            .filter_map(|v| v.as_string().and_then(|t| t.to_utf8().ok()))
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty() && s.len() <= 4096)
+            .take(16)
+            .collect()
+    }
+
+    fn save_queue(&self) -> Result<(), Error> {
+        let dir = self.session_storage_root();
+        let _ = files::create_private_directories(&dir);
+        let path = dir.join("queue.json");
+        let arr = Value::Array(self.ask_queue.iter().map(|a| Value::string(a)).collect());
+        let _ =
+            files::atomic_write_file(&path, &Text::from(format!("{}\n", arr.pretty()).as_str()))?;
+        Ok(())
+    }
+
+    fn load_schedules_from_root(root: &Path) -> Vec<ScheduledJob> {
+        let path = root.join(".roster").join("schedules.json");
+        let Ok(raw) = fs::read_to_string(&path) else {
+            return Vec::new();
+        };
+        let Ok(parsed) = crate::json::parse(&Text::from(raw.as_str())) else {
+            return Vec::new();
+        };
+        let Some(items) = domain::items(&parsed) else {
+            return Vec::new();
+        };
+        let mut jobs = Vec::new();
+        for (idx, item) in items.iter().take(16).enumerate() {
+            let interval = item
+                .get("interval")
+                .and_then(Value::as_string)
+                .and_then(|t| t.to_utf8().ok())
+                .unwrap_or_default();
+            let ask = item
+                .get("ask")
+                .and_then(Value::as_string)
+                .and_then(|t| t.to_utf8().ok())
+                .unwrap_or_default();
+            let enabled = item.get("enabled").is_none_or(domain::truthy);
+            let last_run_epoch = domain::safe_integer(item.get("last_run_epoch"));
+            if !interval.is_empty() && !ask.is_empty() {
+                jobs.push(ScheduledJob {
+                    id: idx + 1,
+                    interval,
+                    ask,
+                    enabled,
+                    last_run_epoch,
+                });
+            }
+        }
+        jobs
+    }
+
+    fn save_schedules(&self) -> Result<(), Error> {
+        let dir = self.session_storage_root();
+        let _ = files::create_private_directories(&dir);
+        let path = dir.join("schedules.json");
+        let arr = Value::Array(
+            self.schedules
+                .iter()
+                .enumerate()
+                .map(|(idx, job)| {
+                    Value::object(vec![
+                        ("id", Value::Number((idx + 1) as f64)),
+                        ("interval", Value::string(&job.interval)),
+                        ("ask", Value::string(&job.ask)),
+                        ("enabled", Value::Boolean(job.enabled)),
+                        (
+                            "last_run_epoch",
+                            job.last_run_epoch
+                                .map_or(Value::Null, |ts| Value::Number(ts as f64)),
+                        ),
+                    ])
+                })
+                .collect(),
+        );
+        let _ =
+            files::atomic_write_file(&path, &Text::from(format!("{}\n", arr.pretty()).as_str()))?;
+        Ok(())
+    }
+
+    fn load_steering_from_root(root: &Path) -> crate::seats::coder::SteeringInbox {
+        let inbox = crate::seats::coder::new_steering_inbox();
+        let path = root.join(".roster").join("steer.json");
+        let Ok(raw) = fs::read_to_string(&path) else {
+            return inbox;
+        };
+        let Ok(val) = crate::json::parse(&Text::from(raw.as_str())) else {
+            return inbox;
+        };
+        let Some(items) = domain::items(&val) else {
+            return inbox;
+        };
+        let mut guard = match inbox.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        for item in items.iter().take(32) {
+            if let Some(s) = item.as_string().and_then(|t| t.to_utf8().ok()) {
+                let trimmed = s.trim();
+                if !trimmed.is_empty() && trimmed.len() <= 2048 {
+                    guard.push_back(trimmed.to_owned());
+                }
+            }
+        }
+        drop(guard);
+        inbox
+    }
+
+    fn save_steering(&self) -> Result<(), Error> {
+        let dir = self.session_storage_root();
+        let _ = files::create_private_directories(&dir);
+        let path = dir.join("steer.json");
+        let notes: Vec<Value> = match self.steering_inbox.lock() {
+            Ok(guard) => guard.iter().map(|s| Value::string(s)).collect(),
+            Err(poisoned) => poisoned
+                .into_inner()
+                .iter()
+                .map(|s| Value::string(s))
+                .collect(),
+        };
+        let arr = Value::Array(notes);
+        let _ =
+            files::atomic_write_file(&path, &Text::from(format!("{}\n", arr.pretty()).as_str()))?;
+        Ok(())
+    }
+
+    pub fn queue_json(&self) -> String {
+        let obj = Value::object(vec![
+            ("paused", Value::Boolean(self.queue_paused)),
+            ("count", Value::Number(self.ask_queue.len() as f64)),
+            (
+                "items",
+                Value::Array(self.ask_queue.iter().map(|a| Value::string(a)).collect()),
+            ),
+        ]);
+        format!("{}\n", obj.pretty())
+    }
+
+    pub fn pop_next_queued_ask(&mut self) -> Option<String> {
+        if self.ask_queue.is_empty() {
+            return None;
+        }
+        let next = self.ask_queue.remove(0);
+        let _ = self.save_queue();
+        Some(next)
+    }
+
+    pub fn schedules_json(&self) -> String {
+        let now_epoch = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let jobs = self
+            .schedules
+            .iter()
+            .enumerate()
+            .map(|(idx, job)| {
+                Value::object(vec![
+                    ("id", Value::Number((idx + 1) as f64)),
+                    ("interval", Value::string(&job.interval)),
+                    ("ask", Value::string(&job.ask)),
+                    ("enabled", Value::Boolean(job.enabled)),
+                    ("eta", Value::string(&format_schedule_eta(job, now_epoch))),
+                    (
+                        "last_run_epoch",
+                        job.last_run_epoch
+                            .map_or(Value::Null, |ts| Value::Number(ts as f64)),
+                    ),
+                ])
+            })
+            .collect();
+        let obj = Value::object(vec![
+            ("count", Value::Number(self.schedules.len() as f64)),
+            ("jobs", Value::Array(jobs)),
+        ]);
+        format!("{}\n", obj.pretty())
+    }
+
+    pub fn steer_json(&self) -> String {
+        let notes: Vec<String> = match self.steering_inbox.lock() {
+            Ok(guard) => guard.iter().cloned().collect(),
+            Err(poisoned) => poisoned.into_inner().iter().cloned().collect(),
+        };
+        let obj = Value::object(vec![
+            ("count", Value::Number(notes.len() as f64)),
+            (
+                "notes",
+                Value::Array(notes.iter().map(|s| Value::string(s)).collect()),
+            ),
+        ]);
+        format!("{}\n", obj.pretty())
+    }
+
+    pub fn format_live_watch_snapshot(&self, limit: usize, json: bool) -> Result<String, Error> {
+        let root = self.current_root();
+        let storage = self.session_storage_root();
+        let now_epoch = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let benchmarks = self.load_fleet_benchmarks();
+        let notes: Vec<String> = match self.steering_inbox.lock() {
+            Ok(guard) => guard.iter().cloned().collect(),
+            Err(poisoned) => poisoned.into_inner().iter().cloned().collect(),
+        };
+        let repo_roster = root.join(".roster");
+        let board_path = if repo_roster.join("board-state.json").is_file() {
+            repo_roster.join("board-state.json")
+        } else {
+            storage.join("board-state.json")
+        };
+        let board_val = fs::read_to_string(&board_path)
+            .ok()
+            .and_then(|raw| crate::json::parse(&Text::from(raw.as_str())).ok());
+        let ledger_path = if repo_roster.join("autonomy-ledger.jsonl").is_file() {
+            repo_roster.join("autonomy-ledger.jsonl")
+        } else {
+            storage.join("autonomy-ledger.jsonl")
+        };
+        let ledger_lines: Vec<Value> = fs::read_to_string(&ledger_path)
+            .ok()
+            .map(|raw| {
+                let mut rows: Vec<Value> = raw
+                    .lines()
+                    .filter(|l| !l.trim().is_empty())
+                    .filter_map(|l| crate::json::parse(&Text::from(l)).ok())
+                    .collect();
+                if rows.len() > limit {
+                    rows = rows.split_off(rows.len() - limit);
+                }
+                rows
+            })
+            .unwrap_or_default();
+        let active_sched = self.schedules.iter().filter(|j| j.enabled).count();
+        let due_sched = self
+            .schedules
+            .iter()
+            .filter(|j| j.enabled && format_schedule_eta(j, now_epoch) == "due now")
+            .count();
+
+        if json {
+            let bench_arr: Vec<Value> = benchmarks
+                .values()
+                .map(|b| {
+                    Value::object(vec![
+                        ("profile_id", Value::string(&b.profile_id)),
+                        ("model", Value::string(&b.model)),
+                        ("tok_per_sec", Value::Number(b.tok_per_sec)),
+                        ("latency_ms", Value::Number(b.latency_ms as f64)),
+                        ("status", Value::string(&b.status)),
+                    ])
+                })
+                .collect();
+            let obj = Value::object(vec![
+                ("verbosity", Value::string(self.verbosity.as_str())),
+                ("root", Value::string(&root.display().to_string())),
+                ("timestamp_epoch", Value::Number(now_epoch as f64)),
+                ("queued_asks", Value::Number(self.ask_queue.len() as f64)),
+                ("pending_steer", Value::Number(notes.len() as f64)),
+                ("schedules_active", Value::Number(active_sched as f64)),
+                ("schedules_due", Value::Number(due_sched as f64)),
+                ("benchmarks", Value::Array(bench_arr)),
+                ("board_state", board_val.unwrap_or(Value::Null)),
+                ("autonomy_ledger", Value::Array(ledger_lines)),
+            ]);
+            return Ok(format!("{}\n", obj.pretty()));
+        }
+
+        if self.verbosity == Verbosity::Quiet {
+            return Ok(format!(
+                "watch[quiet] queue={} steer={} schedules={}/{} (due={}) ledger_cycles={} benchmarks={}\n",
+                self.ask_queue.len(),
+                notes.len(),
+                active_sched,
+                self.schedules.len(),
+                due_sched,
+                ledger_lines.len(),
+                benchmarks.len()
+            ));
+        }
+
+        let mut out = format!(
+            "=== Roster Live Orchestration Watch [verbosity={}] ===\n",
+            self.verbosity.as_str()
+        );
+        out.push_str(&format!(
+            "Repo: {} | Queue: {} ask(s) | Steer: {} note(s) | Schedules: {}/{} active ({} due)\n",
+            root.display(),
+            self.ask_queue.len(),
+            notes.len(),
+            active_sched,
+            self.schedules.len(),
+            due_sched
+        ));
+        if !benchmarks.is_empty() {
+            out.push_str("\nBenchmarked 1-to-N Fleet Telemetry (.roster/fleet-benchmarks.json):\n");
+            for b in benchmarks.values() {
+                out.push_str(&format!(
+                    "  - {:<18} {:<36} {:>5.1} tok/s  {:>4}ms  [{}]\n",
+                    b.profile_id, b.model, b.tok_per_sec, b.latency_ms, b.status
+                ));
+            }
+        }
+        if !self.ask_queue.is_empty() {
+            out.push_str("\nQueued Asks (.roster/queue.json):\n");
+            for (idx, ask) in self.ask_queue.iter().take(limit).enumerate() {
+                let preview: String = ask.chars().take(96).collect();
+                out.push_str(&format!("  {}. {preview}\n", idx + 1));
+            }
+        }
+        if !self.schedules.is_empty() {
+            out.push_str("\nCron / Autonomy Schedules (.roster/schedules.json):\n");
+            for (idx, job) in self.schedules.iter().take(limit).enumerate() {
+                let state = if job.enabled { "active" } else { "paused" };
+                let eta = format_schedule_eta(job, now_epoch);
+                out.push_str(&format!(
+                    "  {}. [{state} | {} | {eta}] {}\n",
+                    idx + 1,
+                    job.interval,
+                    job.ask
+                ));
+            }
+        }
+        if matches!(self.verbosity, Verbosity::Verbose | Verbosity::Trace) && !notes.is_empty() {
+            out.push_str("\nPending Steering Notes (.roster/steer.json):\n");
+            for (idx, note) in notes.iter().take(limit).enumerate() {
+                out.push_str(&format!("  {}. {note}\n", idx + 1));
+            }
+        }
+        if let Some(ref bval) = board_val {
+            out.push_str("\nBoard State (.roster/board-state.json):\n");
+            if let Some(tasks) = bval.get("tasks").and_then(domain::items) {
+                for task in tasks.iter().take(limit) {
+                    let tid = task
+                        .get("id")
+                        .and_then(Value::as_string)
+                        .and_then(|t| t.to_utf8().ok())
+                        .unwrap_or_default();
+                    let col = task
+                        .get("column")
+                        .and_then(Value::as_string)
+                        .and_then(|t| t.to_utf8().ok())
+                        .unwrap_or_default();
+                    let prof = task
+                        .get("profile_id")
+                        .and_then(Value::as_string)
+                        .and_then(|t| t.to_utf8().ok())
+                        .unwrap_or_default();
+                    out.push_str(&format!(
+                        "  - {:<16} column={:<11} profile={prof}\n",
+                        tid, col
+                    ));
+                }
+            }
+        }
+        if !ledger_lines.is_empty() {
+            out.push_str("\nRecent Autonomy Ledger Cycles (.roster/autonomy-ledger.jsonl):\n");
+            for row in &ledger_lines {
+                let mode = row
+                    .get("mode")
+                    .and_then(Value::as_string)
+                    .and_then(|t| t.to_utf8().ok())
+                    .unwrap_or_else(|| "cycle".to_owned());
+                let verified = domain::safe_integer(row.get("verified")).unwrap_or(0);
+                let total = domain::safe_integer(row.get("total")).unwrap_or(0);
+                let speedup = row.get("speedup").and_then(Value::as_number).unwrap_or(1.0);
+                out.push_str(&format!(
+                    "  - mode={mode:<12} verified={verified}/{total} speedup={speedup:.2}x\n"
+                ));
+                if self.verbosity == Verbosity::Trace {
+                    out.push_str(&format!("    raw={}\n", row.json()));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn enqueue_due_scheduled_jobs(&mut self, now_epoch: u64) -> Vec<String> {
+        let mut enqueued = Vec::new();
+        for job in &mut self.schedules {
+            if !job.enabled || self.ask_queue.len() >= 16 {
+                continue;
+            }
+            let due = match job.last_run_epoch {
+                None => true,
+                Some(last) => {
+                    now_epoch.saturating_sub(last) >= schedule_interval_seconds(&job.interval)
+                }
+            };
+            if due {
+                job.last_run_epoch = Some(now_epoch);
+                self.ask_queue.push(job.ask.clone());
+                enqueued.push(format!("#{} ({}): {}", job.id, job.interval, job.ask));
+            }
+        }
+        if !enqueued.is_empty() {
+            let _ = self.save_schedules();
+            let _ = self.save_queue();
+        }
+        enqueued
+    }
+
+    pub fn handle_autonomy_command(&mut self, raw_args: &str) -> Result<String, Error> {
+        let arg = raw_args.trim().to_ascii_lowercase();
+        match arg.as_str() {
+            "" | "status" => {
+                let active = self.schedules.iter().filter(|j| j.enabled).count();
+                let mode = if self.autonomy_enabled { "on" } else { "off" };
+                Ok(format!(
+                    "Continuous autonomy: {mode} | Active schedules: {active}/{} | Queued Asks: {}\nUse /autonomy on|off|tick.\n",
+                    self.schedules.len(),
+                    self.ask_queue.len()
+                ))
+            }
+            "on" => {
+                self.autonomy_enabled = true;
+                Ok("Continuous autonomy enabled (due scheduled jobs enqueue automatically between idle turns).\n".to_owned())
+            }
+            "off" => {
+                self.autonomy_enabled = false;
+                Ok("Continuous autonomy paused.\n".to_owned())
+            }
+            "tick" => {
+                let now_epoch = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs());
+                let fired = self.enqueue_due_scheduled_jobs(now_epoch);
+                if fired.is_empty() {
+                    Ok("Autonomy tick: no scheduled jobs due.\n".to_owned())
+                } else {
+                    Ok(format!(
+                        "Autonomy tick enqueued {} due job(s) into Ask queue:\n  - {}\n",
+                        fired.len(),
+                        fired.join("\n  - ")
+                    ))
+                }
+            }
+            _ => Err(Error::type_error("Use /autonomy [on|off|status|tick].")),
+        }
+    }
+
+    pub fn handle_schedule_command(&mut self, raw_args: &str) -> Result<String, Error> {
+        let trimmed = raw_args.trim();
+        if trimmed.is_empty() || trimmed == "list" {
+            if self.schedules.is_empty() {
+                return Ok(
+                    "No scheduled autonomy jobs. Use /schedule add <hourly|daily|weekdays|weekly|cron> <ASK>.\n"
+                        .to_owned(),
+                );
+            }
+            let now_epoch = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            let mut out = String::from("Scheduled Autonomy Jobs (.roster/schedules.json):\n");
+            for (idx, job) in self.schedules.iter().enumerate() {
+                let state = if job.enabled { "active" } else { "paused" };
+                let eta = format_schedule_eta(job, now_epoch);
+                out.push_str(&format!(
+                    "{}. [{} · next: {}] ({}) {}\n",
+                    idx + 1,
+                    state,
+                    eta,
+                    job.interval,
+                    job.ask
+                ));
+            }
+            return Ok(out);
+        }
+        if trimmed == "clear" {
+            let n = self.schedules.len();
+            self.schedules.clear();
+            let _ = self.save_schedules();
+            return Ok(format!("Cleared {n} scheduled job(s).\n"));
+        }
+        if let Some(rest) = trimmed.strip_prefix("add ").map(str::trim) {
+            if self.schedules.len() >= 16 {
+                return Err(Error::type_error(
+                    "Schedule limit reached (16). Use /schedule drop N or /schedule clear.",
+                ));
+            }
+            let (interval, ask) = if let Some((first, tail)) = rest.split_once(char::is_whitespace)
+                && let Some(valid) = validate_schedule_interval(first)
+            {
+                (valid, tail.trim().to_owned())
+            } else {
+                let tokens: Vec<&str> = rest.split_whitespace().collect();
+                if tokens.len() >= 6 {
+                    let cron_cand = tokens[..5].join(" ");
+                    if let Some(valid) = validate_schedule_interval(&cron_cand) {
+                        (valid, tokens[5..].join(" "))
+                    } else {
+                        return Err(Error::type_error(
+                            "Use /schedule add <hourly|daily|weekdays|weekly|5-field-cron> <ASK>.",
+                        ));
+                    }
+                } else {
+                    return Err(Error::type_error(
+                        "Use /schedule add <hourly|daily|weekdays|weekly|5-field-cron> <ASK>.",
+                    ));
+                }
+            };
+            if ask.is_empty() || ask.len() > 2048 || self.redact_text(&ask)? != ask {
+                return Err(Error::type_error(
+                    "Scheduled Ask must be nonempty, <=2048 chars, and contain no secrets.",
+                ));
+            }
+            let id = self.schedules.len() + 1;
+            self.schedules.push(ScheduledJob {
+                id,
+                interval: interval.clone(),
+                ask: ask.clone(),
+                enabled: true,
+                last_run_epoch: None,
+            });
+            let _ = self.save_schedules();
+            return Ok(format!(
+                "Scheduled job #{id} [active] ({interval}): {ask}\n"
+            ));
+        }
+        if let Some(num_str) = trimmed.strip_prefix("pause ").map(str::trim) {
+            if let Ok(idx) = num_str.parse::<usize>()
+                && idx >= 1
+                && idx <= self.schedules.len()
+            {
+                self.schedules[idx - 1].enabled = false;
+                let _ = self.save_schedules();
+                return Ok(format!("Paused scheduled job #{idx}.\n"));
+            }
+            return Err(Error::type_error(
+                "Use /schedule pause N with a valid job number.",
+            ));
+        }
+        if let Some(num_str) = trimmed.strip_prefix("resume ").map(str::trim) {
+            if let Ok(idx) = num_str.parse::<usize>()
+                && idx >= 1
+                && idx <= self.schedules.len()
+            {
+                self.schedules[idx - 1].enabled = true;
+                let _ = self.save_schedules();
+                return Ok(format!("Resumed scheduled job #{idx}.\n"));
+            }
+            return Err(Error::type_error(
+                "Use /schedule resume N with a valid job number.",
+            ));
+        }
+        if let Some(num_str) = trimmed.strip_prefix("drop ").map(str::trim) {
+            if let Ok(idx) = num_str.parse::<usize>()
+                && idx >= 1
+                && idx <= self.schedules.len()
+            {
+                let removed = self.schedules.remove(idx - 1);
+                let _ = self.save_schedules();
+                return Ok(format!("Dropped scheduled job #{idx}: {}\n", removed.ask));
+            }
+            return Err(Error::type_error(
+                "Use /schedule drop N with a valid job number.",
+            ));
+        }
+        if let Some(num_str) = trimmed.strip_prefix("run ").map(str::trim) {
+            if let Ok(idx) = num_str.parse::<usize>()
+                && idx >= 1
+                && idx <= self.schedules.len()
+            {
+                if self.ask_queue.len() >= 16 {
+                    return Err(Error::type_error("Ask queue is full (16)."));
+                }
+                let ask = self.schedules[idx - 1].ask.clone();
+                self.ask_queue.push(ask.clone());
+                let _ = self.save_queue();
+                return Ok(format!(
+                    "Enqueued scheduled job #{idx} into Ask queue (#{}): {ask}\n",
+                    self.ask_queue.len()
+                ));
+            }
+            return Err(Error::type_error(
+                "Use /schedule run N with a valid job number.",
+            ));
+        }
+        Err(Error::type_error(
+            "Use /schedule [list|add <interval> <ASK>|pause N|resume N|run N|drop N|clear].",
+        ))
+    }
+
+    pub async fn probe_endpoint_models(base_url: &str) -> String {
+        let trimmed = base_url.trim().trim_end_matches('/');
+        if trimmed.is_empty() {
+            return "DOWN (no base_url)".to_owned();
+        }
+        let target = format!("{trimmed}/models");
+        let Ok(client) = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(2))
+            .build()
+        else {
+            return "DOWN (client init failed)".to_owned();
+        };
+        let started = std::time::Instant::now();
+        match client.get(&target).send().await {
+            Ok(resp) if resp.status().is_success() => {
+                let ms = started.elapsed().as_millis();
+                let served = resp
+                    .text()
+                    .await
+                    .ok()
+                    .and_then(|body| crate::json::parse(&Text::from(body.as_str())).ok())
+                    .and_then(|v| {
+                        v.get("data")
+                            .or_else(|| v.get("models"))
+                            .and_then(domain::items)
+                            .and_then(|items| items.first())
+                            .and_then(|first| {
+                                first
+                                    .get("id")
+                                    .or_else(|| first.get("name"))
+                                    .or_else(|| first.get("model"))
+                            })
+                            .and_then(Value::as_string)
+                            .and_then(|t| t.to_utf8().ok())
+                    });
+                match served {
+                    Some(m) => format!("UP · {ms}ms · {m}"),
+                    None => format!("UP · {ms}ms"),
+                }
+            }
+            Ok(resp) => {
+                let ms = started.elapsed().as_millis();
+                format!("HTTP {} · {ms}ms", resp.status().as_u16())
+            }
+            Err(_) => "DOWN (unreachable)".to_owned(),
+        }
+    }
+
+    fn handle_bg_command(&mut self, raw_args: &str) -> Result<String, Error> {
+        let mut rest = raw_args.trim();
+        let mut profile_opt: Option<String> = None;
+        let mut model_opt: Option<String> = None;
+        let mut role = "worker".to_owned();
+        let mut after_id: Option<usize> = None;
+        let mut repo_override: Option<PathBuf> = None;
+        loop {
+            if let Some(after) = rest.strip_prefix("--profile ") {
+                let mut sp = after.trim_start().splitn(2, char::is_whitespace);
+                let val = sp.next().unwrap_or("").trim();
+                if val.is_empty() {
+                    return Err(Error::type_error(
+                        "Use /bg [--profile ID] [--model M] [--role ROLE] [--repo PATH] [--after ID] <ASK>.",
+                    ));
+                }
+                profile_opt = Some(val.to_owned());
+                rest = sp.next().unwrap_or("").trim();
+                continue;
+            }
+            if let Some(after) = rest.strip_prefix("--model ") {
+                let mut sp = after.trim_start().splitn(2, char::is_whitespace);
+                let val = sp.next().unwrap_or("").trim();
+                if val.is_empty() {
+                    return Err(Error::type_error("Use --model <MODEL_OR_PROFILE>."));
+                }
+                model_opt = Some(val.to_owned());
+                rest = sp.next().unwrap_or("").trim();
+                continue;
+            }
+            if let Some(after) = rest.strip_prefix("--role ") {
+                let mut sp = after.trim_start().splitn(2, char::is_whitespace);
+                let val = sp.next().unwrap_or("").trim();
+                if val.is_empty() {
+                    return Err(Error::type_error(
+                        "Use /bg [--profile ID] [--role ROLE] [--repo PATH] [--after ID] <ASK>.",
+                    ));
+                }
+                role = val.to_ascii_lowercase();
+                rest = sp.next().unwrap_or("").trim();
+                continue;
+            }
+            if let Some(after) = rest.strip_prefix("--after ") {
+                let mut sp = after.trim_start().splitn(2, char::is_whitespace);
+                let val = sp.next().unwrap_or("").trim();
+                let dep = val.trim_start_matches('#').parse::<usize>().map_err(|_| {
+                    Error::type_error("Use --after <SUBAGENT_ID> with a numeric agent ID.")
+                })?;
+                after_id = Some(dep);
+                rest = sp.next().unwrap_or("").trim();
+                continue;
+            }
+            if let Some(after) = rest.strip_prefix("--repo ") {
+                let mut sp = after.trim_start().splitn(2, char::is_whitespace);
+                let val = sp.next().unwrap_or("").trim();
+                if val.is_empty() {
+                    return Err(Error::type_error("Use --repo <PATH_OR_REPO_NAME>."));
+                }
+                repo_override = Some(self.resolve_target_repo_root(val));
+                rest = sp.next().unwrap_or("").trim();
+                continue;
+            }
+            break;
+        }
+        let prev_cfg = self.config.clone();
+        if let Some(ref m) = model_opt {
+            let mut llm = self
+                .config
+                .get("llm")
+                .cloned()
+                .unwrap_or_else(|| Value::object(Vec::new()));
+            let _ = domain::put(&mut llm, "model", Value::string(m));
+            let _ = domain::put(&mut self.config, "llm", llm);
+        }
+        let res =
+            self.spawn_bg_agent_full(rest, profile_opt.as_deref(), &role, after_id, repo_override);
+        if model_opt.is_some() {
+            self.config = prev_cfg;
+        }
+        res
+    }
+
+    fn spawn_bg_agent_with_options(
+        &mut self,
+        bg_prompt: &str,
+        profile_override: Option<&str>,
+        role: &str,
+    ) -> Result<String, Error> {
+        self.spawn_bg_agent_full(bg_prompt, profile_override, role, None, None)
+    }
+
+    fn spawn_bg_agent_full(
+        &mut self,
+        bg_prompt: &str,
+        profile_override: Option<&str>,
+        role: &str,
+        depends_on: Option<usize>,
+        repo_override: Option<PathBuf>,
+    ) -> Result<String, Error> {
+        let bg_prompt = bg_prompt.trim();
+        if bg_prompt.is_empty() {
+            return Err(Error::type_error(
+                "Use /bg [--profile ID] [--role ROLE] [--repo PATH] [--after ID] <ASK>.",
+            ));
+        }
+        let bg_cwd = repo_override
+            .or_else(|| self.active_repo_root.clone())
+            .unwrap_or_else(|| self.cwd.clone());
+        let bg_install = self.installation.clone();
+        let bg_env = self.environment.clone();
+        let mut bg_cfg = self.config.clone();
+        let mut bg_model = self.active_model_label();
+        let mut bg_fleet = self.fleet_profile_id.clone();
+        if let Some(pid) = profile_override {
+            let root = self.current_root();
+            let loaded = crate::fleet::load_with_env(
+                &root,
+                Some(&self.installation),
+                Some(&self.environment),
+            )?;
+            let prof = crate::fleet::get_profile(&loaded, &Value::string(pid))?;
+            bg_cfg = crate::fleet::with_profile(&bg_cfg, prof.as_value())?;
+            bg_model = clean_display(prof.as_value().get("model"), pid);
+            bg_fleet = Some(clean_display(prof.as_value().get("id"), pid));
+        }
+        let bg_verbosity = self.verbosity;
+        let bg_pins = self.pinned_files.clone();
+        let bg_deny = self.deny_rules.clone();
+        let bg_allow = self.allow_rules.clone();
+        let bg_steering: crate::seats::coder::SteeringInbox =
+            std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
+        let bg_cancel = crate::cancel::CancellationSource::default();
+        let registry = std::sync::Arc::clone(&self.bg_agents);
+        let role_owned = role.to_owned();
+        let initial_status = if depends_on.is_some() {
+            "waiting".to_owned()
+        } else {
+            "running".to_owned()
+        };
+        let agent_id = {
+            let mut guard = match registry.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            let next_id = guard.iter().map(|e| e.id).max().unwrap_or(0) + 1;
+            let dep_note = depends_on
+                .map(|d| format!(" after=#{d}"))
+                .unwrap_or_default();
+            guard.push(BackgroundAgentEntry {
+                id: next_id,
+                prompt: bg_prompt.to_owned(),
+                status: initial_status,
+                role: role_owned.clone(),
+                profile_id: bg_fleet.clone(),
+                model: bg_model.clone(),
+                cwd: bg_cwd.clone(),
+                started_at: std::time::Instant::now(),
+                finished_at: None,
+                output_lines: vec![format!(
+                    "[started] role={role_owned} profile={} model={bg_model}{dep_note} workspace={}",
+                    bg_fleet.as_deref().unwrap_or("default"),
+                    bg_cwd.display()
+                )],
+                tool_calls: 0,
+                steering_inbox: std::sync::Arc::clone(&bg_steering),
+                cancel: bg_cancel.clone(),
+                depends_on,
+            });
+            next_id
+        };
+        ACTIVE_BG_AGENT_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let prompt_owned = bg_prompt.to_owned();
+        let bg_cwd_thread = bg_cwd.clone();
+        let registry_bg = std::sync::Arc::clone(&registry);
+        let bg_steering_task = std::sync::Arc::clone(&bg_steering);
+        let profile_label = bg_fleet.clone().unwrap_or_else(|| "default".to_owned());
+        std::thread::spawn(move || {
+            let mut effective_prompt = prompt_owned;
+            if let Some(dep_id) = depends_on {
+                let mut dep_ok = false;
+                let mut dep_output = String::new();
+                loop {
+                    if bg_cancel.token().reason().ok().flatten().is_some() {
+                        break;
+                    }
+                    let dep_state = {
+                        let guard = match registry_bg.lock() {
+                            Ok(g) => g,
+                            Err(p) => p.into_inner(),
+                        };
+                        guard
+                            .iter()
+                            .find(|e| e.id == dep_id)
+                            .map(|e| (e.status.clone(), e.output_lines.clone()))
+                    };
+                    match dep_state {
+                        Some((st, lines)) if st == "done" => {
+                            dep_ok = true;
+                            let start = lines.len().saturating_sub(30);
+                            dep_output = lines[start..].join("\n");
+                            break;
+                        }
+                        Some((st, _)) if st == "failed" || st == "cancelled" => {
+                            break;
+                        }
+                        None => {
+                            break;
+                        }
+                        _ => {
+                            std::thread::sleep(std::time::Duration::from_millis(80));
+                        }
+                    }
+                }
+                if !dep_ok {
+                    ACTIVE_BG_AGENT_COUNT.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                    let mut guard = match registry_bg.lock() {
+                        Ok(g) => g,
+                        Err(p) => p.into_inner(),
+                    };
+                    if let Some(entry) = guard.iter_mut().find(|e| e.id == agent_id) {
+                        entry.finished_at = Some(std::time::Instant::now());
+                        entry.status = if bg_cancel.token().reason().ok().flatten().is_some() {
+                            "cancelled".to_owned()
+                        } else {
+                            "failed".to_owned()
+                        };
+                        entry.output_lines.push(format!(
+                            "[blocked] Upstream dependency sub-agent #{dep_id} did not succeed."
+                        ));
+                    }
+                    return;
+                }
+                {
+                    let mut guard = match registry_bg.lock() {
+                        Ok(g) => g,
+                        Err(p) => p.into_inner(),
+                    };
+                    if let Some(entry) = guard.iter_mut().find(|e| e.id == agent_id) {
+                        entry.status = "running".to_owned();
+                        entry.output_lines.push(format!(
+                            "[unblocked] Dependency #{dep_id} completed; starting execution."
+                        ));
+                    }
+                }
+                if !effective_prompt.trim_start().starts_with('/')
+                    && !effective_prompt.trim_start().starts_with('!')
+                    && !dep_output.trim().is_empty()
+                {
+                    effective_prompt = format!(
+                        "Upstream sub-agent #{dep_id} output:\n{dep_output}\n\nNext stage task:\n{effective_prompt}"
+                    );
+                }
+            }
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build();
+            let outcome = match rt {
+                Ok(runtime) => runtime.block_on(async move {
+                    match ShellSession::new(&bg_cwd_thread, &bg_install, &bg_env, false) {
+                        Ok(mut child) => {
+                            child.config = bg_cfg;
+                            child.fleet_profile_id = bg_fleet;
+                            child.verbosity = bg_verbosity;
+                            child.live_output = false;
+                            child.color = false;
+                            child.active_repo_root = Some(bg_cwd_thread.clone());
+                            child.pinned_files = bg_pins;
+                            child.deny_rules = bg_deny;
+                            child.allow_rules = bg_allow;
+                            child.steering_inbox = bg_steering_task;
+                            let bg_tok = bg_cancel.token();
+                            let res = tokio::select! {
+                                _ = bg_tok.cancelled() => {
+                                    Err(Error::new("Cancelled", "Background agent cancelled by user."))
+                                }
+                                r = child.dispatch_line(&effective_prompt) => r,
+                            };
+                            (res, child.session_tool_calls)
+                        }
+                        Err(e) => (Err(e), 0),
+                    }
+                }),
+                Err(e) => (
+                    Err(Error::new("Error", format!("Background runtime error: {e}"))),
+                    0,
+                ),
+            };
+            ACTIVE_BG_AGENT_COUNT.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            let mut guard = match registry_bg.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            if let Some(entry) = guard.iter_mut().find(|e| e.id == agent_id) {
+                entry.finished_at = Some(std::time::Instant::now());
+                entry.tool_calls = outcome.1;
+                match outcome.0 {
+                    Ok(ShellAction::Continue(text)) => {
+                        entry.status = "done".to_owned();
+                        for line in text.lines().take(200) {
+                            entry.output_lines.push(line.to_owned());
+                        }
+                    }
+                    Ok(_) => {
+                        entry.status = "done".to_owned();
+                    }
+                    Err(err) => {
+                        entry.status = if err.name == "Cancelled" {
+                            "cancelled".to_owned()
+                        } else {
+                            "failed".to_owned()
+                        };
+                        entry.output_lines.push(format!("[error] {}", err.message));
+                    }
+                }
+            }
+        });
+        let active_total = ACTIVE_BG_AGENT_COUNT.load(std::sync::atomic::Ordering::Relaxed);
+        let dep_banner = depends_on
+            .map(|d| format!(" · waits for #{d}"))
+            .unwrap_or_default();
+        self.record_event(format!(
+            "bg: spawned #{agent_id} [{role_owned}@{profile_label}{dep_banner}] ({active_total} active)"
+        ));
+        Ok(format!(
+            "⚡ Spawned sub-agent #{agent_id} [{role_owned} · {profile_label} · {bg_model}{dep_banner}] ({active_total} running) in {}\n  Prompt: {bg_prompt}\n  Dashboard: /agents top · Tree: /agents tree · Logs: /agents logs {agent_id} · Cancel: /agents kill {agent_id}\n",
+            bg_cwd.display()
+        ))
+    }
+
+    fn handle_fleet_status_command(&self) -> Result<String, Error> {
+        let root = self.current_root();
+        let loaded =
+            crate::fleet::load_with_env(&root, Some(&self.installation), Some(&self.environment))?;
+        if loaded.profiles().is_empty() {
+            return Ok(
+                "No fleet profiles configured. Run /fleet discover to scan endpoints.\n".to_owned(),
+            );
+        }
+        let benchmarks = self.load_fleet_benchmarks();
+        let bg_entries: Vec<BackgroundAgentEntry> = match self.bg_agents.lock() {
+            Ok(g) => g.clone(),
+            Err(p) => p.into_inner().clone(),
+        };
+        let mut total_slots = 0_usize;
+        let mut busy_slots = 0_usize;
+        let mut out = String::from("Fleet GPU & Worker Capacity Status:\n");
+        for (idx, prof) in loaded.profiles().iter().enumerate() {
+            let pv = prof.as_value();
+            let id = clean_display(pv.get("id"), "-");
+            let model = clean_display(pv.get("model"), "-");
+            let hw = clean_display(pv.get("hardware"), "-");
+            let ctx = domain::safe_integer(pv.get("context_max"))
+                .map(format_context_compact)
+                .unwrap_or_else(|| "-".to_owned());
+            let conc = domain::safe_integer(pv.get("concurrency"))
+                .unwrap_or(1)
+                .max(1) as usize;
+            let active_on = bg_entries
+                .iter()
+                .filter(|e| e.status == "running" && e.profile_id.as_deref() == Some(id.as_str()))
+                .count();
+            total_slots += conc;
+            busy_slots += active_on;
+            let bench = benchmarks.get(&id);
+            let tps = bench
+                .filter(|b| b.tok_per_sec > 0.1)
+                .map(|b| format!("{:.1} tok/s", b.tok_per_sec))
+                .unwrap_or_else(|| "unbench".to_owned());
+            let health = bench.map_or("READY", |b| b.status.as_str());
+            let active_mark = if self.fleet_profile_id.as_deref() == Some(id.as_str()) {
+                "★"
+            } else {
+                " "
+            };
+            out.push_str(&format!(
+                "  {active_mark} #{:<2} {:<22} │ {:<24} │ {:<14} │ {:<5} │ {:<10} │ slots {active_on}/{conc} │ {health}\n",
+                idx + 1,
+                id,
+                model,
+                hw,
+                ctx,
+                tps
+            ));
+        }
+        out.push_str(&format!(
+            "\nTotal Fleet Slots: {busy_slots}/{total_slots} busy · Commands: /fleet assign <ID> <ASK> · /distribute <ASK1> ; <ASK2> · /insight --bench\n"
+        ));
+        Ok(out)
+    }
+
+    fn handle_fleet_balance_command(&self) -> Result<String, Error> {
+        let root = self.current_root();
+        let loaded =
+            crate::fleet::load_with_env(&root, Some(&self.installation), Some(&self.environment))?;
+        let benchmarks = self.load_fleet_benchmarks();
+        let asks: Vec<String> = if self.ask_queue.is_empty() {
+            vec![
+                "Sample task 1 (Diff 2)".to_owned(),
+                "Sample task 2 (Diff 4)".to_owned(),
+            ]
+        } else {
+            self.ask_queue.clone()
+        };
+        Ok(build_parallel_fleet_plan(&loaded, &asks, &benchmarks))
+    }
+
+    fn handle_fleet_health_command(&self) -> Result<String, Error> {
+        let root = self.current_root();
+        let loaded =
+            crate::fleet::load_with_env(&root, Some(&self.installation), Some(&self.environment))?;
+        if loaded.profiles().is_empty() {
+            return Ok(
+                "No fleet profiles configured. Run /fleet discover to scan endpoints.\n".to_owned(),
+            );
+        }
+        let benchmarks = self.load_fleet_benchmarks();
+        let bg_entries: Vec<BackgroundAgentEntry> = match self.bg_agents.lock() {
+            Ok(g) => g.clone(),
+            Err(p) => p.into_inner().clone(),
+        };
+        let mut out = String::from("Fleet Health & Circuit-Breaker Matrix:\n");
+        for prof in loaded.profiles() {
+            let pv = prof.as_value();
+            let id = clean_display(pv.get("id"), "-");
+            let model = clean_display(pv.get("model"), "-");
+            let conc = domain::safe_integer(pv.get("concurrency"))
+                .unwrap_or(1)
+                .max(1) as usize;
+            let active_on = bg_entries
+                .iter()
+                .filter(|e| e.status == "running" && e.profile_id.as_deref() == Some(id.as_str()))
+                .count();
+            let fails = self.fleet_failures.get(&id).copied().unwrap_or(0);
+            let bench = benchmarks.get(&id);
+            let (state, cb) =
+                if bench.is_some_and(|b| b.status.eq_ignore_ascii_case("DOWN")) || fails >= 3 {
+                    ("✗ DEGRADED", "OPEN")
+                } else if fails > 0 {
+                    ("⚠ WARN", "HALF-OPEN")
+                } else if bench.is_some() {
+                    ("✓ HEALTHY", "CLOSED")
+                } else {
+                    ("● UNPROBED", "CLOSED")
+                };
+            let tps = bench
+                .filter(|b| b.tok_per_sec > 0.1)
+                .map(|b| format!("{:.1} tok/s", b.tok_per_sec))
+                .unwrap_or_else(|| "--".to_owned());
+            let lat = bench
+                .filter(|b| b.latency_ms > 0)
+                .map(|b| format!("{}ms", b.latency_ms))
+                .unwrap_or_else(|| "--".to_owned());
+            out.push_str(&format!(
+                "  {:<20} │ {:<11} │ breaker:{:<9} │ fails:{:<2} │ ttft:{:<7} │ {:<10} │ slots {active_on}/{conc} │ {model}\n",
+                id, state, cb, fails, lat, tps
+            ));
+        }
+        out.push_str(
+            "\nCommands: /fleet probe · /fleet route <class> <profile> · /fleet board · /distribute --strategy <race|consensus|pipeline|map-reduce> ...\n",
+        );
+        Ok(out)
+    }
+
+    fn handle_fleet_route_command(&mut self, raw_args: &str) -> Result<String, Error> {
+        let trimmed = raw_args.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("list") {
+            if self.fleet_routes.is_empty() {
+                return Ok(
+                    "No sticky task-class fleet routes configured.\nUse `/fleet route <code|plan|review|research|test|docs|fast> <PROFILE_ID>` to pin one.\n"
+                        .to_owned(),
+                );
+            }
+            let mut out = String::from("Sticky Fleet Task-Class Routes:\n");
+            for (cls, prof) in &self.fleet_routes {
+                out.push_str(&format!("  {:<12} -> {prof}\n", cls));
+            }
+            out.push_str("Clear: /fleet route clear [<CLASS>]\n");
+            return Ok(out);
+        }
+        if trimmed.eq_ignore_ascii_case("clear") {
+            let n = self.fleet_routes.len();
+            self.fleet_routes.clear();
+            self.save_ui_prefs();
+            return Ok(format!("Cleared {n} sticky fleet route(s).\n"));
+        }
+        if let Some(cls) = trimmed.strip_prefix("clear ").map(str::trim) {
+            let key = cls.to_ascii_lowercase();
+            let removed = self.fleet_routes.remove(&key).is_some();
+            self.save_ui_prefs();
+            return Ok(if removed {
+                format!("Cleared sticky fleet route for `{key}`.\n")
+            } else {
+                format!("No sticky fleet route found for `{key}`.\n")
+            });
+        }
+        let mut sp = trimmed.split_whitespace();
+        let Some(cls_raw) = sp.next() else {
+            return Err(Error::type_error("Use /fleet route <CLASS> <PROFILE_ID>."));
+        };
+        let Some(prof_raw) = sp.next() else {
+            return Err(Error::type_error("Use /fleet route <CLASS> <PROFILE_ID>."));
+        };
+        let cls = cls_raw.to_ascii_lowercase();
+        let prof = prof_raw.trim().to_owned();
+        self.fleet_routes.insert(cls.clone(), prof.clone());
+        self.save_ui_prefs();
+        Ok(format!(
+            "Pinned sticky fleet route: `{cls}` -> `{prof}` (persisted in .roster/ui-prefs.json).\n"
+        ))
+    }
+
+    fn handle_fleet_board_command(&self) -> Result<String, Error> {
+        let repo = self
+            .active_repo_root
+            .as_ref()
+            .unwrap_or(&self.cwd)
+            .display()
+            .to_string();
+        let (running, waiting, done, failed) = match self.bg_agents.lock() {
+            Ok(g) => (
+                g.iter().filter(|e| e.status == "running").count(),
+                g.iter().filter(|e| e.status == "waiting").count(),
+                g.iter().filter(|e| e.status == "done").count(),
+                g.iter().filter(|e| e.status == "failed").count(),
+            ),
+            Err(p) => {
+                let g = p.into_inner();
+                (
+                    g.iter().filter(|e| e.status == "running").count(),
+                    g.iter().filter(|e| e.status == "waiting").count(),
+                    g.iter().filter(|e| e.status == "done").count(),
+                    g.iter().filter(|e| e.status == "failed").count(),
+                )
+            }
+        };
+        let health = self.handle_fleet_health_command().unwrap_or_default();
+        let mut out = format!(
+            "══ Fleet Command Board ══════════════════════════════════════════════════\n  Workspace: {repo}\n  Active:    model={} · mode={} · state={}\n  Agents:    ⚡ {running} running · ⏳ {waiting} waiting · ✓ {done} done · ✗ {failed} failed\n  Queue:     {} pending ({}) · Incidents: {}\n",
+            self.active_model_label(),
+            self.permission_mode,
+            self.last_turn_state,
+            self.ask_queue.len(),
+            if self.queue_paused {
+                "PAUSED"
+            } else {
+                "active"
+            },
+            self.incidents.len()
+        );
+        if !self.fleet_routes.is_empty() {
+            let pairs: Vec<String> = self
+                .fleet_routes
+                .iter()
+                .map(|(k, v)| format!("{k}->{v}"))
+                .collect();
+            out.push_str(&format!("  Routes:    {}\n", pairs.join(" · ")));
+        }
+        out.push('\n');
+        out.push_str(&health);
+        Ok(out)
+    }
+
+    fn handle_distribute_command(&mut self, raw_args: &str) -> Result<String, Error> {
+        let mut rest = raw_args.trim();
+        let mut strategy = "fanout".to_owned();
+        let mut explicit_profiles: Vec<String> = Vec::new();
+        loop {
+            if let Some(after) = rest.strip_prefix("--strategy ") {
+                let mut sp = after.trim_start().splitn(2, char::is_whitespace);
+                let val = sp.next().unwrap_or("").trim().to_ascii_lowercase();
+                if !matches!(
+                    val.as_str(),
+                    "fanout" | "race" | "consensus" | "pipeline" | "map-reduce"
+                ) {
+                    return Err(Error::type_error(
+                        "Use --strategy <fanout|race|consensus|pipeline|map-reduce>.",
+                    ));
+                }
+                strategy = val;
+                rest = sp.next().unwrap_or("").trim();
+                continue;
+            }
+            if let Some(after) = rest.strip_prefix("--profiles ") {
+                let mut sp = after.trim_start().splitn(2, char::is_whitespace);
+                let val = sp.next().unwrap_or("").trim();
+                explicit_profiles = val
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect();
+                rest = sp.next().unwrap_or("").trim();
+                continue;
+            }
+            break;
+        }
+        let trimmed = rest.trim();
+        let tasks: Vec<String> = if trimmed.is_empty() || trimmed == "--queue" {
+            if self.ask_queue.is_empty() {
+                return Err(Error::type_error(
+                    "Use /distribute [--strategy fanout|race|consensus|pipeline|map-reduce] [--profiles p1,p2] <ASK1> ; <ASK2> (or --queue).",
+                ));
+            }
+            let drained = std::mem::take(&mut self.ask_queue);
+            let _ = self.save_queue();
+            drained
+                .into_iter()
+                .map(|s| strip_queue_priority_tag(&s).to_owned())
+                .collect()
+        } else if strategy == "race" || strategy == "consensus" {
+            vec![trimmed.to_owned()]
+        } else {
+            let sep = if trimmed.contains(';') { ';' } else { '|' };
+            trimmed
+                .split(sep)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect()
+        };
+        if tasks.is_empty() {
+            return Err(Error::type_error(
+                "Use /distribute [--strategy MODE] <ASK1> ; <ASK2> ... (or /distribute --queue).",
+            ));
+        }
+        let root = self.current_root();
+        let loaded =
+            crate::fleet::load_with_env(&root, Some(&self.installation), Some(&self.environment))
+                .ok();
+        let benchmarks = self.load_fleet_benchmarks();
+        let mut ranked_profiles: Vec<(String, f64, usize)> = loaded
+            .as_ref()
+            .map(|fl| {
+                fl.profiles()
+                    .iter()
+                    .filter_map(|p| {
+                        let pv = p.as_value();
+                        let id = clean_display(pv.get("id"), "");
+                        if id.is_empty() {
+                            return None;
+                        }
+                        if !explicit_profiles.is_empty() && !explicit_profiles.contains(&id) {
+                            return None;
+                        }
+                        if benchmarks
+                            .get(&id)
+                            .is_some_and(|b| b.status.eq_ignore_ascii_case("DOWN"))
+                            || self.fleet_failures.get(&id).copied().unwrap_or(0) >= 3
+                        {
+                            return None;
+                        }
+                        let tps = benchmarks.get(&id).map_or(20.0, |b| b.tok_per_sec.max(1.0));
+                        let slots = domain::safe_integer(pv.get("concurrency"))
+                            .unwrap_or(1)
+                            .max(1) as usize;
+                        Some((id, tps, slots))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        ranked_profiles.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let mut slot_pool: Vec<Option<String>> = Vec::new();
+        for (pid, _, slots) in &ranked_profiles {
+            for _ in 0..*slots {
+                slot_pool.push(Some(pid.clone()));
+            }
+        }
+        if slot_pool.is_empty() {
+            slot_pool.push(None);
+        }
+        if strategy == "pipeline" {
+            let mut out = format!("⛓ Launching {}-stage pipeline across fleet:\n", tasks.len());
+            let mut prev_id: Option<usize> = None;
+            for (idx, ask) in tasks.iter().enumerate() {
+                let target_prof = slot_pool[idx % slot_pool.len()].as_deref();
+                let spawned = self.spawn_bg_agent_full(
+                    ask,
+                    target_prof,
+                    &format!("stage-{}", idx + 1),
+                    prev_id,
+                    None,
+                )?;
+                let created_id = {
+                    let g = match self.bg_agents.lock() {
+                        Ok(g) => g,
+                        Err(p) => p.into_inner(),
+                    };
+                    g.last().map(|e| e.id)
+                };
+                prev_id = created_id;
+                let first_line = spawned.lines().next().unwrap_or(&spawned);
+                out.push_str(&format!(
+                    "  [stage {}/{}] {first_line}\n",
+                    idx + 1,
+                    tasks.len()
+                ));
+            }
+            out.push_str("Monitor pipeline: /agents top · Wait: /agents wait all\n");
+            return Ok(out);
+        }
+        if strategy == "race" || strategy == "consensus" {
+            let ask = &tasks[0];
+            let targets: Vec<Option<String>> = if ranked_profiles.len() >= 2 {
+                ranked_profiles
+                    .iter()
+                    .take(if explicit_profiles.is_empty() {
+                        2
+                    } else {
+                        explicit_profiles.len().min(6)
+                    })
+                    .map(|(id, _, _)| Some(id.clone()))
+                    .collect()
+            } else {
+                vec![slot_pool[0].clone(), slot_pool[0].clone()]
+            };
+            let mut ids = Vec::new();
+            let role_name = if strategy == "race" {
+                "racer"
+            } else {
+                "advisor"
+            };
+            for target in &targets {
+                let _ = self.spawn_bg_agent_with_options(ask, target.as_deref(), role_name)?;
+                let id = {
+                    let g = match self.bg_agents.lock() {
+                        Ok(g) => g,
+                        Err(p) => p.into_inner(),
+                    };
+                    g.last().map(|e| e.id).unwrap_or(0)
+                };
+                if id > 0 {
+                    ids.push(id);
+                }
+            }
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            if strategy == "race" {
+                let mut winner: Option<BackgroundAgentEntry> = None;
+                loop {
+                    {
+                        let g = match self.bg_agents.lock() {
+                            Ok(g) => g,
+                            Err(p) => p.into_inner(),
+                        };
+                        if let Some(w) =
+                            g.iter().find(|e| ids.contains(&e.id) && e.status == "done")
+                        {
+                            winner = Some(w.clone());
+                            for other in g.iter().filter(|e| {
+                                ids.contains(&e.id) && e.id != w.id && e.status == "running"
+                            }) {
+                                let _ = other.cancel.cancel(crate::cancel::Reason::Cancelled);
+                            }
+                            break;
+                        }
+                        if g.iter()
+                            .filter(|e| ids.contains(&e.id))
+                            .all(|e| e.status != "running")
+                        {
+                            break;
+                        }
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(80));
+                }
+                return Ok(match winner {
+                    Some(w) => {
+                        let elapsed = w
+                            .finished_at
+                            .map(|f| f.duration_since(w.started_at))
+                            .unwrap_or_else(|| w.started_at.elapsed())
+                            .as_secs_f64();
+                        let body = w
+                            .output_lines
+                            .iter()
+                            .skip(1)
+                            .cloned()
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        format!(
+                            "🏁 Race Winner: sub-agent #{} [{}] in {} (cancelled slower racers)\n{}\n",
+                            w.id,
+                            w.model,
+                            format_elapsed_compact(elapsed),
+                            body
+                        )
+                    }
+                    None => format!(
+                        "◐ PARTIAL Race timed out or all racers failed (agents: {:?}). Inspect with /agents top.\n",
+                        ids
+                    ),
+                });
+            }
+            loop {
+                let done_all = {
+                    let g = match self.bg_agents.lock() {
+                        Ok(g) => g,
+                        Err(p) => p.into_inner(),
+                    };
+                    g.iter()
+                        .filter(|e| ids.contains(&e.id))
+                        .all(|e| e.status != "running")
+                };
+                if done_all || std::time::Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(80));
+            }
+            let snapshots: Vec<BackgroundAgentEntry> = {
+                let g = match self.bg_agents.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                g.iter().filter(|e| ids.contains(&e.id)).cloned().collect()
+            };
+            let ok_n = snapshots.iter().filter(|e| e.status == "done").count();
+            let fail_n = snapshots.len().saturating_sub(ok_n);
+            let mut out = if fail_n > 0 && ok_n > 0 {
+                format!(
+                    "◐ PARTIAL Consensus Comparison ({ok_n}/{} advisers completed):\n",
+                    snapshots.len()
+                )
+            } else {
+                format!(
+                    "⚖ Consensus Comparison ({ok_n}/{} advisers completed):\n",
+                    snapshots.len()
+                )
+            };
+            for e in &snapshots {
+                let snippet = e
+                    .output_lines
+                    .iter()
+                    .skip(1)
+                    .take(8)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join("\n    ");
+                out.push_str(&format!(
+                    "  ─ Agent #{} [{} · {}]:\n    {}\n",
+                    e.id, e.model, e.status, snippet
+                ));
+            }
+            return Ok(out);
+        }
+        if strategy == "map-reduce" {
+            let mut out = format!(
+                "🗺 Map-Reduce: spawning {} map worker(s) + 1 chained reducer:\n",
+                tasks.len()
+            );
+            let mut last_map_id: Option<usize> = None;
+            for (idx, ask) in tasks.iter().enumerate() {
+                let target_prof = slot_pool[idx % slot_pool.len()].as_deref();
+                let spawned = self.spawn_bg_agent_with_options(ask, target_prof, "mapper")?;
+                let first_line = spawned.lines().next().unwrap_or(&spawned);
+                out.push_str(&format!(
+                    "  [map {}/{}] {first_line}\n",
+                    idx + 1,
+                    tasks.len()
+                ));
+                let g = match self.bg_agents.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                last_map_id = g.last().map(|e| e.id);
+            }
+            let reducer_prompt = format!(
+                "Synthesize the results from the {} parallel map workers into one unified concise summary.",
+                tasks.len()
+            );
+            let red = self.spawn_bg_agent_full(
+                &reducer_prompt,
+                slot_pool[0].as_deref(),
+                "reducer",
+                last_map_id,
+                None,
+            )?;
+            let red_line = red.lines().next().unwrap_or(&red);
+            out.push_str(&format!("  [reduce]  {red_line}\n"));
+            out.push_str("Monitor live: /agents top · Summary: /agents summary\n");
+            return Ok(out);
+        }
+        let mut out = format!(
+            "⚡ Distributing {} task(s) across {} fleet worker slot(s) (strategy: {strategy}):\n",
+            tasks.len(),
+            slot_pool.len()
+        );
+        for (idx, ask) in tasks.iter().enumerate() {
+            let target_prof = slot_pool[idx % slot_pool.len()].as_deref();
+            let spawned = self.spawn_bg_agent_with_options(ask, target_prof, "worker")?;
+            let first_line = spawned.lines().next().unwrap_or(&spawned);
+            out.push_str(&format!("  [{}/{}] {first_line}\n", idx + 1, tasks.len()));
+        }
+        out.push_str(
+            "Track live progress: /agents top · Tree: /agents tree · Summary: /agents summary · Wait all: /agents wait all\n",
+        );
+        Ok(out)
+    }
+
+    pub fn record_incident(&mut self, err: &Error, phase: &str, prompt: &str) {
+        let category = classify_error_category(err);
+        let (_, hints) = diagnose_error_recovery(err);
+        let recovery_hint = hints
+            .first()
+            .copied()
+            .unwrap_or("Run /retry or /why")
+            .to_owned();
+        let next_id = self.incidents.iter().map(|i| i.id).max().unwrap_or(0) + 1;
+        let ts = format_elapsed_compact(self.session_started_at.elapsed().as_secs_f64());
+        self.incidents.push(IncidentRecord {
+            id: next_id,
+            timestamp: format!("+{ts}"),
+            category,
+            phase: phase.to_owned(),
+            error_name: err.name.to_owned(),
+            message: err.message.trim().to_owned(),
+            prompt: prompt.trim().to_owned(),
+            recovery_hint,
+            retried: false,
+        });
+        if self.incidents.len() > 64 {
+            let drain = self.incidents.len() - 64;
+            self.incidents.drain(0..drain);
+        }
+        if matches!(category, "LLM" | "Timeout" | "RateLimit")
+            && let Some(ref pid) = self.fleet_profile_id
+        {
+            *self.fleet_failures.entry(pid.clone()).or_insert(0) += 1;
+        }
+    }
+
+    fn handle_why_command(&self, raw_args: &str) -> String {
+        let trimmed = raw_args.trim();
+        if !trimmed.is_empty()
+            && let Ok(inc_id) = trimmed.trim_start_matches('#').parse::<usize>()
+        {
+            if let Some(inc) = self.incidents.iter().find(|i| i.id == inc_id) {
+                let synthetic = Error::new("Error", &inc.message);
+                return format!(
+                    "Incident #{} [{}] at {} (phase: {}, retried: {})\n{}",
+                    inc.id,
+                    inc.category,
+                    inc.timestamp,
+                    inc.phase,
+                    inc.retried,
+                    format_failure_panel(&synthetic, Some(&inc.prompt), self.color)
+                );
+            }
+            return format!(
+                "Incident #{inc_id} not found. Run /incidents to list recorded failures.\n"
+            );
+        }
+        let Some((kind, ref msg)) = self.last_error else {
+            return "No errors recorded in this session. Current state: ready.\n".to_owned();
+        };
+        let synthetic = Error::new(kind, msg);
+        format_failure_panel(&synthetic, self.last_failed_prompt.as_deref(), self.color)
+    }
+
+    fn handle_incidents_command(&mut self, raw_args: &str) -> String {
+        let trimmed = raw_args.trim();
+        if trimmed.eq_ignore_ascii_case("clear") {
+            let n = self.incidents.len();
+            self.incidents.clear();
+            self.last_error = None;
+            return format!("Cleared {n} recorded incident(s).\n");
+        }
+        if !trimmed.is_empty()
+            && !trimmed.eq_ignore_ascii_case("list")
+            && let Ok(id) = trimmed.trim_start_matches('#').parse::<usize>()
+        {
+            return self.handle_why_command(&id.to_string());
+        }
+        if self.incidents.is_empty() {
+            return "No incidents recorded in this session. All operations healthy.\n".to_owned();
+        }
+        let mut out = format!(
+            "Session Incidents Ledger ({} recorded):\n",
+            self.incidents.len()
+        );
+        for inc in &self.incidents {
+            let retried_tag = if inc.retried { " [retried]" } else { "" };
+            let msg_preview: String = inc.message.chars().take(74).collect();
+            let ask_preview: String = inc.prompt.chars().take(48).collect();
+            out.push_str(&format!(
+                "  #{:<2} {:<6} [{:<10}] {:<8} │ {msg_preview}{retried_tag}\n      Ask: {ask_preview}  ·  Recovery: /retry #{} · /why #{}\n",
+                inc.id, inc.timestamp, inc.category, inc.phase, inc.id, inc.id
+            ));
+        }
+        out.push_str(
+            "\nCommands: /why <ID> · /retry #<ID> [--model M] [--with \"<hint>\"] · /incidents clear\n",
+        );
+        out
+    }
+
+    fn handle_chat_command(&mut self, raw_args: &str) -> Result<String, Error> {
+        let mut parts = raw_args.trim().splitn(2, char::is_whitespace);
+        let sub = parts.next().unwrap_or("").trim();
+        let tag_raw = parts.next().unwrap_or("").trim();
+        let snap_dir = self.session_storage_root().join("snapshots");
+        if sub.is_empty() || sub.eq_ignore_ascii_case("list") {
+            let mut tags = Vec::new();
+            if let Ok(rd) = fs::read_dir(&snap_dir) {
+                for entry in rd.flatten() {
+                    let p = entry.path();
+                    if p.extension().and_then(|e| e.to_str()) == Some("json")
+                        && let Some(stem) = p.file_stem().and_then(|s| s.to_str())
+                    {
+                        tags.push(stem.to_owned());
+                    }
+                }
+            }
+            tags.sort();
+            if tags.is_empty() {
+                return Ok(
+                    "No saved conversation snapshots. Use /chat save <TAG> to save one.\n"
+                        .to_owned(),
+                );
+            }
+            let mut out = format!("Saved Conversation Snapshots ({}):\n", tags.len());
+            for t in &tags {
+                let p = snap_dir.join(format!("{t}.json"));
+                let meta_str = fs::read_to_string(&p)
+                    .ok()
+                    .and_then(|r| crate::json::parse(&Text::from(r.as_str())).ok())
+                    .map(|v| {
+                        let turns_n = v
+                            .get("turns")
+                            .and_then(domain::items)
+                            .map_or(0, <[Value]>::len);
+                        let mdl = clean_display(v.get("model"), "-");
+                        let ttl = clean_display(v.get("title"), "");
+                        if ttl.is_empty() {
+                            format!("{turns_n} turn(s) · {mdl}")
+                        } else {
+                            format!("\"{ttl}\" · {turns_n} turn(s) · {mdl}")
+                        }
+                    })
+                    .unwrap_or_default();
+                if meta_str.is_empty() {
+                    out.push_str(&format!("  - {t}  (/chat resume {t})\n"));
+                } else {
+                    out.push_str(&format!("  - {t:<20} {meta_str}  (/chat resume {t})\n"));
+                }
+            }
+            return Ok(out);
+        }
+        let clean_tag: String = tag_raw
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+            .take(64)
+            .collect();
+        if clean_tag.is_empty() {
+            return Err(Error::type_error(
+                "Use /chat [save TAG|list|resume TAG|delete TAG].",
+            ));
+        }
+        let target = snap_dir.join(format!("{clean_tag}.json"));
+        if sub.eq_ignore_ascii_case("save") {
+            let _ = fs::create_dir_all(&snap_dir);
+            let turns_val: Vec<Value> = self
+                .conversation_turns
+                .iter()
+                .map(|t| {
+                    Value::object(vec![
+                        (
+                            "user",
+                            Value::string(
+                                &self.redact_text(&t.user).unwrap_or_else(|_| t.user.clone()),
+                            ),
+                        ),
+                        ("tool_summary", Value::string(&t.tool_summary)),
+                        (
+                            "assistant",
+                            Value::string(
+                                &self
+                                    .redact_text(&t.assistant)
+                                    .unwrap_or_else(|_| t.assistant.clone()),
+                            ),
+                        ),
+                        (
+                            "target_repo",
+                            t.target_repo
+                                .as_deref()
+                                .map(Value::string)
+                                .unwrap_or(Value::Null),
+                        ),
+                    ])
+                })
+                .collect();
+            let doc = Value::object(vec![
+                ("tag", Value::string(&clean_tag)),
+                (
+                    "title",
+                    self.session_title
+                        .as_deref()
+                        .map(Value::string)
+                        .unwrap_or(Value::Null),
+                ),
+                ("workspace", Value::string(&self.cwd.display().to_string())),
+                ("model", Value::string(&self.active_model_label())),
+                ("turns", Value::Array(turns_val)),
+            ]);
+            fs::write(&target, doc.pretty().as_bytes())
+                .map_err(|e| Error::new("Error", format!("Failed to save snapshot: {e}")))?;
+            return Ok(format!(
+                "Saved snapshot '{clean_tag}' ({} turn(s)) -> {}\n",
+                self.conversation_turns.len(),
+                target.display()
+            ));
+        }
+        if sub.eq_ignore_ascii_case("resume") || sub.eq_ignore_ascii_case("load") {
+            let raw = fs::read_to_string(&target)
+                .map_err(|_| Error::new("Error", format!("Snapshot '{clean_tag}' not found.")))?;
+            let val = crate::json::parse(&Text::from(raw.as_str()))?;
+            let mut loaded_turns = Vec::new();
+            if let Some(items) = val.get("turns").and_then(domain::items) {
+                for item in items {
+                    let user = clean_display(item.get("user"), "");
+                    if user.is_empty() {
+                        continue;
+                    }
+                    loaded_turns.push(ConversationTurn {
+                        user,
+                        tool_summary: clean_display(item.get("tool_summary"), ""),
+                        assistant: clean_display(item.get("assistant"), ""),
+                        target_repo: item
+                            .get("target_repo")
+                            .and_then(Value::as_string)
+                            .and_then(|t| t.to_utf8().ok())
+                            .filter(|s| !s.is_empty()),
+                    });
+                }
+            }
+            self.conversation_turns = loaded_turns;
+            self.persist_session_turns();
+            return Ok(format!(
+                "Resumed snapshot '{clean_tag}' ({} turn(s) restored).\n",
+                self.conversation_turns.len()
+            ));
+        }
+        if sub.eq_ignore_ascii_case("delete") || sub.eq_ignore_ascii_case("rm") {
+            fs::remove_file(&target)
+                .map_err(|_| Error::new("Error", format!("Snapshot '{clean_tag}' not found.")))?;
+            return Ok(format!("Deleted snapshot '{clean_tag}'.\n"));
+        }
+        Err(Error::type_error(
+            "Use /chat [save TAG|list|resume TAG|delete TAG].",
+        ))
+    }
+
+    fn handle_tools_command(&self) -> String {
+        format!(
+            "Roster Built-In Tools & Orchestration Capabilities (workspace: {}):\n\
+             \x20 Workspace & Files:   list_dir, read_file, search_text, write_file, edit_file, delete_file\n\
+             \x20 Verification & Git:  run_check, git_inspect, worktree prepare/cleanup, planner -> coder -> reviewer\n\
+             \x20 Multi-Agent Fleet:   /bg [--profile ID] [--role ROLE], /distribute (1-to-N fan-out), /agents tree|ask|steer|wait|diff\n\
+             \x20 Context & Snapshots: @file mentions, /pin (/add), /unpin (/drop), /compact [focus] (/compress), /chat save|resume\n\
+             \x20 Shell & Recovery:    ! <cmd> inline shell, !! repeat last, /why RCA, /retry replay, /rewind, Ctrl+C cancel\n",
+            self.cwd.display()
+        )
+    }
+
+    fn ui_prefs_path(&self) -> PathBuf {
+        self.session_storage_root().join("ui-prefs.json")
+    }
+
+    fn load_ui_prefs(&mut self) {
+        let path = self.ui_prefs_path();
+        let Ok(raw) = fs::read_to_string(&path) else {
+            return;
+        };
+        let Ok(val) = crate::json::parse(&Text::from(raw.as_str())) else {
+            return;
+        };
+        if let Some(t) = val
+            .get("theme")
+            .and_then(Value::as_string)
+            .and_then(|s| s.to_utf8().ok())
+            && matches!(t.as_str(), "default" | "minimal" | "vivid" | "plain")
+        {
+            self.theme = t.clone();
+            if t == "plain" {
+                self.color = false;
+            }
+        }
+        if let Some(d) = val
+            .get("statusline_density")
+            .and_then(Value::as_string)
+            .and_then(|s| s.to_utf8().ok())
+            && matches!(d.as_str(), "full" | "compact" | "minimal")
+        {
+            self.statusline_density = d;
+        }
+        if let Some(Value::Boolean(n)) = val.get("notify_enabled") {
+            self.notify_enabled = *n;
+        }
+        if let Some(title) = val
+            .get("session_title")
+            .and_then(Value::as_string)
+            .and_then(|s| s.to_utf8().ok())
+            .filter(|s| !s.trim().is_empty())
+        {
+            self.session_title = Some(title);
+        }
+        if let Some(items) = val.get("allow_rules").and_then(domain::items) {
+            self.allow_rules = items
+                .iter()
+                .filter_map(|v| v.as_string().and_then(|t| t.to_utf8().ok()))
+                .collect();
+        }
+        if let Some(items) = val.get("deny_rules").and_then(domain::items) {
+            self.deny_rules = items
+                .iter()
+                .filter_map(|v| v.as_string().and_then(|t| t.to_utf8().ok()))
+                .collect();
+        }
+        if let Some(Value::Object(routes_obj)) = val.get("fleet_routes") {
+            self.fleet_routes.clear();
+            for (k, v) in routes_obj {
+                if let Ok(k_str) = k.to_utf8()
+                    && let Some(prof) = v.as_string().and_then(|t| t.to_utf8().ok())
+                    && !prof.trim().is_empty()
+                {
+                    self.fleet_routes.insert(k_str, prof);
+                }
+            }
+        }
+    }
+
+    fn save_ui_prefs(&self) {
+        let dir = self.session_storage_root();
+        let _ = fs::create_dir_all(&dir);
+        let route_entries: Vec<(Text, Value)> = self
+            .fleet_routes
+            .iter()
+            .map(|(k, v)| (Text::from(k.as_str()), Value::string(v)))
+            .collect();
+        let doc = Value::object(vec![
+            ("theme", Value::string(&self.theme)),
+            (
+                "statusline_density",
+                Value::string(&self.statusline_density),
+            ),
+            ("notify_enabled", Value::Boolean(self.notify_enabled)),
+            (
+                "session_title",
+                self.session_title
+                    .as_deref()
+                    .map(Value::string)
+                    .unwrap_or(Value::Null),
+            ),
+            (
+                "allow_rules",
+                Value::Array(self.allow_rules.iter().map(|s| Value::string(s)).collect()),
+            ),
+            (
+                "deny_rules",
+                Value::Array(self.deny_rules.iter().map(|s| Value::string(s)).collect()),
+            ),
+            ("fleet_routes", Value::Object(route_entries)),
+        ]);
+        let _ = fs::write(self.ui_prefs_path(), doc.pretty().as_bytes());
+    }
+
+    fn handle_rename_command(&mut self, raw_args: &str) -> Result<String, Error> {
+        let title = raw_args.trim();
+        if title.is_empty() {
+            return Ok(format!(
+                "Session title: {}\n",
+                self.session_title.as_deref().unwrap_or("(untitled)")
+            ));
+        }
+        if title.len() > 120 {
+            return Err(Error::type_error("Session title must be <= 120 chars."));
+        }
+        let clean = self.redact_text(title)?;
+        self.session_title = Some(clean.clone());
+        self.save_ui_prefs();
+        Ok(format!("Renamed session -> {clean}\n"))
+    }
+
+    fn handle_search_command(&self, raw_args: &str) -> Result<String, Error> {
+        let query = raw_args.trim();
+        if query.is_empty() {
+            return Err(Error::type_error("Use /search <QUERY>."));
+        }
+        let needle = query.to_ascii_lowercase();
+        let mut out = format!("Session Search Results for '{query}':\n");
+        let mut hits = 0_usize;
+        for (i, t) in self.conversation_turns.iter().enumerate() {
+            if t.user.to_ascii_lowercase().contains(&needle)
+                || t.assistant.to_ascii_lowercase().contains(&needle)
+            {
+                hits += 1;
+                let prev: String = t.user.chars().take(80).collect();
+                out.push_str(&format!("  [turn #{}] {prev}\n", i + 1));
+            }
+        }
+        let snap_dir = self.session_storage_root().join("snapshots");
+        if let Ok(rd) = fs::read_dir(&snap_dir) {
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if p.extension().and_then(|e| e.to_str()) == Some("json")
+                    && let Ok(raw) = fs::read_to_string(&p)
+                    && raw.to_ascii_lowercase().contains(&needle)
+                    && let Some(tag) = p.file_stem().and_then(|s| s.to_str())
+                {
+                    hits += 1;
+                    out.push_str(&format!("  [snapshot:{tag}] (/chat resume {tag})\n"));
+                }
+            }
+        }
+        let mut hist_hits = 0_usize;
+        for line in self.history.lines().iter().rev() {
+            if hist_hits >= 5 {
+                break;
+            }
+            if !line.trim_start().starts_with('/') && line.to_ascii_lowercase().contains(&needle) {
+                hits += 1;
+                hist_hits += 1;
+                let prev: String = line.chars().take(80).collect();
+                out.push_str(&format!("  [history] {prev}\n"));
+            }
+        }
+        if hits == 0 {
+            out.push_str("  (no matches in current turns, saved snapshots, or prompt history)\n");
+        }
+        Ok(out)
+    }
+
+    fn handle_hooks_command(&self, raw_args: &str) -> Result<String, Error> {
+        let base = self
+            .active_repo_root
+            .clone()
+            .unwrap_or_else(|| self.cwd.clone());
+        let mut hooks: Vec<(String, PathBuf)> = Vec::new();
+        for dir in [
+            base.join(".git").join("hooks"),
+            base.join(".github").join("hooks"),
+            base.join(".roster").join("hooks"),
+        ] {
+            if let Ok(rd) = fs::read_dir(&dir) {
+                for entry in rd.flatten() {
+                    let p = entry.path();
+                    if p.is_file()
+                        && let Some(name) = p.file_name().and_then(|n| n.to_str())
+                        && !name.ends_with(".sample")
+                    {
+                        hooks.push((name.to_owned(), p));
+                    }
+                }
+            }
+        }
+        hooks.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut parts = raw_args.trim().splitn(2, char::is_whitespace);
+        let sub = parts.next().unwrap_or("").trim();
+        let arg = parts.next().unwrap_or("").trim();
+        if sub.is_empty() || sub.eq_ignore_ascii_case("list") {
+            if hooks.is_empty() {
+                return Ok(format!(
+                    "No active repository hooks found in {} (checked .git/hooks, .github/hooks, .roster/hooks).\n",
+                    base.display()
+                ));
+            }
+            let mut out = format!("Repository & Roster Hooks ({} read-only):\n", hooks.len());
+            for (name, p) in &hooks {
+                out.push_str(&format!("  - {:<24} {}\n", name, p.display()));
+            }
+            out.push_str("Inspect one with: /hooks inspect <NAME>\n");
+            return Ok(out);
+        }
+        if sub.eq_ignore_ascii_case("inspect") || sub.eq_ignore_ascii_case("show") {
+            let needle = arg.to_ascii_lowercase();
+            let (name, p) = hooks
+                .iter()
+                .find(|(n, _)| {
+                    n.eq_ignore_ascii_case(arg) || n.to_ascii_lowercase().contains(&needle)
+                })
+                .ok_or_else(|| Error::new("Error", format!("Hook '{arg}' not found.")))?;
+            let raw = fs::read_to_string(p)
+                .map_err(|e| Error::new("Error", format!("Cannot read {}: {e}", p.display())))?;
+            let bounded: String = raw.chars().take(3000).collect();
+            return Ok(format!(
+                "--- Hook: {name} ({}) ---\n{}\n",
+                p.display(),
+                self.redact_text(&bounded)?
+            ));
+        }
+        Err(Error::type_error("Use /hooks [list|inspect NAME]."))
+    }
+
+    fn handle_mcp_command(&self, raw_args: &str) -> Result<String, Error> {
+        let base = self
+            .active_repo_root
+            .clone()
+            .unwrap_or_else(|| self.cwd.clone());
+        let mut candidates = vec![
+            base.join(".mcp.json"),
+            base.join(".vscode").join("mcp.json"),
+        ];
+        if let Ok(Some(home)) = config::machine_config_root(Some(&self.environment)) {
+            candidates.push(home.join(".copilot").join("mcp-config.json"));
+        }
+        let mut servers: Vec<(String, String, PathBuf)> = Vec::new();
+        for cfg_path in candidates {
+            let Ok(raw) = fs::read_to_string(&cfg_path) else {
+                continue;
+            };
+            let Ok(val) = crate::json::parse(&Text::from(raw.as_str())) else {
+                continue;
+            };
+            let map_val = val
+                .get("mcpServers")
+                .or_else(|| val.get("servers"))
+                .unwrap_or(&val);
+            if let Value::Object(entries) = map_val {
+                for (k, v) in entries {
+                    let k_str = k.to_utf8().unwrap_or_default();
+                    let cmd =
+                        clean_display(v.get("command").or_else(|| v.get("url")), "configured");
+                    servers.push((k_str, cmd, cfg_path.clone()));
+                }
+            }
+        }
+        let mut parts = raw_args.trim().splitn(2, char::is_whitespace);
+        let sub = parts.next().unwrap_or("").trim();
+        let arg = parts.next().unwrap_or("").trim();
+        if sub.is_empty() || sub.eq_ignore_ascii_case("list") {
+            if servers.is_empty() {
+                return Ok(
+                    "No MCP server configurations found (.mcp.json, .vscode/mcp.json, ~/.copilot/mcp-config.json).\n"
+                        .to_owned(),
+                );
+            }
+            let mut out = format!("Configured MCP Servers ({} read-only):\n", servers.len());
+            for (name, cmd, src) in &servers {
+                out.push_str(&format!("  - {:<24} {} ({})\n", name, cmd, src.display()));
+            }
+            return Ok(out);
+        }
+        if sub.eq_ignore_ascii_case("inspect") || sub.eq_ignore_ascii_case("show") {
+            let needle = arg.to_ascii_lowercase();
+            let (name, cmd, src) = servers
+                .iter()
+                .find(|(n, _, _)| {
+                    n.eq_ignore_ascii_case(arg) || n.to_ascii_lowercase().contains(&needle)
+                })
+                .ok_or_else(|| Error::new("Error", format!("MCP server '{arg}' not found.")))?;
+            return Ok(format!(
+                "MCP Server: {name}\n  Endpoint/Cmd: {cmd}\n  Config File:  {}\n  Note: Read-only inspection; secrets and env values are never printed.\n",
+                src.display()
+            ));
+        }
+        Err(Error::type_error("Use /mcp [list|inspect NAME]."))
+    }
+
+    fn handle_profiles_command(&self, raw_args: &str) -> Result<String, Error> {
+        let base = self
+            .active_repo_root
+            .clone()
+            .unwrap_or_else(|| self.cwd.clone());
+        let mut dirs = vec![base.join(".github").join("agents")];
+        if let Ok(Some(home)) = config::machine_config_root(Some(&self.environment)) {
+            dirs.push(home.join(".copilot").join("agents"));
+        }
+        let mut profiles: Vec<(String, PathBuf)> = Vec::new();
+        for dir in dirs {
+            if let Ok(rd) = fs::read_dir(&dir) {
+                for entry in rd.flatten() {
+                    let p = entry.path();
+                    if p.is_file()
+                        && let Some(fname) = p.file_name().and_then(|n| n.to_str())
+                        && fname.ends_with(".md")
+                    {
+                        let stem = fname
+                            .strip_suffix(".agent.md")
+                            .or_else(|| fname.strip_suffix(".md"))
+                            .unwrap_or(fname)
+                            .to_owned();
+                        profiles.push((stem, p));
+                    }
+                }
+            }
+        }
+        profiles.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut parts = raw_args.trim().splitn(2, char::is_whitespace);
+        let sub = parts.next().unwrap_or("").trim();
+        let arg = parts.next().unwrap_or("").trim();
+        if sub.is_empty() || sub.eq_ignore_ascii_case("list") {
+            if profiles.is_empty() {
+                return Ok(
+                    "No custom agent profiles discovered (.github/agents/*.md or ~/.copilot/agents/*.md).\n"
+                        .to_owned(),
+                );
+            }
+            let mut out = format!("Custom Agent Profiles ({}):\n", profiles.len());
+            for (name, p) in &profiles {
+                out.push_str(&format!("  - {:<24} {}\n", name, p.display()));
+            }
+            out.push_str("Inspect one with: /profiles show <NAME>\n");
+            return Ok(out);
+        }
+        if sub.eq_ignore_ascii_case("show") || sub.eq_ignore_ascii_case("inspect") {
+            let needle = arg.to_ascii_lowercase();
+            let (name, p) = profiles
+                .iter()
+                .find(|(n, _)| {
+                    n.eq_ignore_ascii_case(arg) || n.to_ascii_lowercase().contains(&needle)
+                })
+                .ok_or_else(|| Error::new("Error", format!("Agent profile '{arg}' not found.")))?;
+            let raw = fs::read_to_string(p)
+                .map_err(|e| Error::new("Error", format!("Cannot read {}: {e}", p.display())))?;
+            let bounded: String = raw.chars().take(4000).collect();
+            return Ok(format!(
+                "--- Agent Profile: {name} ({}) ---\n{}\n",
+                p.display(),
+                self.redact_text(&bounded)?
+            ));
+        }
+        Err(Error::type_error("Use /profiles [list|show NAME]."))
+    }
+
+    fn handle_worktrees_subcommand(&mut self, raw_args: &str) -> Result<String, Error> {
+        let root = self
+            .active_repo_root
+            .clone()
+            .unwrap_or_else(|| self.current_root());
+        let mut parts = raw_args.trim().splitn(2, char::is_whitespace);
+        let sub = parts.next().unwrap_or("").trim();
+        let arg = parts.next().unwrap_or("").trim();
+        if sub.eq_ignore_ascii_case("list") || sub.eq_ignore_ascii_case("status") {
+            let out = run_banner_git(&root, &["-c", "safe.directory=*", "worktree", "list"])
+                .unwrap_or_else(|_| "(not a git repository)\n".to_owned());
+            return Ok(format!("Git Worktrees ({}):\n{out}\n", root.display()));
+        }
+        if sub.eq_ignore_ascii_case("prune") {
+            let _ = run_banner_git(&root, &["-c", "safe.directory=*", "worktree", "prune"]);
+            return Ok(format!(
+                "Pruned stale git worktree metadata in {}.\n",
+                root.display()
+            ));
+        }
+        if sub.eq_ignore_ascii_case("new") {
+            let clean: String = arg
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+                .take(48)
+                .collect();
+            if clean.is_empty() {
+                return Err(Error::type_error("Use /worktrees new <NAME>."));
+            }
+            let wt_path = root.join(".worktrees").join(&clean);
+            let branch = format!("agents/{clean}");
+            let _ = fs::create_dir_all(root.join(".worktrees"));
+            let _ = ensure_repo_git_exclude(&root);
+            let wt_s = wt_path.display().to_string();
+            let branch_exists = StdCommand::new("git")
+                .args([
+                    "-c",
+                    "safe.directory=*",
+                    "-C",
+                    &root.display().to_string(),
+                    "show-ref",
+                    "--verify",
+                    "--quiet",
+                    &format!("refs/heads/{branch}"),
+                ])
+                .status()
+                .is_ok_and(|s| s.success());
+            let mut wt_args = vec![
+                "-c".to_owned(),
+                "safe.directory=*".to_owned(),
+                "-C".to_owned(),
+                root.display().to_string(),
+                "worktree".to_owned(),
+                "add".to_owned(),
+            ];
+            if branch_exists {
+                wt_args.push(wt_s.clone());
+                wt_args.push(branch.clone());
+            } else {
+                wt_args.push("-b".to_owned());
+                wt_args.push(branch.clone());
+                wt_args.push(wt_s.clone());
+                wt_args.push("HEAD".to_owned());
+            }
+            let res = StdCommand::new("git")
+                .args(&wt_args)
+                .output()
+                .map_err(|e| Error::new("Error", format!("git worktree add failed: {e}")))?;
+            if !res.status.success() {
+                return Err(Error::new(
+                    "Error",
+                    format!(
+                        "git worktree add failed: {}",
+                        String::from_utf8_lossy(&res.stderr).trim()
+                    ),
+                ));
+            }
+            self.cwd = wt_path.clone();
+            self.active_repo_root = Some(wt_path.clone());
+            return Ok(format!(
+                "Created & switched to worktree {} (branch: {branch})\n",
+                wt_path.display()
+            ));
+        }
+        if sub.eq_ignore_ascii_case("switch") {
+            if arg.is_empty() {
+                return Err(Error::type_error("Use /worktrees switch <NAME>."));
+            }
+            let candidate = root.join(".worktrees").join(arg);
+            if !candidate.is_dir() {
+                return Err(Error::new(
+                    "Error",
+                    format!("Worktree '{}' not found under .worktrees/.", arg),
+                ));
+            }
+            self.cwd = candidate.clone();
+            self.active_repo_root = Some(candidate.clone());
+            return Ok(format!(
+                "Switched active workspace -> {}\n",
+                candidate.display()
+            ));
+        }
+        if sub.eq_ignore_ascii_case("remove") || sub.eq_ignore_ascii_case("rm") {
+            if arg.is_empty() {
+                return Err(Error::type_error("Use /worktrees remove <NAME>."));
+            }
+            let candidate = root.join(".worktrees").join(arg);
+            let cand_s = candidate.display().to_string();
+            let res = StdCommand::new("git")
+                .args([
+                    "-c",
+                    "safe.directory=*",
+                    "-C",
+                    &root.display().to_string(),
+                    "worktree",
+                    "remove",
+                    &cand_s,
+                ])
+                .output()
+                .map_err(|e| Error::new("Error", format!("git worktree remove failed: {e}")))?;
+            if !res.status.success() {
+                return Err(Error::new(
+                    "Error",
+                    format!(
+                        "Refused to remove worktree '{}': {}",
+                        arg,
+                        String::from_utf8_lossy(&res.stderr).trim()
+                    ),
+                ));
+            }
+            return Ok(format!("Removed worktree {}.\n", candidate.display()));
+        }
+        Err(Error::type_error(
+            "Use /worktrees [list|status|new NAME|switch NAME|prune|remove NAME].",
+        ))
+    }
+
+    fn handle_notify_command(&mut self, raw_args: &str) -> Result<String, Error> {
+        let arg = raw_args.trim().to_ascii_lowercase();
+        match arg.as_str() {
+            "" | "status" => Ok(format!(
+                "Terminal OSC 9 completion notifications: {}\n",
+                if self.notify_enabled { "on" } else { "off" }
+            )),
+            "on" => {
+                self.notify_enabled = true;
+                self.save_ui_prefs();
+                Ok("Terminal OSC 9 completion notifications enabled.\n".to_owned())
+            }
+            "off" => {
+                self.notify_enabled = false;
+                self.save_ui_prefs();
+                Ok("Terminal OSC 9 completion notifications disabled.\n".to_owned())
+            }
+            _ => Err(Error::type_error("Use /notify [on|off|status].")),
+        }
+    }
+
+    fn handle_memory_command(&mut self, raw_args: &str) -> Result<String, Error> {
+        let dir = self.session_storage_root();
+        let mem_path = dir.join("memory.md");
+        let mut parts = raw_args.trim().splitn(2, char::is_whitespace);
+        let sub = parts.next().unwrap_or("").trim();
+        let rest = parts.next().unwrap_or("").trim();
+        let read_notes = || -> Vec<String> {
+            fs::read_to_string(&mem_path)
+                .unwrap_or_default()
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(|l| l.strip_prefix("- ").unwrap_or(l).to_owned())
+                .collect()
+        };
+        if sub.is_empty() || sub.eq_ignore_ascii_case("list") || sub.eq_ignore_ascii_case("show") {
+            let notes = read_notes();
+            if notes.is_empty() {
+                return Ok(format!(
+                    "No stored memory notes in {}. Add one with `# <note>` or `/memory add <note>`.\n",
+                    mem_path.display()
+                ));
+            }
+            let mut out = format!(
+                "Persistent Operator Memory ({} note(s), {}):\n",
+                notes.len(),
+                mem_path.display()
+            );
+            for (i, n) in notes.iter().enumerate() {
+                out.push_str(&format!("  #{}  {n}\n", i + 1));
+            }
+            return Ok(out);
+        }
+        if sub.eq_ignore_ascii_case("add") {
+            if rest.is_empty() || rest.len() > 2048 || self.redact_text(rest)? != rest {
+                return Err(Error::type_error(
+                    "Use /memory add <NOTE> (<=2048 chars, no secrets).",
+                ));
+            }
+            let _ = files::create_private_directories(&dir);
+            let mut notes = read_notes();
+            notes.push(rest.to_owned());
+            let body: String = notes.iter().map(|n| format!("- {n}\n")).collect();
+            let _ = files::atomic_write_file(&mem_path, &Text::from(body.as_str()))?;
+            return Ok(format!("Saved memory note #{}: {rest}\n", notes.len()));
+        }
+        if sub.eq_ignore_ascii_case("search") {
+            if rest.is_empty() {
+                return Err(Error::type_error("Use /memory search <QUERY>."));
+            }
+            let needle = rest.to_ascii_lowercase();
+            let hits: Vec<(usize, String)> = read_notes()
+                .into_iter()
+                .enumerate()
+                .filter(|(_, n)| n.to_ascii_lowercase().contains(&needle))
+                .collect();
+            if hits.is_empty() {
+                return Ok(format!("No memory notes matched '{rest}'.\n"));
+            }
+            let mut out = format!("Memory matches for '{rest}' ({}):\n", hits.len());
+            for (i, n) in hits {
+                out.push_str(&format!("  #{}  {n}\n", i + 1));
+            }
+            return Ok(out);
+        }
+        if sub.eq_ignore_ascii_case("drop") || sub.eq_ignore_ascii_case("rm") {
+            let idx = rest
+                .trim_start_matches('#')
+                .parse::<usize>()
+                .map_err(|_| Error::type_error("Use /memory drop <N>."))?;
+            let mut notes = read_notes();
+            if idx == 0 || idx > notes.len() {
+                return Err(Error::new(
+                    "Error",
+                    format!("Memory note #{idx} not found."),
+                ));
+            }
+            let removed = notes.remove(idx - 1);
+            let body: String = notes.iter().map(|n| format!("- {n}\n")).collect();
+            let _ = files::atomic_write_file(&mem_path, &Text::from(body.as_str()))?;
+            return Ok(format!("Removed memory note #{idx}: {removed}\n"));
+        }
+        if sub.eq_ignore_ascii_case("clear") {
+            let n = read_notes().len();
+            let _ = fs::remove_file(&mem_path);
+            return Ok(format!("Cleared {n} memory note(s).\n"));
+        }
+        Err(Error::type_error(
+            "Use /memory [list|show|add TEXT|search QUERY|drop N|clear].",
+        ))
+    }
+
+    fn handle_instructions_command(&self, raw_args: &str) -> Result<String, Error> {
+        let base = self
+            .active_repo_root
+            .clone()
+            .unwrap_or_else(|| self.cwd.clone());
+        let mut found: Vec<PathBuf> = Vec::new();
+        for rel in [
+            "AGENTS.md",
+            "CLAUDE.md",
+            ".github/copilot-instructions.md",
+            "docs/FEATURE_SPEC.md",
+        ] {
+            let p = base.join(rel);
+            if p.is_file() {
+                found.push(p);
+            }
+        }
+        let instr_dir = base.join(".github").join("instructions");
+        if let Ok(rd) = fs::read_dir(&instr_dir) {
+            let mut extra: Vec<PathBuf> = rd
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_file())
+                .collect();
+            extra.sort();
+            found.extend(extra);
+        }
+        let mut parts = raw_args.trim().splitn(2, char::is_whitespace);
+        let sub = parts.next().unwrap_or("").trim();
+        let target_arg = parts.next().unwrap_or("").trim();
+        if sub.is_empty() || sub.eq_ignore_ascii_case("list") {
+            if found.is_empty() {
+                return Ok(format!(
+                    "No instruction files discovered in {}.\n",
+                    base.display()
+                ));
+            }
+            let mut out = format!(
+                "Active Repository Instruction Files ({} in {}):\n",
+                found.len(),
+                base.display()
+            );
+            for (i, p) in found.iter().enumerate() {
+                let sz = fs::metadata(p).map_or(0, |m| m.len());
+                let rel = p.strip_prefix(&base).unwrap_or(p);
+                out.push_str(&format!("  #{}  {} ({sz} B)\n", i + 1, rel.display()));
+            }
+            out.push_str("Inspect one with: /instructions show <N|NAME>\n");
+            return Ok(out);
+        }
+        if sub.eq_ignore_ascii_case("show") {
+            let selected = if let Ok(idx) = target_arg.trim_start_matches('#').parse::<usize>() {
+                found.get(idx.saturating_sub(1))
+            } else {
+                let needle = target_arg.to_ascii_lowercase();
+                found.iter().find(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.to_ascii_lowercase().contains(&needle))
+                })
+            }
+            .ok_or_else(|| {
+                Error::new(
+                    "Error",
+                    format!("Instruction file '{target_arg}' not found."),
+                )
+            })?;
+            let raw = fs::read_to_string(selected).map_err(|e| {
+                Error::new("Error", format!("Cannot read {}: {e}", selected.display()))
+            })?;
+            let bounded: String = raw.chars().take(4000).collect();
+            return Ok(format!(
+                "--- {} ---\n{}\n",
+                selected.display(),
+                self.redact_text(&bounded)?
+            ));
+        }
+        Err(Error::type_error("Use /instructions [list|show N|NAME]."))
+    }
+
+    fn handle_skills_command(&self, raw_args: &str) -> Result<String, Error> {
+        let base = self
+            .active_repo_root
+            .clone()
+            .unwrap_or_else(|| self.cwd.clone());
+        let mut skills: Vec<(String, PathBuf)> = Vec::new();
+        for dir in [
+            base.join(".github").join("skills"),
+            base.join("skills"),
+            self.installation.join("skills"),
+        ] {
+            if let Ok(rd) = fs::read_dir(&dir) {
+                for entry in rd.flatten() {
+                    let p = entry.path();
+                    let skill_md = p.join("SKILL.md");
+                    if skill_md.is_file()
+                        && let Some(name) = p.file_name().and_then(|n| n.to_str())
+                        && !skills.iter().any(|(n, _)| n == name)
+                    {
+                        skills.push((name.to_owned(), skill_md));
+                    }
+                }
+            }
+        }
+        skills.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut parts = raw_args.trim().splitn(2, char::is_whitespace);
+        let sub = parts.next().unwrap_or("").trim();
+        let arg = parts.next().unwrap_or("").trim();
+        if sub.is_empty() || sub.eq_ignore_ascii_case("list") {
+            if skills.is_empty() {
+                return Ok("No skill packets discovered.\n".to_owned());
+            }
+            let mut out = format!("Available Skill Packets ({}):\n", skills.len());
+            for (name, path) in &skills {
+                out.push_str(&format!("  - {:<24} {}\n", name, path.display()));
+            }
+            out.push_str("Inspect one with: /skills show <NAME>\n");
+            return Ok(out);
+        }
+        if sub.eq_ignore_ascii_case("show") {
+            let needle = arg.to_ascii_lowercase();
+            let (name, path) = skills
+                .iter()
+                .find(|(n, _)| {
+                    n.eq_ignore_ascii_case(arg) || n.to_ascii_lowercase().contains(&needle)
+                })
+                .ok_or_else(|| Error::new("Error", format!("Skill '{arg}' not found.")))?;
+            let raw = fs::read_to_string(path)
+                .map_err(|e| Error::new("Error", format!("Cannot read {}: {e}", path.display())))?;
+            let bounded: String = raw.chars().take(4000).collect();
+            return Ok(format!(
+                "--- Skill: {name} ({}) ---\n{}\n",
+                path.display(),
+                self.redact_text(&bounded)?
+            ));
+        }
+        Err(Error::type_error("Use /skills [list|show NAME]."))
+    }
+
+    fn handle_fork_command(&mut self, raw_args: &str) -> Result<String, Error> {
+        let tag_in = raw_args.trim();
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let branch_tag = if tag_in.is_empty() {
+            format!("fork-{stamp}")
+        } else {
+            tag_in
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+                .take(48)
+                .collect()
+        };
+        let parent_tag = format!("{branch_tag}-parent");
+        let _ = self.handle_chat_command(&format!("save {parent_tag}"))?;
+        let _ = self.handle_chat_command(&format!("save {branch_tag}"))?;
+        Ok(format!(
+            "Forked session lineage:\n  Parent checkpoint: /chat resume {parent_tag}\n  Active branch:     {branch_tag} ({} turn(s) preserved)\n",
+            self.conversation_turns.len()
+        ))
+    }
+
+    fn handle_test_command(&mut self, raw_args: &str) -> Result<String, Error> {
+        let run_dir = self
+            .active_repo_root
+            .clone()
+            .unwrap_or_else(|| self.cwd.clone());
+        if matches!(self.permission_mode.as_str(), "ask" | "prompt") {
+            let cmd = if raw_args.trim().is_empty() {
+                "/test".to_owned()
+            } else {
+                format!("/test {}", raw_args.trim())
+            };
+            let desc = format!(
+                "Run repository verification tests (`{cmd}`) in {}",
+                run_dir.display()
+            );
+            self.pending_permission = Some(PendingPermission {
+                description: desc.clone(),
+                command: cmd,
+            });
+            return Ok(format!(
+                "⚠ [Permission Required] {desc}\n  Approve? [y] once · [a] always (session) · [n] deny:\n"
+            ));
+        }
+        let filter = raw_args.trim();
+        let cmd_str = if run_dir.join("Cargo.toml").is_file() {
+            if filter.is_empty() {
+                "cargo test --lib -q".to_owned()
+            } else {
+                format!("cargo test --lib {filter} -q")
+            }
+        } else if fs::read_dir(&run_dir).ok().is_some_and(|mut rd| {
+            rd.any(|e| {
+                e.ok().is_some_and(|f| {
+                    let n = f.file_name().to_string_lossy().to_ascii_lowercase();
+                    n.ends_with(".sln") || n.ends_with(".slnx")
+                })
+            })
+        }) {
+            if filter.is_empty() {
+                "dotnet test --verbosity minimal".to_owned()
+            } else {
+                format!("dotnet test --filter \"{filter}\" --verbosity minimal")
+            }
+        } else if run_dir.join("package.json").is_file() {
+            if filter.is_empty() {
+                "npm test".to_owned()
+            } else {
+                format!("npm test -- {filter}")
+            }
+        } else if run_dir.join("pyproject.toml").is_file() || run_dir.join("pytest.ini").is_file() {
+            if filter.is_empty() {
+                "pytest -q".to_owned()
+            } else {
+                format!("pytest -q -k \"{filter}\"")
+            }
+        } else {
+            return Err(Error::new(
+                "Error",
+                format!(
+                    "No recognized test manifest (Cargo.toml, .sln/.slnx, package.json, pyproject.toml) in {}.",
+                    run_dir.display()
+                ),
+            ));
+        };
+        let out = self.execute_bang_shell_command(&cmd_str)?;
+        Ok(format!("[/test -> {cmd_str}]\n{out}"))
+    }
+
+    fn handle_lint_command(&mut self) -> Result<String, Error> {
+        let run_dir = self
+            .active_repo_root
+            .clone()
+            .unwrap_or_else(|| self.cwd.clone());
+        let cmd_str = if run_dir.join("Cargo.toml").is_file() {
+            "cargo clippy --all-targets -- -D warnings"
+        } else if fs::read_dir(&run_dir).ok().is_some_and(|mut rd| {
+            rd.any(|e| {
+                e.ok().is_some_and(|f| {
+                    let n = f.file_name().to_string_lossy().to_ascii_lowercase();
+                    n.ends_with(".sln") || n.ends_with(".slnx")
+                })
+            })
+        }) {
+            "dotnet format --verify-no-changes"
+        } else if run_dir.join("package.json").is_file() {
+            "npm run lint"
+        } else if run_dir.join("pyproject.toml").is_file() {
+            "ruff check ."
+        } else {
+            return Err(Error::new(
+                "Error",
+                format!("No recognized linter manifest in {}.", run_dir.display()),
+            ));
+        };
+        let out = self.execute_bang_shell_command(cmd_str)?;
+        Ok(format!("[/lint -> {cmd_str}]\n{out}"))
+    }
+
+    async fn handle_architect_command(&mut self, raw_args: &str) -> Result<String, Error> {
+        let ask = raw_args.trim();
+        if ask.is_empty() {
+            return Err(Error::type_error("Use /architect <ASK>."));
+        }
+        let prev_mode = self.permission_mode.clone();
+        self.permission_mode = "plan".to_owned();
+        let framed = format!(
+            "Read-only architecture and implementation plan (do NOT edit or write any product code files; output a crisp, verifiable design & step-by-step plan):\n\n{ask}"
+        );
+        let res = if self.has_configured_endpoint() {
+            match self.run_agentic_nlp_turn(&framed).await? {
+                Some(out) => Ok(out),
+                None => self.run_question_text(&framed).await,
+            }
+        } else {
+            Ok(format!(
+                "[Architect Plan-Only Mode] No LLM endpoint configured; captured ask: {ask}\n"
+            ))
+        };
+        self.permission_mode = prev_mode;
+        res
+    }
+
+    fn handle_statusline_command(&mut self, raw_args: &str) -> Result<String, Error> {
+        let arg = raw_args.trim().to_ascii_lowercase();
+        match arg.as_str() {
+            "" | "status" => Ok(format!(
+                "Statusline density: {} (options: full, compact, minimal)\n",
+                self.statusline_density
+            )),
+            "full" | "compact" | "minimal" => {
+                self.statusline_density = arg.clone();
+                self.save_ui_prefs();
+                Ok(format!("Switched statusline density -> {arg}\n"))
+            }
+            _ => Err(Error::type_error("Use /statusline [full|compact|minimal].")),
+        }
+    }
+
+    fn handle_share_command(&self, raw_args: &str) -> Result<String, Error> {
+        let mut parts = raw_args.split_whitespace();
+        let first = parts.next().unwrap_or("md");
+        let (fmt, custom) =
+            if first.eq_ignore_ascii_case("md") || first.eq_ignore_ascii_case("json") {
+                (first.to_ascii_lowercase(), parts.next())
+            } else {
+                ("md".to_owned(), Some(first))
+            };
+        let target = if let Some(p) = custom {
+            paths::resolve(&self.cwd, Path::new(p))?
+        } else {
+            let dir = self.session_storage_root().join("shares");
+            let _ = fs::create_dir_all(&dir);
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            dir.join(format!("recap-{stamp}.{fmt}"))
+        };
+        if let Some(parent) = target.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let body = if fmt == "json" {
+            let turns: Vec<Value> = self
+                .conversation_turns
+                .iter()
+                .enumerate()
+                .map(|(i, t)| {
+                    Value::object(vec![
+                        ("turn", Value::Number((i + 1) as f64)),
+                        (
+                            "user",
+                            Value::string(&self.redact_text(&t.user).unwrap_or_default()),
+                        ),
+                        (
+                            "assistant",
+                            Value::string(&self.redact_text(&t.assistant).unwrap_or_default()),
+                        ),
+                    ])
+                })
+                .collect();
+            Value::object(vec![
+                ("workspace", Value::string(&self.cwd.display().to_string())),
+                ("model", Value::string(&self.active_model_label())),
+                ("state", Value::string(&self.last_turn_state)),
+                ("turns", Value::Array(turns)),
+            ])
+            .pretty()
+        } else {
+            let mut md = format!(
+                "# Roster Redacted Session Recap\n\n- **Workspace:** `{}`\n- **Model:** `{}`\n- **State:** `{}` · **Turns:** {} · **Tools:** {}\n\n",
+                self.cwd.display(),
+                self.active_model_label(),
+                self.last_turn_state,
+                self.conversation_turns.len(),
+                self.session_tool_calls
+            );
+            for (i, t) in self.conversation_turns.iter().enumerate() {
+                let u = self.redact_text(&t.user).unwrap_or_default();
+                let a = self.redact_text(&t.assistant).unwrap_or_default();
+                md.push_str(&format!(
+                    "## Turn {}\n\n**User:** {u}\n\n**Assistant:**\n{a}\n\n",
+                    i + 1
+                ));
+            }
+            md
+        };
+        fs::write(&target, body.as_bytes())
+            .map_err(|e| Error::new("Error", format!("Failed to write share file: {e}")))?;
+        Ok(format!(
+            "Saved secret-redacted session recap ({fmt}) -> {} (local-only; never auto-published)\n",
+            target.display()
+        ))
+    }
+
+    fn handle_walkthrough_command(&self) -> String {
+        let base = self
+            .active_repo_root
+            .clone()
+            .unwrap_or_else(|| self.cwd.clone());
+        let git_st = run_banner_git(
+            &base,
+            &["-c", "safe.directory=*", "--no-pager", "status", "-sb"],
+        )
+        .unwrap_or_else(|_| "(not a git repository)".to_owned());
+        let bg_entries: Vec<BackgroundAgentEntry> = match self.bg_agents.lock() {
+            Ok(g) => g.clone(),
+            Err(p) => p.into_inner().clone(),
+        };
+        let elapsed = format_elapsed_compact(self.session_started_at.elapsed().as_secs_f64());
+        let title_hdr = self
+            .session_title
+            .as_deref()
+            .map(|t| format!(" — {t}"))
+            .unwrap_or_default();
+        let mut out = format!(
+            "# Session Evidence Walkthrough{title_hdr} ({elapsed})\n\n\
+             - **Workspace:** `{}`\n\
+             - **Active Model:** `{}` · **State:** `{}`\n\
+             - **Completed Turns:** {} · **Tool Calls:** {} · **Sub-Agents:** {}\n\n\
+             ## Working Tree State\n{}\n",
+            base.display(),
+            self.active_model_label(),
+            self.last_turn_state,
+            self.turn_history.len(),
+            self.session_tool_calls,
+            bg_entries.len(),
+            git_st.trim_end()
+        );
+        if !self.turn_history.is_empty() {
+            out.push_str("\n## Recent Turns\n");
+            let start = self.turn_history.len().saturating_sub(8);
+            for t in &self.turn_history[start..] {
+                let p: String = t.prompt.chars().take(72).collect();
+                out.push_str(&format!(
+                    "- #{} [{}] {} ({} tool(s)) — {p}\n",
+                    t.turn_no,
+                    t.status,
+                    format_elapsed_compact(t.duration_ms as f64 / 1000.0),
+                    t.tool_calls
+                ));
+            }
+        }
+        out
+    }
+
+    fn handle_agents_command(&mut self, raw_args: &str) -> Result<String, Error> {
+        let mut parts = raw_args.splitn(3, char::is_whitespace);
+        let sub = parts.next().unwrap_or("").trim();
+        let arg1 = parts.next().unwrap_or("").trim();
+        let arg2 = parts.next().unwrap_or("").trim();
+        if sub.is_empty() || sub.eq_ignore_ascii_case("list") {
+            let entries: Vec<BackgroundAgentEntry> = match self.bg_agents.lock() {
+                Ok(g) => g.clone(),
+                Err(p) => p.into_inner().clone(),
+            };
+            let running_n = entries.iter().filter(|e| e.status == "running").count();
+            let mut out = format!(
+                "Active & Recent Agents ({running_n} running, {} total in session):\n",
+                entries.len()
+            );
+            if entries.is_empty() {
+                out.push_str(
+                    "  (none in this session — spawn one with /bg <ASK> to run agents concurrently)\n",
+                );
+            } else {
+                for e in &entries {
+                    let icon = match e.status.as_str() {
+                        "running" => "⚡",
+                        "done" => "✓",
+                        "cancelled" => "⊘",
+                        _ => "✗",
+                    };
+                    let elapsed = e
+                        .finished_at
+                        .map(|f| f.duration_since(e.started_at))
+                        .unwrap_or_else(|| e.started_at.elapsed())
+                        .as_secs_f64();
+                    let repo = e
+                        .cwd
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("workspace");
+                    let preview: String = e.prompt.chars().take(60).collect();
+                    out.push_str(&format!(
+                        "  #{:<2} {icon} {:<9} {:<6} │ {:<18} │ {:<16} │ {preview}\n",
+                        e.id,
+                        e.status,
+                        format_elapsed_compact(elapsed),
+                        e.model,
+                        repo
+                    ));
+                }
+            }
+            let root = self.current_root();
+            let wt_dir = root.join(".worktrees");
+            if let Ok(rd) = fs::read_dir(&wt_dir) {
+                let wts: Vec<String> = rd
+                    .filter_map(Result::ok)
+                    .filter(|e| e.path().is_dir())
+                    .filter_map(|e| e.file_name().into_string().ok())
+                    .take(10)
+                    .collect();
+                if !wts.is_empty() {
+                    out.push_str(&format!(
+                        "\nWorktree Sessions ({}): {}\n",
+                        wts.len(),
+                        wts.join(", ")
+                    ));
+                }
+            }
+            out.push_str(
+                "\nCommands: /agents <id> · /agents tail <id> [N] · /agents steer <id> <msg> · /agents cancel <id> · /agents attach <id> · /agents clean\n",
+            );
+            return Ok(out);
+        }
+        if sub.eq_ignore_ascii_case("top") || sub.eq_ignore_ascii_case("dashboard") {
+            let entries: Vec<BackgroundAgentEntry> = match self.bg_agents.lock() {
+                Ok(g) => g.clone(),
+                Err(p) => p.into_inner().clone(),
+            };
+            let working: Vec<&BackgroundAgentEntry> = entries
+                .iter()
+                .filter(|e| e.status == "running" || e.status == "waiting")
+                .collect();
+            let done: Vec<&BackgroundAgentEntry> =
+                entries.iter().filter(|e| e.status == "done").collect();
+            let failed: Vec<&BackgroundAgentEntry> =
+                entries.iter().filter(|e| e.status == "failed").collect();
+            let cancelled: Vec<&BackgroundAgentEntry> =
+                entries.iter().filter(|e| e.status == "cancelled").collect();
+            let mut out = format!(
+                "Sub-Agents Command Center — {} working · {} done · {} failed · {} cancelled\n",
+                working.len(),
+                done.len(),
+                failed.len(),
+                cancelled.len()
+            );
+            let append_bucket = |buf: &mut String, title: &str, items: &[&BackgroundAgentEntry]| {
+                if items.is_empty() {
+                    return;
+                }
+                buf.push_str(&format!("\n{title} ({}):\n", items.len()));
+                for e in items {
+                    let elapsed = e
+                        .finished_at
+                        .map(|f| f.duration_since(e.started_at))
+                        .unwrap_or_else(|| e.started_at.elapsed())
+                        .as_secs_f64();
+                    let dep = e
+                        .depends_on
+                        .map(|d| format!(" after:#{d}"))
+                        .unwrap_or_default();
+                    let prof = e.profile_id.as_deref().unwrap_or("default");
+                    let last_line = e
+                        .output_lines
+                        .last()
+                        .map(|l| l.chars().take(68).collect::<String>())
+                        .unwrap_or_default();
+                    let ask_prev: String = e.prompt.chars().take(54).collect();
+                    buf.push_str(&format!(
+                        "  #{:<2} [{:<8}@{:<14}{dep}] {:<6} │ {ask_prev}\n      last: {last_line}\n",
+                        e.id,
+                        e.role,
+                        prof,
+                        format_elapsed_compact(elapsed),
+                    ));
+                }
+            };
+            append_bucket(&mut out, "● WORKING / WAITING", &working);
+            append_bucket(&mut out, "✗ FAILED (recover: /agents retry <ID>)", &failed);
+            append_bucket(&mut out, "✓ COMPLETED", &done);
+            append_bucket(&mut out, "⊘ CANCELLED", &cancelled);
+            if entries.is_empty() {
+                out.push_str(
+                    "\n  (no sub-agents yet — run /agents spawn [--role R] [--profile P] [--after ID] <ASK>)\n",
+                );
+            }
+            out.push_str(
+                "\nActions: /agents spawn ... · /agents after <ID> <ASK> · /agents logs <ID> [N] · /agents summary · /agents kill <ID|all>\n",
+            );
+            return Ok(out);
+        }
+        if sub.eq_ignore_ascii_case("spawn") {
+            let rest = raw_args.trim().strip_prefix(sub).unwrap_or("").trim();
+            return self.handle_bg_command(rest);
+        }
+        if sub.eq_ignore_ascii_case("after") {
+            let dep_id = arg1
+                .trim_start_matches('#')
+                .parse::<usize>()
+                .map_err(|_| Error::type_error("Use /agents after <ID> <ASK>."))?;
+            if arg2.is_empty() {
+                return Err(Error::type_error("Use /agents after <ID> <ASK>."));
+            }
+            return self.spawn_bg_agent_full(arg2, None, "worker", Some(dep_id), None);
+        }
+        if sub.eq_ignore_ascii_case("summary") {
+            let entries: Vec<BackgroundAgentEntry> = match self.bg_agents.lock() {
+                Ok(g) => g.clone(),
+                Err(p) => p.into_inner().clone(),
+            };
+            if entries.is_empty() {
+                return Ok("No sub-agents in this session to summarize.\n".to_owned());
+            }
+            let done_n = entries.iter().filter(|e| e.status == "done").count();
+            let fail_n = entries.iter().filter(|e| e.status == "failed").count();
+            let run_n = entries
+                .iter()
+                .filter(|e| e.status == "running" || e.status == "waiting")
+                .count();
+            let header = if fail_n > 0 && done_n > 0 {
+                format!(
+                    "◐ PARTIAL Sub-Agent Rollup: {done_n} done · {fail_n} failed · {run_n} active\n"
+                )
+            } else {
+                format!("Sub-Agent Rollup: {done_n} done · {fail_n} failed · {run_n} active\n")
+            };
+            let mut out = header;
+            for e in &entries {
+                let elapsed = e
+                    .finished_at
+                    .map(|f| f.duration_since(e.started_at))
+                    .unwrap_or_else(|| e.started_at.elapsed())
+                    .as_secs_f64();
+                let icon = match e.status.as_str() {
+                    "running" | "waiting" => "⚡",
+                    "done" => "✓",
+                    "cancelled" => "⊘",
+                    _ => "✗",
+                };
+                let snippet = e
+                    .output_lines
+                    .iter()
+                    .rev()
+                    .find(|l| !l.trim().is_empty() && !l.starts_with("[started]"))
+                    .map(|l| l.chars().take(90).collect::<String>())
+                    .unwrap_or_else(|| "(no output yet)".to_owned());
+                out.push_str(&format!(
+                    "  #{:<2} {icon} {:<9} ({:<6}) [{}] -> {snippet}\n",
+                    e.id,
+                    e.status,
+                    format_elapsed_compact(elapsed),
+                    e.role
+                ));
+            }
+            return Ok(out);
+        }
+        if (sub.eq_ignore_ascii_case("kill") || sub.eq_ignore_ascii_case("cancel"))
+            && arg1.eq_ignore_ascii_case("all")
+        {
+            let guard = match self.bg_agents.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            let mut count = 0_usize;
+            for e in guard
+                .iter()
+                .filter(|e| e.status == "running" || e.status == "waiting")
+            {
+                let _ = e.cancel.cancel(crate::cancel::Reason::Cancelled);
+                count += 1;
+            }
+            return Ok(format!(
+                "Sent cancel signal to {count} active sub-agent(s).\n"
+            ));
+        }
+        if sub.eq_ignore_ascii_case("tree") {
+            let entries: Vec<BackgroundAgentEntry> = match self.bg_agents.lock() {
+                Ok(g) => g.clone(),
+                Err(p) => p.into_inner().clone(),
+            };
+            let running_n = entries.iter().filter(|e| e.status == "running").count();
+            let repo = self
+                .active_repo_root
+                .as_ref()
+                .unwrap_or(&self.cwd)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("workspace");
+            let mut out = format!(
+                "Roster Orchestration Tree ({running_n} sub-agent(s) running · {} queued · state: {}):\n",
+                self.ask_queue.len(),
+                self.last_turn_state
+            );
+            out.push_str(&format!(
+                "├─ [foreground] {repo} · model={} · mode={} · turns={}\n",
+                self.active_model_label(),
+                self.permission_mode,
+                self.turn_count
+            ));
+            if entries.is_empty() {
+                out.push_str("└─ [sub-agents] (none — spawn with /bg [--profile ID] <ASK> or /distribute ASK1 ; ASK2)\n");
+            } else {
+                for (idx, e) in entries.iter().enumerate() {
+                    let branch_char = if idx + 1 == entries.len() {
+                        "└─"
+                    } else {
+                        "├─"
+                    };
+                    let icon = match e.status.as_str() {
+                        "running" => "⚡",
+                        "done" => "✓",
+                        "cancelled" => "⊘",
+                        _ => "✗",
+                    };
+                    let elapsed = e
+                        .finished_at
+                        .map(|f| f.duration_since(e.started_at))
+                        .unwrap_or_else(|| e.started_at.elapsed())
+                        .as_secs_f64();
+                    let prof = e.profile_id.as_deref().unwrap_or("default");
+                    let preview: String = e.prompt.chars().take(54).collect();
+                    out.push_str(&format!(
+                        "{branch_char} #{:<2} {icon} {:<9} [{}@{prof}] {} · {} tool(s) — {preview}\n",
+                        e.id,
+                        e.status,
+                        e.role,
+                        format_elapsed_compact(elapsed),
+                        e.tool_calls
+                    ));
+                }
+            }
+            return Ok(out);
+        }
+        if sub.eq_ignore_ascii_case("wait") {
+            let target_all = arg1.is_empty() || arg1.eq_ignore_ascii_case("all");
+            let target_id = if target_all {
+                None
+            } else {
+                Some(
+                    arg1.trim_start_matches('#')
+                        .parse::<usize>()
+                        .map_err(|_| Error::type_error("Use /agents wait [ID|all]."))?,
+                )
+            };
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            loop {
+                let still_running = {
+                    let guard = match self.bg_agents.lock() {
+                        Ok(g) => g,
+                        Err(p) => p.into_inner(),
+                    };
+                    match target_id {
+                        Some(id) => guard.iter().any(|e| e.id == id && e.status == "running"),
+                        None => guard.iter().any(|e| e.status == "running"),
+                    }
+                };
+                if !still_running || std::time::Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(120));
+            }
+            return self.handle_agents_command("tree");
+        }
+        if sub.eq_ignore_ascii_case("broadcast") {
+            let msg = raw_args.trim().strip_prefix(sub).unwrap_or("").trim();
+            if msg.is_empty() {
+                return Err(Error::type_error("Use /agents broadcast <MESSAGE>."));
+            }
+            let guard = match self.bg_agents.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            let mut sent = 0_usize;
+            for entry in guard.iter().filter(|e| e.status == "running") {
+                match entry.steering_inbox.lock() {
+                    Ok(mut q) => q.push_back(msg.to_owned()),
+                    Err(p) => p.into_inner().push_back(msg.to_owned()),
+                }
+                sent += 1;
+            }
+            return Ok(format!(
+                "Broadcast steering directive to {sent} running sub-agent(s): {msg}\n"
+            ));
+        }
+        if sub.eq_ignore_ascii_case("clean") {
+            let mut guard = match self.bg_agents.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            let before = guard.len();
+            guard.retain(|e| e.status == "running");
+            let removed = before.saturating_sub(guard.len());
+            return Ok(format!(
+                "Cleaned {removed} completed background agent record(s) ({} still running).\n",
+                guard.len()
+            ));
+        }
+        let (action, id_str, rest) = if sub.parse::<usize>().is_ok() {
+            ("inspect", sub, arg1)
+        } else {
+            (sub, arg1, arg2)
+        };
+        let target_id = id_str.trim_start_matches('#').parse::<usize>().map_err(|_| {
+            Error::type_error(
+                "Use /agents [list|inspect ID|tail ID [N]|steer ID MSG|cancel ID|attach ID|clean].",
+            )
+        })?;
+        if action.eq_ignore_ascii_case("cancel") || action.eq_ignore_ascii_case("kill") {
+            let guard = match self.bg_agents.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            let entry = guard.iter().find(|e| e.id == target_id).ok_or_else(|| {
+                Error::new("Error", format!("Background agent #{target_id} not found."))
+            })?;
+            let _ = entry.cancel.cancel(crate::cancel::Reason::Cancelled);
+            return Ok(format!(
+                "Sent cancel signal to background agent #{target_id}.\n"
+            ));
+        }
+        if action.eq_ignore_ascii_case("steer") {
+            if rest.is_empty() {
+                return Err(Error::type_error("Use /agents steer <ID> <MESSAGE>."));
+            }
+            let guard = match self.bg_agents.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            let entry = guard.iter().find(|e| e.id == target_id).ok_or_else(|| {
+                Error::new("Error", format!("Background agent #{target_id} not found."))
+            })?;
+            match entry.steering_inbox.lock() {
+                Ok(mut q) => q.push_back(rest.to_owned()),
+                Err(p) => p.into_inner().push_back(rest.to_owned()),
+            }
+            return Ok(format!(
+                "Queued steering directive for agent #{target_id}: {rest}\n"
+            ));
+        }
+        if action.eq_ignore_ascii_case("attach") {
+            let target_cwd = {
+                let guard = match self.bg_agents.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                guard
+                    .iter()
+                    .find(|e| e.id == target_id)
+                    .map(|e| e.cwd.clone())
+                    .ok_or_else(|| {
+                        Error::new("Error", format!("Background agent #{target_id} not found."))
+                    })?
+            };
+            self.cwd = target_cwd.clone();
+            self.active_repo_root = Some(target_cwd.clone());
+            return Ok(format!(
+                "Attached active workspace to agent #{target_id} -> {}\n",
+                target_cwd.display()
+            ));
+        }
+        let entry = {
+            let guard = match self.bg_agents.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            guard
+                .iter()
+                .find(|e| e.id == target_id)
+                .cloned()
+                .ok_or_else(|| {
+                    Error::new("Error", format!("Background agent #{target_id} not found."))
+                })?
+        };
+        if action.eq_ignore_ascii_case("retry") {
+            let prev_cwd = self.active_repo_root.clone();
+            self.active_repo_root = Some(entry.cwd.clone());
+            let res = self.spawn_bg_agent_with_options(
+                &entry.prompt,
+                entry.profile_id.as_deref(),
+                &entry.role,
+            );
+            self.active_repo_root = prev_cwd;
+            return res;
+        }
+        if action.eq_ignore_ascii_case("ask") || action.eq_ignore_ascii_case("continue") {
+            if rest.is_empty() {
+                return Err(Error::type_error("Use /agents ask <ID> <FOLLOWUP>."));
+            }
+            let tail_start = entry.output_lines.len().saturating_sub(25);
+            let prior_tail = entry.output_lines[tail_start..].join("\n");
+            let prev_cwd = self.active_repo_root.clone();
+            self.active_repo_root = Some(entry.cwd.clone());
+            let combined = format!(
+                "Continuing prior sub-agent #{} ({}) task `{}`.\nPrior output excerpt:\n{}\n\nFollow-up instruction: {rest}",
+                entry.id, entry.role, entry.prompt, prior_tail
+            );
+            let res = self.spawn_bg_agent_with_options(
+                &combined,
+                entry.profile_id.as_deref(),
+                &entry.role,
+            );
+            self.active_repo_root = prev_cwd;
+            return res;
+        }
+        if action.eq_ignore_ascii_case("diff") {
+            let target_s = entry.cwd.display().to_string();
+            let st = StdCommand::new("git")
+                .args(["-c", "safe.directory=*", "-C", &target_s, "status", "-sb"])
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                .unwrap_or_default();
+            let df = StdCommand::new("git")
+                .args(["-c", "safe.directory=*", "-C", &target_s, "diff", "--stat"])
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                .unwrap_or_default();
+            return Ok(format!(
+                "--- Agent #{} git workspace ({}) ---\n{st}{df}",
+                entry.id,
+                entry.cwd.display()
+            ));
+        }
+        if action.eq_ignore_ascii_case("tail") || action.eq_ignore_ascii_case("logs") {
+            let n = rest.parse::<usize>().unwrap_or(30).clamp(1, 200);
+            let start = entry.output_lines.len().saturating_sub(n);
+            let body = entry.output_lines[start..].join("\n");
+            return Ok(format!(
+                "--- Agent #{} ({}) last {} line(s) ---\n{body}\n",
+                entry.id,
+                entry.status,
+                entry.output_lines.len().saturating_sub(start)
+            ));
+        }
+        let elapsed = entry
+            .finished_at
+            .map(|f| f.duration_since(entry.started_at))
+            .unwrap_or_else(|| entry.started_at.elapsed())
+            .as_secs_f64();
+        let pending_steers = match entry.steering_inbox.lock() {
+            Ok(q) => q.len(),
+            Err(p) => p.into_inner().len(),
+        };
+        let tail_start = entry.output_lines.len().saturating_sub(40);
+        let tail = entry.output_lines[tail_start..].join("\n");
+        Ok(format!(
+            "Agent #{} [{}]\n  Model:     {}\n  Workspace: {}\n  Elapsed:   {}\n  Tools:     {} · Pending steers: {}\n  Prompt:    {}\n\n--- Output ---\n{tail}\n",
+            entry.id,
+            entry.status,
+            entry.model,
+            entry.cwd.display(),
+            format_elapsed_compact(elapsed),
+            entry.tool_calls,
+            pending_steers,
+            entry.prompt
+        ))
+    }
+
+    fn handle_cost_command(&self) -> String {
+        let model = self.active_model_label();
+        let base_url = self
+            .config
+            .get("llm")
+            .and_then(|l| l.get("base_url"))
+            .and_then(Value::as_string)
+            .and_then(|t| t.to_utf8().ok())
+            .unwrap_or_default();
+        let is_local = base_url.contains("127.0.0.1")
+            || base_url.contains("localhost")
+            || base_url.contains("192.168.")
+            || base_url.contains("10.");
+        let cloud_equiv = (self.session_prompt_tokens as f64 / 1_000_000.0) * 3.0
+            + (self.session_completion_tokens as f64 / 1_000_000.0) * 15.0;
+        let actual_cost = if is_local { 0.0 } else { cloud_equiv };
+        let elapsed = format_elapsed_compact(self.session_started_at.elapsed().as_secs_f64());
+        format!(
+            "Session Cost & Efficiency ({elapsed}):\n  Active model:       {model} ({})\n  Turns / Tools:      {} turn(s) · {} tool call(s)\n  Tokens:             {} prompt · {} completion\n  Actual spend:       ${actual_cost:.4}\n  Cloud API equiv:    ${cloud_equiv:.4} (saved ${:.4} on local/LAN hardware)\n",
+            if is_local {
+                "local/LAN $0"
+            } else {
+                "remote API"
+            },
+            self.turn_count,
+            self.session_tool_calls,
+            format_context_compact(self.session_prompt_tokens),
+            format_context_compact(self.session_completion_tokens),
+            if is_local { cloud_equiv } else { 0.0 }
+        )
+    }
+
+    fn handle_pin_command(&mut self, raw_args: &str) -> Result<String, Error> {
+        let arg = raw_args.trim();
+        if arg.is_empty() {
+            if self.pinned_files.is_empty() {
+                return Ok(
+                    "No pinned files. Use /pin <path> to keep a file in context across turns.\n"
+                        .to_owned(),
+                );
+            }
+            let mut out = format!("Pinned Context Files ({}):\n", self.pinned_files.len());
+            for (i, p) in self.pinned_files.iter().enumerate() {
+                out.push_str(&format!("  #{}  {}\n", i + 1, p.display()));
+            }
+            return Ok(out);
+        }
+        let base = self
+            .active_repo_root
+            .clone()
+            .unwrap_or_else(|| self.cwd.clone());
+        let resolved = paths::resolve(&base, Path::new(arg))?;
+        if !resolved.is_file() {
+            return Err(Error::new(
+                "Error",
+                format!("File not found: {}", resolved.display()),
+            ));
+        }
+        if !self.pinned_files.contains(&resolved) {
+            self.pinned_files.push(resolved.clone());
+        }
+        Ok(format!(
+            "📌 Pinned {} ({} total pinned file(s)).\n",
+            resolved.display(),
+            self.pinned_files.len()
+        ))
+    }
+
+    fn handle_unpin_command(&mut self, raw_args: &str) -> Result<String, Error> {
+        let arg = raw_args.trim();
+        if arg.is_empty() {
+            return Err(Error::type_error("Use /unpin <PATH|INDEX|all>."));
+        }
+        if arg.eq_ignore_ascii_case("all") {
+            let n = self.pinned_files.len();
+            self.pinned_files.clear();
+            return Ok(format!("Unpinned all {n} file(s).\n"));
+        }
+        if let Ok(idx) = arg.trim_start_matches('#').parse::<usize>()
+            && idx >= 1
+            && idx <= self.pinned_files.len()
+        {
+            let removed = self.pinned_files.remove(idx - 1);
+            return Ok(format!("Unpinned {}.\n", removed.display()));
+        }
+        let base = self
+            .active_repo_root
+            .clone()
+            .unwrap_or_else(|| self.cwd.clone());
+        let resolved = paths::resolve(&base, Path::new(arg)).ok();
+        let before = self.pinned_files.len();
+        self.pinned_files
+            .retain(|p| resolved.as_ref() != Some(p) && !p.display().to_string().ends_with(arg));
+        let removed = before.saturating_sub(self.pinned_files.len());
+        if removed == 0 {
+            return Err(Error::new(
+                "Error",
+                format!("Pinned file '{arg}' not found."),
+            ));
+        }
+        Ok(format!(
+            "Unpinned {removed} file(s) ({} remaining).\n",
+            self.pinned_files.len()
+        ))
+    }
+
+    fn handle_todos_command(&mut self, raw_args: &str) -> Result<String, Error> {
+        let mut parts = raw_args.splitn(2, char::is_whitespace);
+        let sub = parts.next().unwrap_or("").trim();
+        let rest = parts.next().unwrap_or("").trim();
+        if sub.is_empty() || sub.eq_ignore_ascii_case("list") {
+            if self.session_todos.is_empty() {
+                return Ok(
+                    "Session checklist is empty. Use /todos add <TEXT> to add an item.\n"
+                        .to_owned(),
+                );
+            }
+            let done_n = self.session_todos.iter().filter(|(d, _)| *d).count();
+            let mut out = format!(
+                "Session Checklist ({done_n}/{} done):\n",
+                self.session_todos.len()
+            );
+            for (i, (done, text)) in self.session_todos.iter().enumerate() {
+                let mark = if *done { "[x]" } else { "[ ]" };
+                out.push_str(&format!("  #{} {mark} {text}\n", i + 1));
+            }
+            return Ok(out);
+        }
+        if sub.eq_ignore_ascii_case("add") {
+            if rest.is_empty() {
+                return Err(Error::type_error("Use /todos add <TEXT>."));
+            }
+            self.session_todos.push((false, rest.to_owned()));
+            return Ok(format!(
+                "Added todo #{}: {rest}\n",
+                self.session_todos.len()
+            ));
+        }
+        if sub.eq_ignore_ascii_case("done") || sub.eq_ignore_ascii_case("toggle") {
+            let idx = rest
+                .trim_start_matches('#')
+                .parse::<usize>()
+                .map_err(|_| Error::type_error("Use /todos done <N>."))?;
+            let item = self
+                .session_todos
+                .get_mut(idx.saturating_sub(1))
+                .ok_or_else(|| Error::new("Error", format!("Todo #{idx} not found.")))?;
+            item.0 = !item.0;
+            let state = if item.0 { "done" } else { "open" };
+            return Ok(format!("Marked todo #{idx} {state}: {}\n", item.1));
+        }
+        if sub.eq_ignore_ascii_case("drop") || sub.eq_ignore_ascii_case("rm") {
+            let idx = rest
+                .trim_start_matches('#')
+                .parse::<usize>()
+                .map_err(|_| Error::type_error("Use /todos drop <N>."))?;
+            if idx == 0 || idx > self.session_todos.len() {
+                return Err(Error::new("Error", format!("Todo #{idx} not found.")));
+            }
+            let removed = self.session_todos.remove(idx - 1);
+            return Ok(format!("Removed todo #{idx}: {}\n", removed.1));
+        }
+        if sub.eq_ignore_ascii_case("clear") {
+            let n = self.session_todos.len();
+            self.session_todos.clear();
+            return Ok(format!("Cleared {n} session checklist item(s).\n"));
+        }
+        self.session_todos.push((false, raw_args.trim().to_owned()));
+        Ok(format!(
+            "Added todo #{}: {}\n",
+            self.session_todos.len(),
+            raw_args.trim()
+        ))
+    }
+
+    fn handle_theme_command(&mut self, raw_args: &str) -> Result<String, Error> {
+        let arg = raw_args.trim().to_ascii_lowercase();
+        if arg.is_empty() {
+            return Ok(format!(
+                "Theme: {} (options: default, minimal, vivid, plain)\n",
+                self.theme
+            ));
+        }
+        match arg.as_str() {
+            "default" | "minimal" | "vivid" | "plain" => {
+                self.theme = arg.clone();
+                self.color = arg != "plain";
+                self.save_ui_prefs();
+                Ok(format!("Switched terminal theme -> {arg}\n"))
+            }
+            _ => Err(Error::type_error(
+                "Use /theme [default|minimal|vivid|plain].",
+            )),
+        }
+    }
+
+    pub fn record_event(&mut self, summary: String) {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        if self.event_log.len() >= 200 {
+            self.event_log.pop_front();
+        }
+        self.event_log.push_back(format!("[{ts}] {summary}"));
+    }
+
+    pub fn format_event_ring_buffer(&self, limit: usize) -> String {
+        if self.event_log.is_empty() {
+            return "Orchestration Event Ring Buffer: empty (events record as seats, tools, routes, benchmarks, and autonomy ticks execute).\n".to_owned();
+        }
+        let skip = self.event_log.len().saturating_sub(limit);
+        let lines: Vec<String> = self
+            .event_log
+            .iter()
+            .skip(skip)
+            .map(|e| format!("  {e}"))
+            .collect();
+        format!(
+            "Orchestration Event Ring Buffer (showing {} of {}):\n{}\n",
+            lines.len(),
+            self.event_log.len(),
+            lines.join("\n")
+        )
+    }
+
+    fn load_fleet_benchmarks(&self) -> std::collections::BTreeMap<String, FleetBenchmarkEntry> {
+        let mut map = std::collections::BTreeMap::new();
+        let path = self.session_storage_root().join("fleet-benchmarks.json");
+        let Ok(raw) = fs::read_to_string(&path) else {
+            return map;
+        };
+        let Ok(parsed) = crate::json::parse(&Text::from(raw.as_str())) else {
+            return map;
+        };
+        let Some(items) = domain::items(&parsed) else {
+            return map;
+        };
+        for item in items {
+            let profile_id = clean_display(item.get("profile_id"), "");
+            if profile_id.is_empty() {
+                continue;
+            }
+            let model = clean_display(item.get("model"), "-");
+            let latency_ms = domain::safe_integer(item.get("latency_ms")).unwrap_or(0);
+            let completion_tokens =
+                domain::safe_integer(item.get("completion_tokens")).unwrap_or(0);
+            let tok_per_sec = item
+                .get("tok_per_sec")
+                .and_then(|v| match v {
+                    Value::Number(n) => Some(*n),
+                    _ => None,
+                })
+                .unwrap_or(0.0);
+            let status = clean_display(item.get("status"), "unknown");
+            map.insert(
+                profile_id.clone(),
+                FleetBenchmarkEntry {
+                    profile_id,
+                    model,
+                    latency_ms,
+                    completion_tokens,
+                    tok_per_sec,
+                    status,
+                },
+            );
+        }
+        map
+    }
+
+    fn save_fleet_benchmarks(&self, entries: &[FleetBenchmarkEntry]) -> Result<(), Error> {
+        let dir = self.session_storage_root();
+        let _ = files::create_private_directories(&dir);
+        let path = dir.join("fleet-benchmarks.json");
+        let arr = Value::Array(
+            entries
+                .iter()
+                .map(|e| {
+                    Value::object(vec![
+                        ("profile_id", Value::string(&e.profile_id)),
+                        ("model", Value::string(&e.model)),
+                        ("latency_ms", Value::Number(e.latency_ms as f64)),
+                        (
+                            "completion_tokens",
+                            Value::Number(e.completion_tokens as f64),
+                        ),
+                        ("tok_per_sec", Value::Number(e.tok_per_sec)),
+                        ("status", Value::string(&e.status)),
+                    ])
+                })
+                .collect(),
+        );
+        let _ =
+            files::atomic_write_file(&path, &Text::from(format!("{}\n", arr.pretty()).as_str()))?;
+        Ok(())
+    }
+
+    pub async fn benchmark_fleet_endpoints(&mut self) -> Result<String, Error> {
+        let root = self.current_root();
+        let fleet =
+            crate::fleet::load_with_env(&root, Some(&self.installation), Some(&self.environment))?;
+        let Ok(client) = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(15))
+            .build()
+        else {
+            return Err(Error::new(
+                "Error",
+                "Failed to initialize HTTP benchmark client",
+            ));
+        };
+        let mut results = Vec::new();
+        let mut out = String::from(
+            "=== Live 1-to-N Hardware Fleet Benchmark (POST /chat/completions, max_tokens=24) ===\n",
+        );
+        for p in fleet.profiles() {
+            let v = p.as_value();
+            let id = clean_display(v.get("id"), "-");
+            let model = clean_display(v.get("model"), "-");
+            let url = clean_display(v.get("base_url"), "");
+            let api_key_env = clean_display(v.get("api_key_env"), "");
+            let trimmed = url.trim().trim_end_matches('/');
+            let endpoint = format!("{trimmed}/chat/completions");
+            let body = Value::object(vec![
+                ("model", Value::string(&model)),
+                ("max_tokens", Value::Number(24.0)),
+                ("temperature", Value::Number(0.0)),
+                (
+                    "messages",
+                    Value::Array(vec![Value::object(vec![
+                        ("role", Value::string("user")),
+                        (
+                            "content",
+                            Value::string("Reply with 12 words confirming readiness for Rust, Python, Java, C#, and TypeScript."),
+                        ),
+                    ])]),
+                ),
+            ])
+            .json();
+            let mut req = client
+                .post(&endpoint)
+                .header("Content-Type", "application/json")
+                .body(body);
+            if !api_key_env.is_empty()
+                && api_key_env != "-"
+                && let Ok(Some(key)) = config::environment_value(&self.environment, &api_key_env)
+                && let Ok(key_str) = key.to_utf8()
+                && !key_str.trim().is_empty()
+            {
+                req = req.header("Authorization", format!("Bearer {}", key_str.trim()));
+            }
+            let started = std::time::Instant::now();
+            let entry = match req.send().await {
+                Ok(resp) if resp.status().is_success() => {
+                    let text = resp.text().await.unwrap_or_default();
+                    let ms = started.elapsed().as_millis().max(1) as u64;
+                    let parsed = crate::json::parse(&Text::from(text.as_str())).ok();
+                    let served_model = parsed
+                        .as_ref()
+                        .and_then(|j| j.get("model"))
+                        .and_then(Value::as_string)
+                        .and_then(|t| t.to_utf8().ok())
+                        .unwrap_or_else(|| model.clone());
+                    let comp_tokens = parsed
+                        .as_ref()
+                        .and_then(|j| j.get("usage"))
+                        .and_then(|u| u.get("completion_tokens"))
+                        .and_then(|n| domain::safe_integer(Some(n)))
+                        .unwrap_or(16)
+                        .max(1);
+                    let tps = (comp_tokens as f64) / (ms as f64 / 1000.0);
+                    FleetBenchmarkEntry {
+                        profile_id: id.clone(),
+                        model: served_model,
+                        latency_ms: ms,
+                        completion_tokens: comp_tokens,
+                        tok_per_sec: (tps * 10.0).round() / 10.0,
+                        status: "UP".to_owned(),
+                    }
+                }
+                Ok(resp) => FleetBenchmarkEntry {
+                    profile_id: id.clone(),
+                    model: model.clone(),
+                    latency_ms: started.elapsed().as_millis() as u64,
+                    completion_tokens: 0,
+                    tok_per_sec: 0.0,
+                    status: format!("HTTP {}", resp.status().as_u16()),
+                },
+                Err(_) => FleetBenchmarkEntry {
+                    profile_id: id.clone(),
+                    model: model.clone(),
+                    latency_ms: started.elapsed().as_millis() as u64,
+                    completion_tokens: 0,
+                    tok_per_sec: 0.0,
+                    status: "DOWN".to_owned(),
+                },
+            };
+            out.push_str(&format!(
+                "  - {:<16} [{:<7}] {:>5}ms | {:>6.1} tok/s ({:>2} tok) | model={}\n",
+                entry.profile_id,
+                entry.status,
+                entry.latency_ms,
+                entry.tok_per_sec,
+                entry.completion_tokens,
+                entry.model
+            ));
+            results.push(entry);
+        }
+        let _ = self.save_fleet_benchmarks(&results);
+        self.record_event(format!("insight --bench ({} profile(s))", results.len()));
+        out.push_str("Saved benchmark telemetry to .roster/fleet-benchmarks.json (0600).\n");
+        Ok(out)
+    }
+
+    pub fn format_orchestration_insight_json(&self) -> Result<String, Error> {
+        let root = self.current_root();
+        let fleet_cat =
+            crate::fleet::load_with_env(&root, Some(&self.installation), Some(&self.environment))
+                .ok();
+        let benchmarks = self.load_fleet_benchmarks();
+        let mut profiles_json = Vec::new();
+        let mut total_slots = 0_u64;
+        if let Some(ref fleet) = fleet_cat {
+            for p in fleet.profiles() {
+                let v = p.as_value();
+                let id = clean_display(v.get("id"), "-");
+                let pm = clean_display(v.get("model"), "-");
+                let hw = clean_display(v.get("hardware"), "unspecified");
+                let ctx = domain::safe_integer(v.get("context_max")).unwrap_or(0);
+                let conc = domain::safe_integer(v.get("concurrency"))
+                    .unwrap_or(1)
+                    .max(1);
+                total_slots = total_slots.saturating_add(conc);
+                let bench = benchmarks.get(&id);
+                profiles_json.push(Value::object(vec![
+                    ("id", Value::string(&id)),
+                    ("model", Value::string(&pm)),
+                    ("hardware", Value::string(&hw)),
+                    ("context_max", Value::Number(ctx as f64)),
+                    ("concurrency", Value::Number(conc as f64)),
+                    (
+                        "tok_per_sec",
+                        bench.map_or(Value::Null, |b| Value::Number(b.tok_per_sec)),
+                    ),
+                    (
+                        "latency_ms",
+                        bench.map_or(Value::Null, |b| Value::Number(b.latency_ms as f64)),
+                    ),
+                    (
+                        "status",
+                        bench.map_or_else(
+                            || Value::string("unprobed"),
+                            |b| Value::string(&b.status),
+                        ),
+                    ),
+                ]));
+            }
+        }
+        let steer_count = match self.steering_inbox.lock() {
+            Ok(g) => g.len(),
+            Err(p) => p.into_inner().len(),
+        };
+        let now_epoch = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let sched_json = self
+            .schedules
+            .iter()
+            .map(|j| {
+                Value::object(vec![
+                    ("id", Value::Number(j.id as f64)),
+                    ("interval", Value::string(&j.interval)),
+                    ("enabled", Value::Boolean(j.enabled)),
+                    (
+                        "next_due",
+                        Value::string(&format_schedule_eta(j, now_epoch)),
+                    ),
+                    ("ask", Value::string(&j.ask)),
+                ])
+            })
+            .collect();
+        let payload = Value::object(vec![
+            ("verbosity", Value::string(self.verbosity.as_str())),
+            ("total_worker_slots", Value::Number(total_slots as f64)),
+            ("fleet_profiles", Value::Array(profiles_json)),
+            ("attachments", Value::Number(self.attachments.len() as f64)),
+            ("steering_pending", Value::Number(steer_count as f64)),
+            ("ask_queue_len", Value::Number(self.ask_queue.len() as f64)),
+            ("queue_paused", Value::Boolean(self.queue_paused)),
+            ("autonomy_enabled", Value::Boolean(self.autonomy_enabled)),
+            ("schedules", Value::Array(sched_json)),
+            (
+                "events_recorded",
+                Value::Number(self.event_log.len() as f64),
+            ),
+        ]);
+        Ok(format!("{}\n", payload.pretty()))
+    }
+
+    pub async fn format_fleet_velocity_plan_live(&mut self, probe: bool) -> Result<String, Error> {
+        let root = self.current_root();
+        let fleet =
+            crate::fleet::load_with_env(&root, Some(&self.installation), Some(&self.environment))?;
+        let mut benchmarks = self.load_fleet_benchmarks();
+        if probe {
+            for p in fleet.profiles() {
+                let v = p.as_value();
+                let id = clean_display(v.get("id"), "-");
+                let model = clean_display(v.get("model"), "-");
+                let url = clean_display(v.get("base_url"), "");
+                let status = Self::probe_endpoint_models(&url).await;
+                let norm_status = if status.starts_with("UP") {
+                    "UP".to_owned()
+                } else {
+                    status
+                };
+                benchmarks
+                    .entry(id.clone())
+                    .and_modify(|e| e.status = norm_status.clone())
+                    .or_insert(FleetBenchmarkEntry {
+                        profile_id: id,
+                        model,
+                        latency_ms: 0,
+                        completion_tokens: 0,
+                        tok_per_sec: 0.0,
+                        status: norm_status,
+                    });
+            }
+        }
+        let plan = build_parallel_fleet_plan(&fleet, &self.ask_queue, &benchmarks);
+        self.record_event(format!(
+            "insight --plan{} ({} queued Ask(s))",
+            if probe { " --probe" } else { "" },
+            self.ask_queue.len()
+        ));
+        Ok(plan)
+    }
+
+    pub fn format_fleet_velocity_plan(&mut self) -> Result<String, Error> {
+        let root = self.current_root();
+        let fleet =
+            crate::fleet::load_with_env(&root, Some(&self.installation), Some(&self.environment))?;
+        let benchmarks = self.load_fleet_benchmarks();
+        let plan = build_parallel_fleet_plan(&fleet, &self.ask_queue, &benchmarks);
+        self.record_event(format!(
+            "insight --plan ({} queued Ask(s))",
+            self.ask_queue.len()
+        ));
+        Ok(plan)
+    }
+
+    pub async fn format_orchestration_insight_live(&self, probe: bool) -> Result<String, Error> {
+        if !probe {
+            return self.format_orchestration_insight();
+        }
+        let root = self.current_root();
+        let fleet =
+            crate::fleet::load_with_env(&root, Some(&self.installation), Some(&self.environment))
+                .ok();
+        let mut probed_rows = Vec::new();
+        let mut healthy_ids = std::collections::BTreeSet::new();
+        if let Some(ref fl) = fleet {
+            for p in fl.profiles() {
+                let v = p.as_value();
+                let id = clean_display(v.get("id"), "-");
+                let url = clean_display(v.get("base_url"), "");
+                let status = Self::probe_endpoint_models(&url).await;
+                if status.starts_with("UP") {
+                    healthy_ids.insert(id.clone());
+                }
+                probed_rows.push((id, status, url));
+            }
+        }
+        let mut out = self.format_orchestration_insight_with_health(Some(&healthy_ids))?;
+        if !probed_rows.is_empty() {
+            out.push_str("\nLive Endpoint Health Probe (2s timeout):\n");
+            for (id, status, url) in probed_rows {
+                out.push_str(&format!("  - {id:<16} [{status}] ({url})\n"));
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn format_orchestration_insight(&self) -> Result<String, Error> {
+        self.format_orchestration_insight_with_health(None)
+    }
+
+    fn format_orchestration_insight_with_health(
+        &self,
+        healthy_ids: Option<&std::collections::BTreeSet<String>>,
+    ) -> Result<String, Error> {
+        let mut out = String::from("=== Roster Live Orchestration Insight ===\n");
+        let state = clean_display(self.display.get("state"), "idle");
+        let seat = clean_display(self.display.get("seat"), "coder");
+        let model = clean_display(self.display.get("model"), "-");
+        let host = clean_display(self.display.get("host"), "-");
+        let effort = clean_display(self.display.get("effort"), "-");
+        out.push_str(&format!(
+            "Session: state={state} | seat={seat} | model={model} @ {host} | effort={effort} | verbosity={}\n",
+            self.verbosity.as_str()
+        ));
+
+        let root = self.current_root();
+        let fleet_cat =
+            crate::fleet::load_with_env(&root, Some(&self.installation), Some(&self.environment))
+                .ok();
+        if let Some(ref fleet) = fleet_cat {
+            let profiles = fleet.profiles();
+            let total_slots: u64 = profiles
+                .iter()
+                .map(|p| {
+                    domain::safe_integer(p.as_value().get("concurrency"))
+                        .unwrap_or(1)
+                        .max(1)
+                })
+                .sum();
+            out.push_str(&format!(
+                "\n1-to-N Fleet Capacity ({} profile(s), {} total parallel worker slot(s)):\n",
+                profiles.len(),
+                total_slots
+            ));
+            let benchmarks = self.load_fleet_benchmarks();
+            for p in profiles {
+                let v = p.as_value();
+                let id = clean_display(v.get("id"), "-");
+                let pm = clean_display(v.get("model"), "-");
+                let hw = clean_display(v.get("hardware"), "unspecified");
+                let ctx = domain::safe_integer(v.get("context_max")).unwrap_or(0);
+                let conc = domain::safe_integer(v.get("concurrency")).unwrap_or(1);
+                let url = clean_display(v.get("base_url"), "-");
+                let route_hint = if url.contains("127.0.0.1") || url.contains("localhost") {
+                    "local $0"
+                } else if url.contains("192.168.") || url.contains("10.") {
+                    "LAN cluster $0"
+                } else {
+                    "cloud routed"
+                };
+                let bench_note = benchmarks
+                    .get(&id)
+                    .filter(|b| b.tok_per_sec > 0.0)
+                    .map(|b| format!(" · {:.1} tok/s ({}ms)", b.tok_per_sec, b.latency_ms))
+                    .unwrap_or_default();
+                out.push_str(&format!(
+                    "  - {id:<16} model={pm:<26} hw={hw:<15} ctx={ctx:<8} slots={conc} ({route_hint}{bench_note})\n"
+                ));
+            }
+            if let Some((id, m, ctx, r)) =
+                recommend_fleet_profile_for_scope_filtered(fleet, 2, 2, healthy_ids)
+            {
+                out.push_str(&format!(
+                    "  Auto-route (Diff 1-3, 1-4 files):  {id} ({m}, ctx={ctx}) — {r}\n"
+                ));
+            }
+            if let Some((id, m, ctx, r)) =
+                recommend_fleet_profile_for_scope_filtered(fleet, 4, 8, healthy_ids)
+            {
+                out.push_str(&format!(
+                    "  Auto-route (Diff 4-5, 5+ files):   {id} ({m}, ctx={ctx}) — {r}\n"
+                ));
+            }
+        } else {
+            out.push_str("\n1-to-N Fleet Capacity: no private fleet.yml loaded (use /fleet or roster onboard).\n");
+        }
+
+        let steer_notes = match self.steering_inbox.lock() {
+            Ok(guard) => guard.iter().cloned().collect::<Vec<_>>(),
+            Err(poisoned) => poisoned.into_inner().iter().cloned().collect::<Vec<_>>(),
+        };
+        let active_sched = self.schedules.iter().filter(|j| j.enabled).count();
+        let q_state = if self.queue_paused {
+            "paused"
+        } else {
+            "active"
+        };
+        out.push_str(&format!(
+            "\nOperator Pipeline:\n  - Attachments: {} active\n  - Steering Inbox: {} pending\n  - Ask Queue: {} queued ({q_state})\n  - Scheduled Autonomy: {active_sched}/{} active\n",
+            self.attachments.len(),
+            steer_notes.len(),
+            self.ask_queue.len(),
+            self.schedules.len()
+        ));
+        if !steer_notes.is_empty() {
+            for (i, n) in steer_notes.iter().enumerate() {
+                out.push_str(&format!("    steer #{}: {n}\n", i + 1));
+            }
+        }
+        if !self.ask_queue.is_empty() {
+            for (i, q) in self.ask_queue.iter().enumerate() {
+                out.push_str(&format!("    queue #{}: {q}\n", i + 1));
+            }
+        }
+        out.push_str(
+            "\nActions: /verbosity <quiet|normal|verbose|trace> · /steer <TEXT> · /queue <TEXT> · /schedule add <interval> <ASK> · /attach <PATH> · Ctrl+V\n",
+        );
+        Ok(out)
     }
 
     pub fn handle_paste_command(&mut self, raw_args: &str) -> Result<String, Error> {
@@ -5601,7 +12997,26 @@ impl ShellSession {
         Ok(format!("Voice transcript: {transcript}\n"))
     }
 
+    fn check_deny_rules(&self, subject: &str) -> Result<(), Error> {
+        let low = subject.to_ascii_lowercase();
+        for rule in &self.deny_rules {
+            let r = rule.trim().to_ascii_lowercase();
+            if !r.is_empty() && (low == r || low.contains(&r)) {
+                return Err(Error::new(
+                    "PermissionDenied",
+                    format!(
+                        "Blocked by `/permissions deny {rule}` (deny rules are enforced even in auto mode; run `/permissions reset` to clear)."
+                    ),
+                )
+                .coded("ROSTER_TOOL_DENIED"));
+            }
+        }
+        Ok(())
+    }
+
     fn execute_bang_shell_command(&mut self, cmd_str: &str) -> Result<String, Error> {
+        self.check_deny_rules("shell")?;
+        self.check_deny_rules(cmd_str)?;
         let output = if cfg!(windows) {
             StdCommand::new("powershell")
                 .args(["-NoProfile", "-NonInteractive", "-Command", cmd_str])
@@ -6148,28 +13563,177 @@ impl ShellSession {
     }
 
     pub fn handle_permissions_command(&mut self, raw_args: &str) -> Result<String, Error> {
-        let trimmed = raw_args.trim().to_lowercase();
-        match trimmed.as_str() {
-            "" | "status" => Ok(format!(
-                "Permission gate mode: {}\nGuarded sensitive operations: board_delete, destructive_shell (!rm -rf / !git reset --hard / !git push --force), repo_settings\nUse `/permissions prompt` to require interactive (y/n/always) approval or `/permissions auto` for autonomous execution.\n",
-                self.permission_mode
-            )),
+        let trimmed = raw_args.trim();
+        let lower = trimmed.to_lowercase();
+        if let Some(tool) = trimmed
+            .strip_prefix("allow ")
+            .or_else(|| trimmed.strip_prefix("ALLOW "))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let norm = tool.to_ascii_lowercase();
+            self.deny_rules.retain(|r| r != &norm);
+            if !self.allow_rules.contains(&norm) {
+                self.allow_rules.push(norm.clone());
+            }
+            self.save_ui_prefs();
+            return Ok(format!("Added permission allow rule: {norm}\n"));
+        }
+        if let Some(tool) = trimmed
+            .strip_prefix("deny ")
+            .or_else(|| trimmed.strip_prefix("DENY "))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let norm = tool.to_ascii_lowercase();
+            self.allow_rules.retain(|r| r != &norm);
+            if !self.deny_rules.contains(&norm) {
+                self.deny_rules.push(norm.clone());
+            }
+            self.save_ui_prefs();
+            return Ok(format!(
+                "Added permission deny rule: {norm} (enforced even in auto mode)\n"
+            ));
+        }
+        if lower == "reset" {
+            let n = self.allow_rules.len() + self.deny_rules.len();
+            self.allow_rules.clear();
+            self.deny_rules.clear();
+            self.save_ui_prefs();
+            return Ok(format!("Reset {n} custom permission rule(s).\n"));
+        }
+        match lower.as_str() {
+            "" | "status" => {
+                let allows = if self.allow_rules.is_empty() {
+                    "(none)".to_owned()
+                } else {
+                    self.allow_rules.join(", ")
+                };
+                let denies = if self.deny_rules.is_empty() {
+                    "(none)".to_owned()
+                } else {
+                    self.deny_rules.join(", ")
+                };
+                Ok(format!(
+                    "Permission gate mode: {}\nAllow rules: {allows}\nDeny rules:  {denies} (deny always wins, even in auto mode)\nGuarded sensitive operations: board_delete, destructive_shell (!rm -rf / !git reset --hard / !git push --force), repo_settings\nUse `/permissions [status|prompt|auto|allow TOOL|deny TOOL|reset]`.\n",
+                    self.permission_mode
+                ))
+            }
             "prompt" | "ask" | "interactive" => {
                 self.permission_mode = "prompt".to_owned();
-                Ok("Permission gate mode: prompt (sensitive actions require interactive approval).\n".to_owned())
+                Ok(
+                    "Permission gate mode: prompt (sensitive actions require interactive approval).\n"
+                        .to_owned(),
+                )
             }
             "auto" | "autonomous" => {
                 self.permission_mode = "auto".to_owned();
-                Ok("Permission gate mode: auto (sensitive actions execute without interactive prompt).\n".to_owned())
+                Ok(
+                    "Permission gate mode: auto (sensitive actions execute without interactive prompt; deny rules remain enforced).\n"
+                        .to_owned(),
+                )
             }
-            _ => Err(Error::type_error("Use /permissions [status|prompt|auto].")),
+            _ => Err(Error::type_error(
+                "Use /permissions [status|prompt|auto|allow TOOL|deny TOOL|reset].",
+            )),
         }
     }
 
     pub fn handle_review_command(&mut self, raw_args: &str) -> Result<String, Error> {
         let trimmed = raw_args.trim();
-        let root = self.resolve_target_repo_root(trimmed);
+        let is_preset =
+            trimmed == "uncommitted" || trimmed == "branch" || trimmed.starts_with("commit ");
+        let root = if is_preset {
+            self.active_repo_root
+                .clone()
+                .unwrap_or_else(|| self.current_root())
+        } else {
+            self.resolve_target_repo_root(trimmed)
+        };
         let wt = self.last_worktree.clone().unwrap_or_else(|| root.clone());
+        if trimmed == "uncommitted" {
+            let st = run_banner_git(
+                &wt,
+                &["-c", "safe.directory=*", "--no-pager", "status", "-sb"],
+            )
+            .unwrap_or_default();
+            let df = run_banner_git(
+                &wt,
+                &[
+                    "-c",
+                    "safe.directory=*",
+                    "--no-pager",
+                    "diff",
+                    "--stat",
+                    "HEAD",
+                ],
+            )
+            .or_else(|_| {
+                run_banner_git(
+                    &wt,
+                    &["-c", "safe.directory=*", "--no-pager", "diff", "--stat"],
+                )
+            })
+            .unwrap_or_default();
+            return Ok(format!(
+                "Review Preset: Uncommitted Changes ({})\n{}\n{}\n",
+                wt.display(),
+                st.trim_end(),
+                df.trim_end()
+            ));
+        }
+        if trimmed == "branch" {
+            let br = run_banner_git(
+                &wt,
+                &[
+                    "-c",
+                    "safe.directory=*",
+                    "--no-pager",
+                    "diff",
+                    "--stat",
+                    "main...HEAD",
+                ],
+            )
+            .or_else(|_| {
+                run_banner_git(
+                    &wt,
+                    &[
+                        "-c",
+                        "safe.directory=*",
+                        "--no-pager",
+                        "log",
+                        "-n",
+                        "5",
+                        "--oneline",
+                    ],
+                )
+            })
+            .unwrap_or_default();
+            return Ok(format!(
+                "Review Preset: Current Branch ({})\n{}\n",
+                wt.display(),
+                br.trim_end()
+            ));
+        }
+        if let Some(sha) = trimmed.strip_prefix("commit ").map(str::trim)
+            && !sha.is_empty()
+        {
+            let show = run_banner_git(
+                &wt,
+                &[
+                    "-c",
+                    "safe.directory=*",
+                    "--no-pager",
+                    "show",
+                    "--stat",
+                    sha,
+                ],
+            )?;
+            return Ok(format!(
+                "Review Preset: Commit {sha}\n{}\n",
+                show.trim_end()
+            ));
+        }
         if trimmed == "--again" && !wt.join("TASK.md").is_file() {
             return Err(Error::new(
                 "Error",
@@ -6402,30 +13966,111 @@ impl ShellSession {
         }
     }
 
+    fn active_model_label(&self) -> String {
+        self.config
+            .get("llm")
+            .and_then(|l| l.get("model"))
+            .and_then(Value::as_string)
+            .and_then(|t| t.to_utf8().ok())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "default".to_owned())
+    }
+
+    fn record_turn_telemetry(&mut self, mut entry: TurnTelemetry) -> usize {
+        self.turn_count = self.turn_count.saturating_add(1);
+        self.session_tool_calls = self.session_tool_calls.saturating_add(entry.tool_calls);
+        self.session_prompt_tokens = self
+            .session_prompt_tokens
+            .saturating_add(entry.prompt_tokens);
+        self.session_completion_tokens = self
+            .session_completion_tokens
+            .saturating_add(entry.completion_tokens);
+        let turn_no = self.turn_count;
+        entry.turn_no = turn_no;
+        self.turn_history.push(entry);
+        if self.turn_history.len() > 64 {
+            let extra = self.turn_history.len() - 64;
+            self.turn_history.drain(0..extra);
+        }
+        turn_no
+    }
+
     async fn run_question_text(&mut self, text: &str) -> Result<String, Error> {
         if is_workspace_inventory_ask(text)? {
             return self.execute_workspace_inventory(text).await;
         }
+        let model_label = self.active_model_label();
+        let next_turn = self.turn_count + 1;
+        let mut indicator = LiveActivityIndicator::start(
+            self.live_output,
+            self.verbosity,
+            self.color,
+            model_label.clone(),
+            self.session_started_at,
+            next_turn,
+            "discovering files",
+        );
         let mut transport =
             crate::llm::http::HttpTransport::new().map_err(|failure| *failure.error)?;
         let source = crate::cancel::CancellationSource::default();
         let token = source.token();
+        match active_turn_cancel().lock() {
+            Ok(mut g) => *g = Some(source),
+            Err(p) => *p.into_inner() = Some(source),
+        }
         let root = self.current_root();
         let reqs = crate::planning::intake::requirements(&Value::string(text), true)?;
+        let mut context_prefix = String::new();
+        if !self.conversation_turns.is_empty() {
+            context_prefix.push_str("## Recent Conversation Turns\n");
+            let start = self.conversation_turns.len().saturating_sub(4);
+            for (i, t) in self.conversation_turns[start..].iter().enumerate() {
+                let ans_snip: String = t.assistant.chars().take(600).collect();
+                context_prefix.push_str(&format!(
+                    "Turn {} User: {}\nTurn {} Assistant: {}\n",
+                    i + 1,
+                    t.user,
+                    i + 1,
+                    ans_snip
+                ));
+            }
+            context_prefix.push('\n');
+        }
+        let hist_block = self.recent_prompt_history_block(text);
+        if !hist_block.is_empty() {
+            context_prefix.push_str(&hist_block);
+            context_prefix.push('\n');
+        }
         let effective_text = if !reqs.explicit || reqs.files.is_empty() {
             let discovered = auto_discover_question_files(&root, text);
             if discovered.is_empty() {
+                drop(indicator);
                 return self.execute_workspace_inventory(text).await;
             }
+            indicator.log_event(
+                Verbosity::Verbose,
+                "Context",
+                &format!(
+                    "Read {} file(s): {}",
+                    discovered.len(),
+                    discovered.join(", ")
+                ),
+            );
             let bullets = discovered
                 .iter()
                 .map(|f| format!("- {f}"))
                 .collect::<Vec<_>>()
                 .join("\n");
-            format!("{text}\n\n## Files allowed\n{bullets}")
+            format!("{context_prefix}{text}\n\n## Files allowed\n{bullets}")
         } else {
-            text.to_owned()
+            format!("{context_prefix}{text}")
         };
+        indicator.set_state("thinking");
+        indicator.log_event(
+            Verbosity::Normal,
+            "Thinking",
+            &format!("Analyzing repository question with {model_label}"),
+        );
         let creds = self.llm_credentials();
         let mut q_opts = crate::ask::QuestionOptions {
             cwd: &root,
@@ -6435,8 +14080,33 @@ impl ShellSession {
             transport: &mut transport,
             signal: Some(&token),
         };
-        let res = crate::ask::answer_repository_question(&effective_text, &mut q_opts).await?;
-        Ok(format!("{}\n", self.redact_text(&res.answer)?))
+        let res = crate::ask::answer_repository_question(&effective_text, &mut q_opts).await;
+        match active_turn_cancel().lock() {
+            Ok(mut g) => *g = None,
+            Err(p) => *p.into_inner() = None,
+        }
+        let res = res?;
+        let ans_snip: String = res.answer.chars().take(4000).collect();
+        self.record_conversation_turn(ConversationTurn {
+            user: text.to_owned(),
+            tool_summary: "repository_question".to_owned(),
+            assistant: ans_snip,
+            target_repo: Some(root.display().to_string()),
+        });
+        let elapsed_ms = indicator.turn_started.elapsed().as_millis() as u64;
+        self.record_turn_telemetry(TurnTelemetry {
+            turn_no: 0,
+            prompt: text.to_owned(),
+            model: model_label.clone(),
+            duration_ms: elapsed_ms,
+            tool_calls: 1,
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            status: "finished".to_owned(),
+        });
+        let footer = indicator.finish_footer(1, 0, 0);
+        let _ = domain::put(&mut self.display, "state", Value::string("idle"));
+        Ok(format!("{}\n{footer}", self.redact_text(&res.answer)?))
     }
 
     async fn execute_workspace_inventory(&mut self, text: &str) -> Result<String, Error> {
@@ -6447,22 +14117,84 @@ impl ShellSession {
         let _ = domain::put(&mut self.display, "startedAt", Value::Number(now_ms));
         self.last_ask_text = Some(text.to_owned());
 
+        let model_label = self.active_model_label();
+        let next_turn = self.turn_count + 1;
+        let mut indicator = LiveActivityIndicator::start(
+            self.live_output,
+            self.verbosity,
+            self.color,
+            model_label.clone(),
+            self.session_started_at,
+            next_turn,
+            "scanning drives & repositories",
+        );
+        indicator.log_event(
+            Verbosity::Normal,
+            "Workspace",
+            "Discovering drives and repositories across workspace",
+        );
+
+        let inv_cancel = ActiveTurnCancelGuard::register();
         let drives = discover_drives(&self.cwd, &self.environment);
+        if inv_cancel.token.check().is_err() {
+            return Err(Error::new(
+                "Cancelled",
+                "Turn cancelled by operator (Ctrl+C).",
+            ));
+        }
         let repos = discover_repositories(&self.cwd, &self.environment);
+        if inv_cancel.token.check().is_err() {
+            return Err(Error::new(
+                "Cancelled",
+                "Turn cancelled by operator (Ctrl+C).",
+            ));
+        }
         let matched = match_target_repositories(text, &repos, &self.cwd);
+        if let Some(first_repo) = matched.first() {
+            let rp = PathBuf::from(&first_repo.path);
+            if rp.is_dir() {
+                self.active_repo_root = Some(rp);
+            }
+        }
+        indicator.log_event(
+            Verbosity::Verbose,
+            "Discovered",
+            &format!(
+                "{} drive(s), {} repository(s), {} matched",
+                drives.len(),
+                repos.len(),
+                matched.len()
+            ),
+        );
         let is_deep_audit = regex_lite::Regex::new(
-            r"(?i)\b(?:complian\w*|audit|security|sdlc|quality|analysis|analy[sz]e|gaps?|assess\w*|dig\s+into)\b",
+            r"(?i)\b(?:complian\w*|audit|security|sdlc|quality|analysis|analy[sz]e|gaps?|assess\w*|dig\s+into|architecture|frameworks?|evaluate)\b",
         )
         .map_err(|e| Error::new("Error", e.to_string()))?
         .is_match(text);
 
-        let wants_file = regex_lite::Regex::new(
-            r"(?i)\b(?:markdown|\.md\b|file|report|place\s+it|save\s+it|write\s+it|make\s+me\s+a)\b",
+        let wants_chat_output_only = regex_lite::Regex::new(
+            r"(?i)\b(?:output(?:ted)?\s+(?:it\s+)?here|print\s+(?:it\s+)?out\s+here|in\s+the\s+chat|here\s+in\s+(?:the\s+)?chat|in\s+the\s+terminal)\b",
         )
         .map_err(|e| Error::new("Error", e.to_string()))?
         .is_match(text);
+        let wants_explicit_save = regex_lite::Regex::new(
+            r"(?i)\b(?:\.md\b|\.html\b|place\s+it|save\s+it|write\s+it|make\s+me\s+a\s+.*file|create\s+a\s+.*file)\b",
+        )
+        .map_err(|e| Error::new("Error", e.to_string()))?
+        .is_match(text);
+        let wants_file = if wants_chat_output_only && !wants_explicit_save {
+            false
+        } else {
+            regex_lite::Regex::new(
+                r"(?i)\b(?:markdown|\.md\b|file|report|place\s+it|save\s+it|write\s+it|make\s+me\s+a)\b",
+            )
+            .map_err(|e| Error::new("Error", e.to_string()))?
+            .is_match(text)
+        };
 
         if (!matched.is_empty() || is_deep_audit) && wants_file {
+            indicator.stop_spinner();
+            drop(indicator);
             let default_report_name = if let Some(first) = matched.first() {
                 let stem = first
                     .name
@@ -6480,6 +14212,12 @@ impl ShellSession {
         }
 
         if wants_file {
+            indicator.set_state(&format!("thinking · summarizing with {model_label}"));
+            indicator.log_event(
+                Verbosity::Normal,
+                "Thinking",
+                &format!("Generating markdown summary with {model_label}"),
+            );
             let llm_summary = self
                 .try_summarize_inventory_with_llm(text, &drives, &repos)
                 .await;
@@ -6496,6 +14234,18 @@ impl ShellSession {
             }
             fs::write(&target_path, report_md.as_bytes())
                 .map_err(|e| Error::new("Error", format!("{}: {e}", target_path.display())))?;
+            let elapsed_ms = indicator.turn_started.elapsed().as_millis() as u64;
+            self.record_turn_telemetry(TurnTelemetry {
+                turn_no: 0,
+                prompt: text.to_owned(),
+                model: model_label.clone(),
+                duration_ms: elapsed_ms,
+                tool_calls: 2,
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                status: "finished".to_owned(),
+            });
+            let footer = indicator.finish_footer(2, 0, 0);
             let mut out = format!(
                 "Wrote markdown report: {}\nDrives discovered: {} | Git repositories/worktrees discovered: {}\n\n{}",
                 target_path.display(),
@@ -6506,23 +14256,189 @@ impl ShellSession {
             if !out.ends_with('\n') {
                 out.push('\n');
             }
-            let _ = domain::put(&mut self.display, "state", Value::string("passed"));
+            out.push_str(&footer);
+            let _ = domain::put(&mut self.display, "state", Value::string("idle"));
             let _ = domain::put(&mut self.display, "review", Value::string("pass"));
             return self.redact_text(&out);
         }
 
+        if !matched.is_empty() && is_deep_audit {
+            let names = matched
+                .iter()
+                .take(4)
+                .map(|r| r.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            indicator.set_state(&format!("auditing {names}"));
+            indicator.log_event(
+                Verbosity::Normal,
+                "Audit",
+                &format!("Inspecting {names} manifests, source tree, and CI workflows"),
+            );
+            let deep_evidence = deep_inspect_repositories(
+                &matched,
+                &self.environment,
+                self.api_key_env().as_deref(),
+            );
+            indicator.set_state(&format!("thinking · synthesizing analysis ({model_label})"));
+            indicator.log_event(
+                Verbosity::Normal,
+                "Thinking",
+                &format!("Synthesizing architecture & framework analysis with {model_label}"),
+            );
+            let mut llm_answer = None;
+            if let Some(llm) = self.config.get("llm")
+                && llm.get("base_url").is_some_and(domain::truthy)
+                && llm.get("model").is_some_and(domain::truthy)
+            {
+                let mut chat_cfg = self.config.clone();
+                let mut chat_llm = llm.clone();
+                let _ = domain::put(&mut chat_llm, "max_tokens", Value::Number(4096.0));
+                let _ = domain::put(&mut chat_llm, "effort", Value::string("none"));
+                let _ = domain::put(&mut chat_llm, "thinking", Value::Boolean(false));
+                let _ = domain::put(&mut chat_cfg, "llm", chat_llm);
+                let admission = crate::llm::admission::Admission::default();
+                if let Ok(Some(mut chat)) = crate::llm::builtin::BuiltinChat::new(
+                    &chat_cfg,
+                    &admission,
+                    crate::llm::builtin::Options {
+                        retry_length: true,
+                        stream: false,
+                    },
+                ) && let Ok(mut transport) = crate::llm::http::HttpTransport::new()
+                {
+                    let creds = self.llm_credentials();
+                    let mut obs = crate::llm::control::NoObserver;
+                    let req = Value::object(vec![(
+                        "messages",
+                        Value::Array(vec![
+                            Value::object(vec![
+                                ("role", Value::string("system")),
+                                (
+                                    "content",
+                                    Value::string(
+                                        "You are a principal software architect. Produce a clear, factual Markdown analysis grounded strictly in the provided repository inspection evidence.",
+                                    ),
+                                ),
+                            ]),
+                            Value::object(vec![
+                                ("role", Value::string("user")),
+                                (
+                                    "content",
+                                    Value::string(&format!(
+                                        "User request: {text}\n\nRepository inspection evidence:\n{deep_evidence}"
+                                    )),
+                                ),
+                            ]),
+                        ]),
+                    )]);
+                    if let Ok(Ok(res)) = tokio::time::timeout(
+                        std::time::Duration::from_secs(180),
+                        chat.complete(
+                            &req,
+                            &mut transport,
+                            &mut obs,
+                            &creds,
+                            crate::llm::openai::CallOptions {
+                                signal: Some(&inv_cancel.token),
+                                parent: None,
+                                retry_command: None,
+                            },
+                        ),
+                    )
+                    .await
+                    {
+                        if let Some(usage) = res.usage {
+                            if let Some(pt) = domain::safe_integer(usage.get("prompt_tokens")) {
+                                let _ = domain::put(
+                                    &mut self.display,
+                                    "contextUsed",
+                                    Value::Number(pt as f64),
+                                );
+                            }
+                            if let Some(ct) = domain::safe_integer(usage.get("completion_tokens")) {
+                                let _ = domain::put(
+                                    &mut self.display,
+                                    "outputTokens",
+                                    Value::Number(ct as f64),
+                                );
+                            }
+                        }
+                        llm_answer = res
+                            .message
+                            .get("content")
+                            .and_then(Value::as_string)
+                            .and_then(|t| t.to_utf8().ok())
+                            .map(|s| s.trim().to_owned())
+                            .filter(|s| !s.is_empty());
+                    }
+                }
+            }
+            if inv_cancel.token.check().is_err() {
+                return Err(Error::new(
+                    "Cancelled",
+                    "Turn cancelled by operator (Ctrl+C).",
+                ));
+            }
+            let elapsed_ms = indicator.turn_started.elapsed().as_millis() as u64;
+            let in_tok = domain::safe_integer(self.display.get("contextUsed")).unwrap_or(0);
+            let out_tok = domain::safe_integer(self.display.get("outputTokens")).unwrap_or(0);
+            self.record_turn_telemetry(TurnTelemetry {
+                turn_no: 0,
+                prompt: text.to_owned(),
+                model: model_label.clone(),
+                duration_ms: elapsed_ms,
+                tool_calls: 2,
+                prompt_tokens: in_tok,
+                completion_tokens: out_tok,
+                status: "finished".to_owned(),
+            });
+            let footer = indicator.finish_footer(2, in_tok, out_tok);
+            let body = llm_answer.unwrap_or(deep_evidence);
+            let _ = domain::put(&mut self.display, "state", Value::string("idle"));
+            let _ = domain::put(&mut self.display, "review", Value::string("pass"));
+            return self.redact_text(&format!("{body}\n{footer}"));
+        }
+
+        indicator.set_state(&format!("thinking · answering with {model_label}"));
+        indicator.log_event(
+            Verbosity::Normal,
+            "Thinking",
+            &format!("Answering workspace query with {model_label}"),
+        );
         let answer = match self
             .answer_workspace_query_with_llm(text, &drives, &repos)
             .await
         {
             Some(llm_ans) => llm_ans,
-            None => render_targeted_workspace_answer(text, &self.cwd, &drives, &repos),
+            None => {
+                if inv_cancel.token.check().is_err() {
+                    return Err(Error::new(
+                        "Cancelled",
+                        "Turn cancelled by operator (Ctrl+C).",
+                    ));
+                }
+                render_targeted_workspace_answer(text, &self.cwd, &drives, &repos)
+            }
         };
+        let elapsed_ms = indicator.turn_started.elapsed().as_millis() as u64;
+        self.record_turn_telemetry(TurnTelemetry {
+            turn_no: 0,
+            prompt: text.to_owned(),
+            model: model_label.clone(),
+            duration_ms: elapsed_ms,
+            tool_calls: 1,
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            status: "finished".to_owned(),
+        });
+        let footer = indicator.finish_footer(1, 0, 0);
         let mut out = answer;
         if !out.ends_with('\n') {
             out.push('\n');
         }
-        let _ = domain::put(&mut self.display, "state", Value::string("passed"));
+        out.push_str(&footer);
+        let _ = domain::put(&mut self.display, "state", Value::string("idle"));
         let _ = domain::put(&mut self.display, "review", Value::string("pass"));
         self.redact_text(&out)
     }
@@ -6647,6 +14563,7 @@ impl ShellSession {
         )]);
         let creds = self.llm_credentials();
         let mut obs = crate::llm::control::NoObserver;
+        let active_tok = current_active_turn_token();
         let res = tokio::time::timeout(
             std::time::Duration::from_secs(20),
             chat.complete(
@@ -6655,7 +14572,7 @@ impl ShellSession {
                 &mut obs,
                 &creds,
                 crate::llm::openai::CallOptions {
-                    signal: None,
+                    signal: active_tok.as_ref(),
                     parent: None,
                     retry_command: None,
                 },
@@ -6752,6 +14669,7 @@ impl ShellSession {
         )]);
         let creds = self.llm_credentials();
         let mut obs = crate::llm::control::NoObserver;
+        let active_tok = current_active_turn_token();
         let res = tokio::time::timeout(
             std::time::Duration::from_secs(12),
             chat.complete(
@@ -6760,7 +14678,7 @@ impl ShellSession {
                 &mut obs,
                 &creds,
                 crate::llm::openai::CallOptions {
-                    signal: None,
+                    signal: active_tok.as_ref(),
                     parent: None,
                     retry_command: None,
                 },
@@ -7117,23 +15035,46 @@ impl ShellSession {
             let _ = self.compact_conversation_history(false);
         }
 
-        let emit_progress = |live: bool, msg: &str| {
-            if live {
-                use std::io::Write;
-                let _ = writeln!(std::io::stdout(), "  -> {msg}");
-                let _ = std::io::stdout().flush();
-            }
-        };
-        emit_progress(
+        let active_nlp_model = llm
+            .get("model")
+            .and_then(Value::as_string)
+            .and_then(|t| t.to_utf8().ok())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| self.active_model_label());
+        let next_turn = self.turn_count + 1;
+        let mut indicator = LiveActivityIndicator::start(
             self.live_output,
+            self.verbosity,
+            self.color,
+            active_nlp_model.clone(),
+            self.session_started_at,
+            next_turn,
+            "inspecting workspace",
+        );
+        indicator.log_event(
+            Verbosity::Normal,
+            "Workspace",
             &format!(
-                "Inspecting workspace & discovering repositories ({})...",
+                "Inspecting workspace & discovering repositories ({})",
                 self.cwd.display()
             ),
         );
+        let turn_cancel = ActiveTurnCancelGuard::register();
         let _ = bootstrap_greenfield_repo(&self.cwd);
         let drives = discover_drives(&self.cwd, &self.environment);
+        if turn_cancel.token.check().is_err() {
+            return Err(Error::new(
+                "Cancelled",
+                "Turn cancelled by operator (Ctrl+C).",
+            ));
+        }
         let mut repos = discover_repositories(&self.cwd, &self.environment);
+        if turn_cancel.token.check().is_err() {
+            return Err(Error::new(
+                "Cancelled",
+                "Turn cancelled by operator (Ctrl+C).",
+            ));
+        }
         repos.sort_by_key(|r| std::cmp::Reverse(r.modified_epoch));
         let mut matched_repos = match_target_repositories(user_text, &repos, &self.cwd);
         for att in &self.attachments {
@@ -7199,9 +15140,11 @@ impl ShellSession {
                 .map(|r| r.name.as_str())
                 .collect::<Vec<_>>()
                 .join(", ");
-            emit_progress(
-                self.live_output,
-                &format!("Auditing repository structure, docs & governance ({names})..."),
+            indicator.set_state(&format!("auditing repositories ({names})"));
+            indicator.log_event(
+                Verbosity::Normal,
+                "Audit",
+                &format!("Auditing repository structure, docs & governance ({names})"),
             );
             deep_inspect_repositories(
                 &matched_repos,
@@ -7280,6 +15223,14 @@ impl ShellSession {
             ("role", Value::string("system")),
             ("content", Value::string(NLP_ORCHESTRATOR_SYSTEM_PROMPT)),
         ])];
+
+        let hist_block = self.recent_prompt_history_block(user_text);
+        if !hist_block.is_empty() {
+            messages.push(Value::object(vec![
+                ("role", Value::string("system")),
+                ("content", Value::string(&hist_block)),
+            ]));
+        }
 
         let history_start = self.conversation_turns.len().saturating_sub(6);
         for turn in &self.conversation_turns[history_start..] {
@@ -7362,7 +15313,7 @@ impl ShellSession {
                 r"(?i)\b(?:generat(?:e|ing)\s+a\s+.*report|place\s+it\s+into\s+a\s+.*report|make\s+me\s+a\s+.*(?:markdown|file|report)|save\s+.*report|create\s+a\s+.*report)\b",
             )
             .is_ok_and(|re| re.is_match(user_text));
-        let max_turns = if wants_report_file
+        let mut max_turns = if wants_report_file
             && requested_deliverables.is_empty()
             && extract_referenced_project_number(user_text).is_none()
         {
@@ -7371,10 +15322,62 @@ impl ShellSession {
             48_usize
         };
 
-        for _turn_idx in 0..max_turns {
-            emit_progress(
-                self.live_output,
-                &format!("Synthesizing step {} with LLM...", _turn_idx + 1),
+        let mut _turn_idx = 0_usize;
+        while _turn_idx < max_turns {
+            if turn_cancel.token.check().is_err() {
+                return Err(Error::new(
+                    "Cancelled",
+                    "Turn cancelled by operator (Ctrl+C).",
+                ));
+            }
+            let cur_turn_idx = _turn_idx;
+            _turn_idx += 1;
+            let live_steers: Vec<String> = {
+                let raw: Vec<String> = match self.steering_inbox.lock() {
+                    Ok(mut g) => g.drain(..).collect(),
+                    Err(p) => p.into_inner().drain(..).collect(),
+                };
+                raw.into_iter()
+                    .filter_map(|s| self.redact_text(&s).ok())
+                    .filter(|s| !s.trim().is_empty())
+                    .collect()
+            };
+            if !live_steers.is_empty() {
+                let joined = live_steers.join("\n- ");
+                indicator.log_event(
+                    Verbosity::Normal,
+                    "Steer applied",
+                    &format!(
+                        "Applying {} steering note(s) to next thought: {joined}",
+                        live_steers.len()
+                    ),
+                );
+                {
+                    let _g = stdout_draw_lock().lock();
+                    let mut dock_opt = match active_dock_state().lock() {
+                        Ok(g) => g,
+                        Err(p) => p.into_inner(),
+                    };
+                    if let Some(ref mut dock) = *dock_opt {
+                        dock.pending_steer.clear();
+                        paint_pinned_thinking_dock_locked(dock, None);
+                    }
+                }
+                messages.push(Value::object(vec![
+                    ("role", Value::string("user")),
+                    (
+                        "content",
+                        Value::string(&format!(
+                            "Live operator steering directive (apply immediately on this step):\n- {joined}"
+                        )),
+                    ),
+                ]));
+            }
+            indicator.set_state(&format!("thinking · step {}", cur_turn_idx + 1));
+            indicator.log_event(
+                Verbosity::Verbose,
+                "Thinking",
+                &format!("Step {} LLM request ({active_nlp_model})", _turn_idx + 1),
             );
             let _ = compact_nlp_messages(&mut messages, context_max);
             let req = Value::object(vec![
@@ -7390,7 +15393,7 @@ impl ShellSession {
                     &mut obs,
                     &creds,
                     crate::llm::openai::CallOptions {
-                        signal: None,
+                        signal: Some(&turn_cancel.token),
                         parent: None,
                         retry_command: None,
                     },
@@ -7413,7 +15416,15 @@ impl ShellSession {
                             .or_else(|| Some(Value::string("length"))),
                     )
                 }
-                _ => break,
+                _ => {
+                    if turn_cancel.token.check().is_err() {
+                        return Err(Error::new(
+                            "Cancelled",
+                            "Turn cancelled by operator (Ctrl+C).",
+                        ));
+                    }
+                    break;
+                }
             };
 
             if let Some(usage) = &res_usage {
@@ -7485,6 +15496,19 @@ impl ShellSession {
                 ]));
 
                 for (call_id, call_name, raw_args) in normalized_calls {
+                    if let Err(deny_err) = self.check_deny_rules(&call_name) {
+                        indicator.log_event(
+                            Verbosity::Normal,
+                            "Denied",
+                            &format!("{call_name}: {}", deny_err.message),
+                        );
+                        messages.push(Value::object(vec![
+                            ("role", Value::string("tool")),
+                            ("tool_call_id", Value::string(&call_id)),
+                            ("content", Value::string(&deny_err.message)),
+                        ]));
+                        continue;
+                    }
                     let args_val = crate::json::parse(&Text::from(raw_args.as_str()))
                         .unwrap_or_else(|_| Value::object(Vec::new()));
                     if matches!(
@@ -7527,7 +15551,13 @@ impl ShellSession {
                     } else {
                         format!("{call_name} {label_arg}")
                     };
-                    emit_progress(self.live_output, &format!("Running tool: {status_label}"));
+                    indicator.set_state(&format!("calling tool: {status_label}"));
+                    indicator.log_event(Verbosity::Normal, "Tool", &status_label);
+                    indicator.log_event(
+                        Verbosity::Verbose,
+                        "Tool args",
+                        &format!("{call_name}({})", args_val.json()),
+                    );
                     let _ = domain::put(
                         &mut self.display,
                         "lastTestName",
@@ -7535,6 +15565,7 @@ impl ShellSession {
                     );
                     tool_trace.push(status_label);
 
+                    let tool_t0 = std::time::Instant::now();
                     let tool_out = self
                         .execute_nlp_agent_tool(
                             &call_name,
@@ -7546,6 +15577,20 @@ impl ShellSession {
                             &mut command_outputs,
                         )
                         .await;
+                    let tool_ms = tool_t0.elapsed().as_millis();
+                    indicator.log_event(
+                        Verbosity::Verbose,
+                        "Tool done",
+                        &format!(
+                            "{call_name} completed in {tool_ms}ms ({} chars)",
+                            tool_out.len()
+                        ),
+                    );
+                    indicator.log_event(
+                        Verbosity::Trace,
+                        "Tool output",
+                        &tool_out.replace('\n', " "),
+                    );
                     messages.push(Value::object(vec![
                         ("role", Value::string("tool")),
                         ("tool_call_id", Value::string(&call_id)),
@@ -7880,8 +15925,27 @@ impl ShellSession {
                 }
             }
 
+            let has_pending_steer = match self.steering_inbox.lock() {
+                Ok(g) => !g.is_empty(),
+                Err(p) => !p.into_inner().is_empty(),
+            };
             if let Some(content) = content_opt {
+                if has_pending_steer && _turn_idx < 48 {
+                    messages.push(Value::object(vec![
+                        ("role", Value::string("assistant")),
+                        ("content", Value::string(&content)),
+                    ]));
+                    if _turn_idx >= max_turns {
+                        max_turns = (_turn_idx + 1).min(48);
+                    }
+                    continue;
+                }
                 final_text = Some(content);
+            } else if has_pending_steer && _turn_idx < 48 {
+                if _turn_idx >= max_turns {
+                    max_turns = (_turn_idx + 1).min(48);
+                }
+                continue;
             }
             break;
         }
@@ -7996,9 +16060,11 @@ impl ShellSession {
                 || !wrote_files.is_empty()
                 || !deep_initial_evidence.is_empty())
         {
-            emit_progress(
-                self.live_output,
-                "Synthesizing final comprehensive report from collected evidence...",
+            indicator.set_state("synthesizing final answer");
+            indicator.log_event(
+                Verbosity::Normal,
+                "Synthesizing",
+                "Synthesizing final comprehensive report from collected evidence",
             );
             let mut collected_tool_evidence = String::new();
             for msg in &messages {
@@ -8051,7 +16117,7 @@ impl ShellSession {
                     &mut obs,
                     &creds,
                     crate::llm::openai::CallOptions {
-                        signal: None,
+                        signal: Some(&turn_cancel.token),
                         parent: None,
                         retry_command: None,
                     },
@@ -8065,6 +16131,12 @@ impl ShellSession {
                 }
                 _ => None,
             };
+            if turn_cancel.token.check().is_err() {
+                return Err(Error::new(
+                    "Cancelled",
+                    "Turn cancelled by operator (Ctrl+C).",
+                ));
+            }
             if let Some((grace_msg, grace_usage)) = grace_out {
                 if let Some(usage) = &grace_usage {
                     if let Some(pt) = domain::safe_integer(usage.get("prompt_tokens")) {
@@ -8260,21 +16332,32 @@ impl ShellSession {
         }
 
         let summary_snip: String = reply.chars().take(4000).collect();
-        self.conversation_turns.push(ConversationTurn {
+        self.record_conversation_turn(ConversationTurn {
             user: user_text.to_owned(),
             tool_summary: tool_trace.join(", "),
             assistant: summary_snip,
             target_repo: active_target_repo,
         });
-        if self.conversation_turns.len() > 8 {
-            let drain_count = self.conversation_turns.len() - 8;
-            self.conversation_turns.drain(0..drain_count);
-        }
 
-        let _ = domain::put(&mut self.display, "state", Value::string("passed"));
+        let elapsed_ms = indicator.turn_started.elapsed().as_millis() as u64;
+        self.record_turn_telemetry(TurnTelemetry {
+            turn_no: 0,
+            prompt: user_text.to_owned(),
+            model: active_nlp_model.clone(),
+            duration_ms: elapsed_ms,
+            tool_calls: tool_trace.len(),
+            prompt_tokens: total_prompt_tokens,
+            completion_tokens: total_completion_tokens,
+            status: "finished".to_owned(),
+        });
+        let footer = indicator.finish_footer(
+            tool_trace.len(),
+            total_prompt_tokens,
+            total_completion_tokens,
+        );
+        let _ = domain::put(&mut self.display, "state", Value::string("idle"));
         let _ = domain::put(&mut self.display, "review", Value::string("pass"));
-        let combined = format!("{header}{reply}\n");
-        let _ = total_prompt_tokens;
+        let combined = format!("{header}{reply}\n{footer}");
         Ok(Some(self.redact_text(&combined)?))
     }
 
@@ -9244,10 +17327,23 @@ impl ShellSession {
         let mut transport = crate::llm::http::HttpTransport::new().ok()?;
         let has_git = root.join(".git").exists();
         let repo_files = collect_workspace_file_map(root);
+        let recent_asks: Vec<Value> = self
+            .history
+            .lines()
+            .iter()
+            .rev()
+            .map(|l| l.trim())
+            .filter(|l| {
+                !l.is_empty() && !l.starts_with('/') && !l.starts_with('!') && *l != text.trim()
+            })
+            .take(6)
+            .map(Value::string)
+            .collect();
         let prompt = Value::object(vec![
             ("user_input", Value::string(text)),
             ("cwd", Value::string(&root.display().to_string())),
             ("is_git_repo", Value::Boolean(has_git)),
+            ("recent_asks", Value::Array(recent_asks)),
             (
                 "workspace_files",
                 Value::Array(repo_files.iter().map(|f| Value::string(f)).collect()),
@@ -9262,7 +17358,7 @@ impl ShellSession {
                     (
                         "content",
                         Value::string(
-                            "Translate the user's natural-language request into a single JSON object (no markdown fences) with keys:\n- \"intent\": one of \"command\", \"workspace_inventory\", \"direct_file_task\", \"question\", or \"delivery_task\"\n- \"command\": slash command string if intent==\"command\" (e.g. \"/fleet list\", \"/doctor\", \"/doctor openshell\", \"/status\", \"/usage\", \"/issues\", \"/map\", \"/stats\")\n- \"outcome\": concise single-sentence imperative software delivery outcome\n- \"target_file\": relative filename (e.g. \"SUMMARY.md\") if creating/writing a file\n- \"files\": array of 1 to 6 relative file paths in scope\n- \"checks\": array of 1 to 3 concrete observable acceptance checks",
+                            "Translate the user's natural-language request into a single JSON object (no markdown fences) with keys:\n- \"intent\": one of \"command\", \"workspace_inventory\", \"direct_file_task\", \"question\", or \"delivery_task\"\n- \"command\": slash command string ONLY if intent==\"command\" for a short single-purpose CLI utility request (e.g. \"/cd <repo>\", \"/fleet list\", \"/doctor\", \"/status\", \"/usage\", \"/issues\", \"/map\", \"/stats\", \"/agents\"). NEVER return intent==\"command\" (especially \"/cd\" or \"/fleet list\") when the user asks to plan, init git, create a branch/worktree, convert, migrate, implement, refactor, or execute a multi-step engineering task — always use \"delivery_task\" instead.\n- \"outcome\": concise single-sentence imperative software delivery outcome\n- \"target_file\": relative filename (e.g. \"SUMMARY.md\") if creating/writing a file\n- \"files\": array of 1 to 6 relative file paths in scope\n- \"checks\": array of 1 to 3 concrete observable acceptance checks",
                         ),
                     ),
                 ]),
@@ -9273,6 +17369,7 @@ impl ShellSession {
             ]),
         )]);
         let creds = self.llm_credentials();
+        let trans_cancel = ActiveTurnCancelGuard::register();
         let mut obs = crate::llm::control::NoObserver;
         let out_pair = match tokio::time::timeout(
             std::time::Duration::from_secs(60),
@@ -9282,7 +17379,7 @@ impl ShellSession {
                 &mut obs,
                 &creds,
                 crate::llm::openai::CallOptions {
-                    signal: None,
+                    signal: Some(&trans_cancel.token),
                     parent: None,
                     retry_command: None,
                 },
@@ -9323,6 +17420,22 @@ impl ShellSession {
             .map_or(0.0, |d| d.as_secs_f64() * 1000.0);
         let _ = domain::put(&mut self.display, "state", Value::string("drafting"));
         let _ = domain::put(&mut self.display, "startedAt", Value::Number(now_ms));
+
+        let model_label = self.active_model_label();
+        let mut file_indicator = LiveActivityIndicator::start(
+            self.live_output,
+            self.verbosity,
+            self.color,
+            model_label.clone(),
+            self.session_started_at,
+            self.turn_count + 1,
+            "inspecting workspace & repositories",
+        );
+        file_indicator.log_event(
+            Verbosity::Normal,
+            "Workspace",
+            "Discovering repositories and collecting evidence for report",
+        );
 
         let mut target_path = resolve_inventory_target_path(text, &self.cwd, &self.environment);
         if let Some(sf) = suggested_file.filter(|s| !s.is_empty() && !s.contains("..")) {
@@ -9386,6 +17499,18 @@ impl ShellSession {
             }
         }
         let deep_evidence = if !matched_repos.is_empty() {
+            let names = matched_repos
+                .iter()
+                .take(4)
+                .map(|r| r.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            file_indicator.set_state(&format!("auditing {names}"));
+            file_indicator.log_event(
+                Verbosity::Normal,
+                "Audit",
+                &format!("Deep-inspecting {names} manifests, code, and workflows"),
+            );
             deep_inspect_repositories(
                 &matched_repos,
                 &self.environment,
@@ -9400,6 +17525,12 @@ impl ShellSession {
             if llm.get("base_url").is_some_and(domain::truthy)
                 && llm.get("model").is_some_and(domain::truthy)
             {
+                file_indicator.set_state(&format!("thinking · generating report ({model_label})"));
+                file_indicator.log_event(
+                    Verbosity::Normal,
+                    "Thinking",
+                    &format!("Synthesizing report with {model_label}"),
+                );
                 let mut chat_cfg = self.config.clone();
                 let mut chat_llm = llm.clone();
                 let _ = domain::put(&mut chat_llm, "max_tokens", Value::Number(8192.0));
@@ -9483,6 +17614,7 @@ impl ShellSession {
                         )]);
                         let creds = self.llm_credentials();
                         let mut obs = crate::llm::control::NoObserver;
+                        let file_cancel = ActiveTurnCancelGuard::register();
                         let out_pair = match tokio::time::timeout(
                             std::time::Duration::from_secs(120),
                             chat.complete(
@@ -9491,7 +17623,7 @@ impl ShellSession {
                                 &mut obs,
                                 &creds,
                                 crate::llm::openai::CallOptions {
-                                    signal: None,
+                                    signal: Some(&file_cancel.token),
                                     parent: None,
                                     retry_command: None,
                                 },
@@ -9625,8 +17757,23 @@ impl ShellSession {
         }
         fs::write(&target_path, final_content.as_bytes())
             .map_err(|e| Error::new("Error", format!("{}: {e}", target_path.display())))?;
-        let _ = domain::put(&mut self.display, "state", Value::string("passed"));
+        let elapsed_ms = file_indicator.turn_started.elapsed().as_millis() as u64;
+        let in_tok = domain::safe_integer(self.display.get("contextUsed")).unwrap_or(0);
+        let out_tok = domain::safe_integer(self.display.get("outputTokens")).unwrap_or(0);
+        self.record_turn_telemetry(TurnTelemetry {
+            turn_no: 0,
+            prompt: text.to_owned(),
+            model: model_label,
+            duration_ms: elapsed_ms,
+            tool_calls: 2,
+            prompt_tokens: in_tok,
+            completion_tokens: out_tok,
+            status: "finished".to_owned(),
+        });
+        let footer = file_indicator.finish_footer(2, in_tok, out_tok);
+        let _ = domain::put(&mut self.display, "state", Value::string("idle"));
         let _ = domain::put(&mut self.display, "review", Value::string("pass"));
+        let _ = footer;
         self.redact_text(&format!(
             "Translated natural language -> Direct workspace file delivery\nWrote file: {}\n\n{}",
             target_path.display(),
@@ -9668,51 +17815,45 @@ impl ShellSession {
 
         let mut translation_banner = String::new();
         if ask_kind == "clarify" || !has_git {
-            if self.live_output {
-                let now_ms = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0.0, |d| d.as_secs_f64() * 1000.0);
-                let _ = domain::put(&mut self.display, "state", Value::string("planning"));
-                let _ = domain::put(&mut self.display, "startedAt", Value::Number(now_ms));
-                let mut obs = ShellLiveObserver::new(
-                    &mut self.display,
-                    &mut self.last_measured_seat,
-                    &mut self.last_finish_reason,
-                    &self.ask_queue,
-                    self.statusbar,
-                    self.debug.enabled(),
-                    self.color,
-                    self.live_output,
-                    &mut self.tray_visible,
-                    &mut self.bar_lines,
-                    self.last_issue,
-                );
-                obs.write_live(
-                    &format!(
-                        "{}\n",
-                        ansi_paint(
-                            &format!(
-                                "local translating natural-language ask via LLM (target: {})",
-                                root.display()
-                            ),
-                            "dim",
-                            self.color
-                        )
-                    ),
-                    false,
-                    Some("nlp-translate"),
-                );
-            }
-            if let Some(translated) = self
+            let model_label = self.active_model_label();
+            let next_turn = self.turn_count + 1;
+            let mut trans_indicator = LiveActivityIndicator::start(
+                self.live_output,
+                self.verbosity,
+                self.color,
+                model_label.clone(),
+                self.session_started_at,
+                next_turn,
+                "translating ask via LLM",
+            );
+            trans_indicator.log_event(
+                Verbosity::Normal,
+                "Planning",
+                &format!(
+                    "Translating natural-language ask via {model_label} (target: {})",
+                    root.display()
+                ),
+            );
+            let translated_opt = self
                 .translate_natural_language_with_llm(&cleaned, &root)
-                .await
-            {
+                .await;
+            trans_indicator.stop_spinner();
+            drop(trans_indicator);
+            if let Some(translated) = translated_opt {
                 match translated {
                     NaturalLanguageTranslation::ShellCommand { command, .. } => {
-                        if let ShellAction::Continue(out) =
-                            Box::pin(self.dispatch_line(&command)).await?
+                        if !is_substantive_engineering_ask(&cleaned) {
+                            if let ShellAction::Continue(out) =
+                                Box::pin(self.dispatch_line(&command)).await?
+                            {
+                                return Ok(format!(
+                                    "Translated natural language -> {command}\n{out}"
+                                ));
+                            }
+                        } else if self.has_configured_endpoint()
+                            && let Some(agent_out) = self.run_agentic_nlp_turn(&cleaned).await?
                         {
-                            return Ok(format!("Translated natural language -> {command}\n{out}"));
+                            return Ok(agent_out);
                         }
                     }
                     NaturalLanguageTranslation::WorkspaceInventory => {
@@ -10208,6 +18349,27 @@ impl ShellSession {
     }
 
     async fn execute_local_ask_delivery_in_root(&mut self, root: &Path) -> Result<String, Error> {
+        if matches!(self.permission_mode.as_str(), "ask" | "prompt") {
+            let root = self.resolve_target_repo_root(self.last_ask_text.as_deref().unwrap_or(""));
+            let desc = if !root.join(".git").exists() {
+                format!(
+                    "Initialize Git repository (`git init`) and run local multi-seat delivery in {}",
+                    root.display()
+                )
+            } else {
+                format!(
+                    "Create managed worktree/branch and run local multi-seat delivery in {}",
+                    root.display()
+                )
+            };
+            self.pending_permission = Some(PendingPermission {
+                description: desc.clone(),
+                command: "/run".to_owned(),
+            });
+            return Ok(format!(
+                "⚠ [Permission Required] {desc}\n  Approve? [y] once · [a] always (session) · [n] deny:\n"
+            ));
+        }
         let Some(ask_file) = self.last_ask_file.clone() else {
             return Err(Error::new(
                 "Error",
@@ -10237,11 +18399,14 @@ impl ShellSession {
                 ask_file.parent().unwrap_or(&ask_file).display()
             ));
         };
+        ensure_git_repo_initialized(root)?;
         if !root.join(".git").exists() {
-            let _ = domain::put(&mut self.display, "state", Value::string("passed"));
-            return Ok(format!(
-                "Ask artifacts ready at {}.\n",
-                ask_file.parent().unwrap_or(&ask_file).display()
+            return Err(Error::new(
+                "GitInitError",
+                format!(
+                    "Could not initialize Git repository in {}; verify write permissions or run `!git init` manually.",
+                    root.display()
+                ),
             ));
         }
         let start = crate::start::Options::resolve(
@@ -10252,6 +18417,20 @@ impl ShellSession {
         let credentials = crate::delivery::native_invocation_credentials(&env_with_tools, &loaded)?;
         let mut transport =
             crate::llm::http::HttpTransport::new().map_err(|failure| *failure.error)?;
+        let mut delivery_indicator = LiveActivityIndicator::start(
+            self.live_output,
+            self.verbosity,
+            self.color,
+            self.active_model_label(),
+            self.session_started_at,
+            self.turn_count + 1,
+            "running planner -> coder -> reviewer",
+        );
+        delivery_indicator.log_event(
+            Verbosity::Normal,
+            "Delivery",
+            &format!("Running local multi-seat delivery in {}", root.display()),
+        );
         let mut observer = ShellLiveObserver::new(
             &mut self.display,
             &mut self.last_measured_seat,
@@ -10260,11 +18439,13 @@ impl ShellSession {
             self.statusbar,
             self.debug.enabled(),
             self.color,
-            self.live_output,
+            false,
             &mut self.tray_visible,
             &mut self.bar_lines,
             self.last_issue,
-        );
+        )
+        .with_verbosity(self.verbosity)
+        .with_activity_state(std::sync::Arc::clone(&delivery_indicator.state));
         let admission = crate::llm::admission::Admission::default();
         let mut driver = crate::delivery::Driver {
             transport: &mut transport,
@@ -10273,8 +18454,8 @@ impl ShellSession {
             admission: &admission,
         };
         let mut ownership = crate::delivery::Ownership::default();
-        let source = crate::cancel::CancellationSource::default();
-        let token = source.token();
+        let del_cancel = ActiveTurnCancelGuard::register();
+        let token = del_cancel.token.clone();
         let result = driver
             .run_local_with_steering(
                 crate::delivery::Options {
@@ -10293,6 +18474,7 @@ impl ShellSession {
                 &mut ownership,
             )
             .await;
+        delivery_indicator.stop_spinner();
         match result {
             Ok(outcome) => {
                 let os_src_dir = outcome.worktree.join(".roster").join("openshell");
@@ -10448,8 +18630,42 @@ impl ShellSession {
                     "Efficiency: total={total_s:.1}s (prep={prep_s:.1}s, planner={planner_s:.1}s, coder={coder_s:.1}s, reviewer={reviewer_s:.1}s) | tokens_in={total_in} tokens_out={total_out} ({tok_per_s:.1} out_tok/s) | planner={p_in}/{p_out} coder={c_in}/{c_out} reviewer={r_in}/{r_out} | continuations={total_cont} (first_try={})\n",
                     passed && total_cont == 0
                 ));
-                for sp in synced_paths {
-                    formatted.push_str(&format!("Wrote file: {sp}\n"));
+                if passed {
+                    formatted.push_str("\n✓ Delivery VERIFIED\n");
+                    if synced_paths.is_empty() {
+                        formatted.push_str(&format!(
+                            "  Worktree changes live at: {}\n",
+                            outcome.worktree.display()
+                        ));
+                    } else {
+                        for sp in &synced_paths {
+                            let sz = fs::metadata(sp).map(|m| m.len()).unwrap_or(0);
+                            formatted.push_str(&format!("  + Wrote file: {sp} ({sz} bytes)\n"));
+                        }
+                    }
+                } else {
+                    formatted.push_str("\n✗ Delivery UNVERIFIED (no workspace files modified)\n");
+                    if let Ok(task_md) = fs::read_to_string(outcome.worktree.join("TASK.md"))
+                        && let Some((_, notes)) = task_md.split_once("## Critic notes")
+                    {
+                        let snippet: String = notes
+                            .split("\n## ")
+                            .next()
+                            .unwrap_or("")
+                            .trim()
+                            .chars()
+                            .take(400)
+                            .collect();
+                        if !snippet.is_empty() {
+                            formatted.push_str(&format!("  Reason (Critic): {snippet}\n"));
+                        }
+                    }
+                    if let Ok(review_md) = fs::read_to_string(outcome.worktree.join("REVIEW.md")) {
+                        let snippet: String = review_md.trim().chars().take(360).collect();
+                        if !snippet.is_empty() {
+                            formatted.push_str(&format!("  Review: {snippet}\n"));
+                        }
+                    }
                 }
                 Ok(formatted)
             }
@@ -10864,6 +19080,37 @@ pub fn ensure_repo_git_exclude(repo_root: &Path) -> Result<bool, Error> {
     Ok(true)
 }
 
+pub fn ensure_git_repo_initialized(repo_root: &Path) -> Result<bool, Error> {
+    if !repo_root.is_dir() || repo_root.join("rust").join("shell.rs").is_file() {
+        return Ok(false);
+    }
+    let mut initialized = false;
+    if !repo_root.join(".git").exists() {
+        let root_s = repo_root.display().to_string();
+        let init_main = StdCommand::new("git")
+            .args([
+                "-c",
+                "safe.directory=*",
+                "-C",
+                &root_s,
+                "init",
+                "-b",
+                "main",
+            ])
+            .output();
+        let ok = init_main.is_ok_and(|o| o.status.success())
+            || StdCommand::new("git")
+                .args(["-c", "safe.directory=*", "-C", &root_s, "init"])
+                .output()
+                .is_ok_and(|o| o.status.success());
+        if ok {
+            initialized = true;
+        }
+    }
+    let bootstrapped = bootstrap_greenfield_repo(repo_root)?;
+    Ok(initialized || bootstrapped)
+}
+
 pub fn bootstrap_greenfield_repo(repo_root: &Path) -> Result<bool, Error> {
     if !repo_root.join(".git").exists() || repo_root.join("rust").join("shell.rs").is_file() {
         return Ok(false);
@@ -10871,6 +19118,8 @@ pub fn bootstrap_greenfield_repo(repo_root: &Path) -> Result<bool, Error> {
     let _ = ensure_repo_git_exclude(repo_root);
     let has_head = StdCommand::new("git")
         .args([
+            "-c",
+            "safe.directory=*",
             "-C",
             &repo_root.display().to_string(),
             "rev-parse",
@@ -12058,6 +20307,7 @@ struct ShellLiveObserver<'a> {
     ask_queue: &'a [String],
     statusbar: bool,
     debug: bool,
+    verbosity: Verbosity,
     color: bool,
     live_output: bool,
     tray_visible: &'a mut bool,
@@ -12067,6 +20317,7 @@ struct ShellLiveObserver<'a> {
     last_key: Option<String>,
     last_rows: usize,
     stream_acc: String,
+    activity_state: Option<std::sync::Arc<std::sync::Mutex<String>>>,
 }
 
 impl<'a> ShellLiveObserver<'a> {
@@ -12091,6 +20342,11 @@ impl<'a> ShellLiveObserver<'a> {
             ask_queue,
             statusbar,
             debug,
+            verbosity: if debug {
+                Verbosity::Trace
+            } else {
+                Verbosity::Normal
+            },
             color,
             live_output,
             tray_visible,
@@ -12100,7 +20356,27 @@ impl<'a> ShellLiveObserver<'a> {
             last_key: None,
             last_rows: 0,
             stream_acc: String::new(),
+            activity_state: None,
         }
+    }
+
+    fn with_activity_state(mut self, state: std::sync::Arc<std::sync::Mutex<String>>) -> Self {
+        self.activity_state = Some(state);
+        self
+    }
+
+    fn set_activity(&self, label: &str) {
+        if let Some(ref st) = self.activity_state {
+            match st.lock() {
+                Ok(mut g) => *g = label.to_owned(),
+                Err(p) => *p.into_inner() = label.to_owned(),
+            }
+        }
+    }
+
+    fn with_verbosity(mut self, verbosity: Verbosity) -> Self {
+        self.verbosity = verbosity;
+        self
     }
 
     fn write_live(&mut self, text: &str, replace: bool, key: Option<&str>) {
@@ -12204,6 +20480,7 @@ impl crate::llm::control::Observer for ShellLiveObserver<'_> {
                     "reviewer" => "reviewing",
                     _ => "planning",
                 };
+                self.set_activity(&format!("{seat} · {state}"));
                 let _ = domain::put(self.display, "state", Value::string(state));
                 let _ = domain::put(self.display, "startedAt", Value::Number(now_ms));
                 let _ = domain::put(self.display, "contextUsed", Value::Null);
@@ -12214,6 +20491,7 @@ impl crate::llm::control::Observer for ShellLiveObserver<'_> {
                 let seat = clean_display(event.get("seat"), "");
                 let status = clean_display(event.get("status"), "");
                 if (seat == "coder" && status == "finalizing") || seat == "reviewer" {
+                    self.set_activity(&format!("{seat} · reviewing"));
                     let _ = domain::put(self.display, "state", Value::string("reviewing"));
                 }
             }
@@ -12227,13 +20505,34 @@ impl crate::llm::control::Observer for ShellLiveObserver<'_> {
                 let count = domain::safe_integer(self.display.get("toolCount")).unwrap_or(0) + 1;
                 let _ = domain::put(self.display, "toolCount", Value::Number(count as f64));
                 let tool_name = clean_display(event.get("name"), "");
+                let target = clean_display(event.get("path"), "");
+                let tool_label = if target.is_empty() || target == "-" {
+                    tool_name.clone()
+                } else {
+                    format!("{tool_name}({target})")
+                };
+                self.set_activity(&format!("{seat} · calling {tool_label}"));
+                if self.activity_state.is_some() && self.verbosity >= Verbosity::Normal {
+                    let mut out = std::io::stdout();
+                    let line = if self.color {
+                        format!(
+                            "\r\x1b[2K  \x1b[36m●\x1b[0m \x1b[1m{seat}\x1b[0m tool #{count}: {tool_label}\n"
+                        )
+                    } else {
+                        format!("\r  * {seat} tool #{count}: {tool_label}\n")
+                    };
+                    let _ = out.write_all(line.as_bytes()).and_then(|()| out.flush());
+                }
                 if tool_name == "run_test" {
+                    self.set_activity(&format!("{seat} · verifying tests"));
                     let _ = domain::put(self.display, "state", Value::string("testing"));
                     let _ = domain::put(self.display, "lastTestName", Value::string("run_test"));
                 }
             }
             "http" => {
                 if clean_display(event.get("phase"), "") == "start" {
+                    let seat = clean_display(event.get("seat"), "agent");
+                    self.set_activity(&format!("{seat} · thinking"));
                     if let Some(th) = event.get("thinking").cloned() {
                         let _ = domain::put(self.display, "thinking", th);
                     }
@@ -12299,9 +20598,51 @@ impl crate::llm::control::Observer for ShellLiveObserver<'_> {
             _ => {}
         }
 
+        if self.verbosity == Verbosity::Trace {
+            let preview: String = event.json().chars().take(180).collect();
+            let painted = ansi_paint(&format!("[trace] {kind}: {preview}"), "dim", self.color);
+            self.write_live(&format!("{painted}\n"), false, None);
+        } else if self.verbosity == Verbosity::Verbose {
+            match kind.as_str() {
+                "http" if clean_display(event.get("phase"), "") == "start" => {
+                    let mt = domain::safe_integer(event.get("maxTokens")).unwrap_or(0);
+                    let th = event.get("thinking").is_some_and(domain::truthy);
+                    let painted = ansi_paint(
+                        &format!("[verbose] turn start: max_tokens={mt} thinking={th}"),
+                        "label",
+                        self.color,
+                    );
+                    self.write_live(&format!("{painted}\n"), false, None);
+                }
+                "usage" | "seat-measurement" => {
+                    let inp = domain::safe_integer(event.get("input")).unwrap_or(0);
+                    let out_t = domain::safe_integer(event.get("output")).unwrap_or(0);
+                    let painted = ansi_paint(
+                        &format!("[verbose] tokens: in={inp} out={out_t}"),
+                        "label",
+                        self.color,
+                    );
+                    self.write_live(&format!("{painted}\n"), false, None);
+                }
+                "finish-reason" => {
+                    let reason = clean_display(event.get("reason"), "-");
+                    let painted = ansi_paint(
+                        &format!("[verbose] finish_reason={reason}"),
+                        "warn",
+                        self.color,
+                    );
+                    self.write_live(&format!("{painted}\n"), false, None);
+                }
+                _ => {}
+            }
+        }
+
         self.sink.receive(&event, self.issue, now_ms);
         for step in self.sink.take_emitted() {
             let skind = clean_display(step.get("kind"), "");
+            if self.verbosity == Verbosity::Quiet && skind != "verdict" {
+                continue;
+            }
             match skind.as_str() {
                 "phase" => {
                     self.stream_acc.clear();
@@ -12871,6 +21212,9 @@ pub fn discover_repositories(cwd: &Path, env: &Value) -> Vec<RepoEntry> {
         for letter in b'C'..=b'Z' {
             let root = PathBuf::from(format!("{}:\\", letter as char));
             if root.is_dir() {
+                if letter != b'C' {
+                    push_root(root.clone());
+                }
                 push_root(root.join("oss"));
                 push_root(root.join("repos"));
                 push_root(root.join("dev"));
@@ -12936,7 +21280,7 @@ pub fn discover_repositories(cwd: &Path, env: &Value) -> Vec<RepoEntry> {
         seen: &mut std::collections::BTreeSet<String>,
         repos: &mut Vec<RepoEntry>,
     ) {
-        if repos.len() >= 64 {
+        if repos.len() >= 64 || current_active_turn_token().is_some_and(|t| t.check().is_err()) {
             return;
         }
         let git_marker = dir.join(".git");
@@ -13588,13 +21932,31 @@ pub fn translate_natural_language_command(text: &str) -> Option<String> {
     if trimmed.is_empty() || trimmed.starts_with('/') || trimmed.contains('\n') {
         return None;
     }
-    let has_file_creation = regex_lite::Regex::new(
-        r"(?i)\b(?:make|write|create|generate|save|place|put|update|edit|modify|refactor|fix|implement)\b.*\b(?:file|markdown|\.md\b|\.rs\b|\.mjs\b|\.js\b|\.ts\b|code|readme)\b",
+    let has_file_intent = regex_lite::Regex::new(
+        r"(?i)\b(?:make|write|create|generate|save|place|put|update|edit|modify|refactor|fix|implement|read|open|show|view|inspect|cat|print)\b.*\b(?:file|markdown|\.md\b|\.rs\b|\.mjs\b|\.js\b|\.ts\b|\.cs\b|\.py\b|\.json\b|\.yml\b|\.yaml\b|\.toml\b|code|readme)\b",
     )
     .ok()?
     .is_match(trimmed);
-    if has_file_creation {
+    if has_file_intent {
         return None;
+    }
+    if let Some(caps) = regex_lite::Regex::new(
+        r"(?i)^(?:please\s+|can\s+you\s+|could\s+you\s+|let'?s\s+|lets\s+)?(?:(?:cd|navigate)\s+(?:to|into)\s+(?:the\s+)?(?:(?:mono)?repo(?:sitory)?\s+)?([a-zA-Z0-9_.\-\\/:]+)(?:\s+(?:mono)?repo(?:sitory)?|\s+directory|\s+folder|\s+workspace)?|(?:switch|swtich|swich|move|change|go)(?:\s+over|\s+back)?\s+(?:to|into)\s+(?:the\s+)?(?:(?:mono)?repo(?:sitory)?\s+([a-zA-Z0-9_.\-\\/:]+)(?:\s+(?:mono)?repo(?:sitory)?|\s+directory|\s+folder|\s+workspace)?|([a-zA-Z0-9_.\-\\/:]+)\s+(?:(?:mono)?repo(?:sitory)?|directory|folder|workspace)))[?.!]*$",
+    )
+    .ok()?
+    .captures(trimmed)
+    {
+        if let Some(target) = caps
+            .get(1)
+            .or_else(|| caps.get(2))
+            .or_else(|| caps.get(3))
+            .map(|m| m.as_str().trim())
+            && !target.is_empty()
+            && !target.eq_ignore_ascii_case("fleet")
+            && !target.eq_ignore_ascii_case("model")
+        {
+            return Some(format!("/cd {target}"));
+        }
     }
 
     let patterns: &[(&str, &str)] = &[
@@ -15954,18 +24316,739 @@ fn auto_discover_question_files(root: &Path, question: &str) -> Vec<String> {
     selected
 }
 
-fn terminal_columns() -> usize {
-    std::env::var("COLUMNS")
+fn enable_windows_vt_mode() {
+    #[cfg(windows)]
+    {
+        let h = winapi_util::HandleRef::stdout();
+        if let Ok(mode) = winapi_util::console::mode(&h) {
+            let _ = winapi_util::console::set_mode(&h, mode | 0x0004);
+        }
+    }
+}
+
+fn terminal_dimensions() -> (usize, usize) {
+    #[cfg(windows)]
+    {
+        let h = winapi_util::HandleRef::stdout();
+        if let Ok(info) = winapi_util::console::screen_buffer_info(&h) {
+            let rect = info.window_rect();
+            let width = (i32::from(rect.right) - i32::from(rect.left) + 1).max(20) as usize;
+            let height = (i32::from(rect.bottom) - i32::from(rect.top) + 1).max(10) as usize;
+            return (width, height);
+        }
+    }
+    #[cfg(unix)]
+    {
+        if let Ok(out) = StdCommand::new("stty")
+            .arg("size")
+            .stdin(
+                std::fs::File::open("/dev/tty")
+                    .map_or_else(|_| std::process::Stdio::null(), std::process::Stdio::from),
+            )
+            .output()
+            && out.status.success()
+            && let Ok(txt) = String::from_utf8(out.stdout)
+        {
+            let mut parts = txt.split_whitespace();
+            if let (Some(r), Some(c)) = (parts.next(), parts.next())
+                && let (Ok(rows), Ok(cols)) = (r.parse::<usize>(), c.parse::<usize>())
+                && cols >= 20
+                && rows >= 10
+            {
+                return (cols, rows);
+            }
+        }
+    }
+    let cols = std::env::var("COLUMNS")
         .ok()
         .and_then(|s| s.parse::<usize>().ok())
         .filter(|&c| c >= 20)
-        .unwrap_or(80)
+        .unwrap_or(80);
+    let rows = std::env::var("LINES")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|&r| r >= 10)
+        .unwrap_or(24);
+    (cols, rows)
+}
+
+fn terminal_columns() -> usize {
+    terminal_dimensions().0
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PopupItem {
+    pub insert: String,
+    pub label: String,
+    pub description: String,
+    pub has_subcommands: bool,
+}
+
+fn subcommand_popup_items(cmd: &str, fleet_items: &[(String, String)]) -> Vec<PopupItem> {
+    let make = |sub: &str, desc: &str| PopupItem {
+        insert: format!("{cmd} {sub}"),
+        label: sub.to_owned(),
+        description: desc.to_owned(),
+        has_subcommands: false,
+    };
+    match cmd {
+        "/model" => {
+            let mut items: Vec<PopupItem> = fleet_items
+                .iter()
+                .enumerate()
+                .map(|(i, (pid, desc))| PopupItem {
+                    insert: format!("/model {pid}"),
+                    label: format!("{} ({})", i + 1, pid),
+                    description: desc.clone(),
+                    has_subcommands: false,
+                })
+                .collect();
+            items.push(make(
+                "auto",
+                "Smart 1-to-N routing by task difficulty & file scope",
+            ));
+            items.push(make("clear", "Unset pinned model and revert to default"));
+            items
+        }
+        "/verbosity" | "/v" | "/loglevel" => vec![
+            make("quiet", "Final verdicts & answers only (minimal output)"),
+            make(
+                "normal",
+                "Animated spinner, phase transitions & completion summary",
+            ),
+            make(
+                "verbose",
+                "Add tool args, ms latency, tokens & discovered files",
+            ),
+            make(
+                "trace",
+                "Full raw tool outputs & structured JSONL telemetry",
+            ),
+        ],
+        "/insight" | "/i" => vec![
+            make(
+                "--probe",
+                "Live 2s health & RTT probe across all fleet endpoints",
+            ),
+            make(
+                "--bench",
+                "Live tok/s & TTFT micro-benchmark saved to fleet-benchmarks.json",
+            ),
+            make(
+                "--plan",
+                "1-to-N parallel LPT fleet velocity schedule for Ask queue",
+            ),
+            make(
+                "--route",
+                "Recommend optimal fleet endpoint for <DIFF 1-5> <FILES>",
+            ),
+            make(
+                "--json",
+                "Machine-readable orchestration & fleet JSON telemetry",
+            ),
+            make("--events", "Show recent orchestration event ring buffer"),
+        ],
+        "/queue" | "/q" => vec![
+            make("list", "List all durable queued Asks (.roster/queue.json)"),
+            make("add", "Append a new Ask to the durable queue"),
+            make(
+                "priority",
+                "Set priority tier: /queue priority <N> <high|normal|low>",
+            ),
+            make("promote", "Promote Ask #N to #1 (next up)"),
+            make("edit", "Edit Ask #N in place: /queue edit <N> <NEW_ASK>"),
+            make("step", "Execute exactly 1 queued Ask and keep queue paused"),
+            make("run-all", "Launch queued Asks concurrently (--parallel N)"),
+            make("pause", "Pause automatic queue draining"),
+            make("resume", "Resume automatic queue draining"),
+            make("clear", "Clear all queued Asks"),
+        ],
+        "/schedule" | "/cron" => vec![
+            make(
+                "list",
+                "List all recurring cron/autonomy jobs with next ETA",
+            ),
+            make(
+                "add",
+                "Add recurring Ask (<hourly|daily|5-field-cron> <ASK>)",
+            ),
+            make("pause", "Pause scheduled job #N"),
+            make("resume", "Resume scheduled job #N"),
+            make("run", "Enqueue scheduled job #N immediately"),
+            make("drop", "Delete scheduled job #N"),
+            make("clear", "Clear all scheduled jobs"),
+        ],
+        "/steer" => vec![
+            make("list", "List pending mid-run steering directives"),
+            make("pop", "Remove the last pending steering note"),
+            make("clear", "Clear all pending steering notes"),
+        ],
+        "/autonomy" | "/auto" => vec![
+            make(
+                "status",
+                "Show continuous autonomy state, schedules & queue",
+            ),
+            make("on", "Enable automatic cron ticking between idle prompts"),
+            make("off", "Pause automatic cron ticking"),
+            make("tick", "Enqueue all due scheduled jobs immediately"),
+        ],
+        "/dispatch" => vec![
+            make(
+                "--bench",
+                "Refresh live tok/s fleet benchmarks before dispatching",
+            ),
+            make(
+                "--dry-run",
+                "Preview wave routing & parallel slots without running",
+            ),
+            make(
+                "--max-parallel",
+                "Limit concurrent 1-to-N worker slots (1..=16)",
+            ),
+            make(
+                "--max-retries",
+                "Enable cross-profile automatic failover retries (0..=3)",
+            ),
+            make("--plan", "Dispatch a specific validated DAG JSON plan file"),
+        ],
+        "/effort" => vec![
+            make("low", "Fastest response with minimal reasoning budget"),
+            make("medium", "Balanced reasoning speed and thoroughness"),
+            make("high", "Deep reasoning for complex multi-file architecture"),
+            make(
+                "max",
+                "Maximum reasoning depth for hardest engineering tasks",
+            ),
+        ],
+        "/watch" | "/w" => vec![make("--json", "Emit structured JSON watch snapshot")],
+        "/diff" => vec![
+            make("--stat", "Show compact file-level git diffstat + untracked"),
+            make("--patch", "Show bounded secret-redacted unified diff"),
+            make("--staged", "Show staged (cached) git diffstat"),
+            make("--branch", "Show diffstat against main / parent commit"),
+        ],
+        "/hooks" => vec![
+            make("list", "List active repository & Roster hooks (read-only)"),
+            make("inspect", "Inspect hook script <NAME> without executing"),
+        ],
+        "/mcp" => vec![
+            make("list", "List configured MCP servers (read-only, redacted)"),
+            make("inspect", "Inspect MCP server <NAME> config source"),
+        ],
+        "/profiles" => vec![
+            make("list", "List custom agent profiles (.github/agents/*.md)"),
+            make("show", "Inspect custom agent profile <NAME>"),
+        ],
+        "/review" => vec![
+            make("uncommitted", "Review uncommitted working-tree changes"),
+            make("branch", "Review diff across current branch vs main"),
+            make("commit", "Review a specific commit <SHA>"),
+            make("--again", "Re-run read-only review on active task worktree"),
+        ],
+        "/worktrees" => vec![
+            make("list", "List all git worktrees in the active repository"),
+            make("new", "Create and switch to a new managed worktree <NAME>"),
+            make("switch", "Switch active workspace to worktree <NAME>"),
+            make("prune", "Prune stale git worktree metadata"),
+            make("remove", "Safely remove clean worktree <NAME>"),
+        ],
+        "/memory" | "/mem" => vec![
+            make("list", "List all persistent operator memory notes"),
+            make("add", "Save a new memory note to .roster/memory.md"),
+            make("search", "Search stored memory notes by keyword"),
+            make("drop", "Remove memory note #<N>"),
+            make("clear", "Clear all stored memory notes"),
+        ],
+        "/instructions" => vec![
+            make("list", "List active repository instruction files"),
+            make("show", "Inspect instruction file #<N> or <NAME>"),
+        ],
+        "/skills" => vec![
+            make("list", "List available progressive skill packets"),
+            make("show", "Inspect skill packet <NAME>"),
+        ],
+        "/statusline" => vec![
+            make("full", "Show all telemetry, context, pins, todos & fleet"),
+            make(
+                "compact",
+                "Show state pill, repo, model & operational badges",
+            ),
+            make("minimal", "Show state pill, repo & model only"),
+        ],
+        "/share" => vec![
+            make("md", "Export redacted session recap as Markdown"),
+            make("json", "Export redacted session recap as JSON"),
+        ],
+        "/permissions" => vec![
+            make(
+                "status",
+                "Show active permission gate mode and allow/deny rules",
+            ),
+            make("prompt", "Ask before sensitive or mutating actions"),
+            make(
+                "auto",
+                "Auto-approve workspace actions (deny rules stay enforced)",
+            ),
+            make("allow", "Add persistent allow rule for <TOOL>"),
+            make(
+                "deny",
+                "Add persistent deny rule for <TOOL> (never bypassed)",
+            ),
+            make("reset", "Clear all custom allow/deny permission rules"),
+        ],
+        "/decompose" => vec![make(
+            "--llm",
+            "Auto-decompose a free-form Epic prompt into a DAG",
+        )],
+        "/attach" | "/paste" => vec![
+            make("list", "List currently attached files and clipboard pastes"),
+            make("drop", "Remove attachment #N"),
+            make("clear", "Clear all active session attachments"),
+        ],
+        "/agents" | "/agent" | "/ps" | "/sessions" | "/subagents" | "/workers" | "/procs"
+        | "/tasks" => vec![
+            make(
+                "top",
+                "Live grouped dashboard (Working / Failed / Completed / Cancelled)",
+            ),
+            make(
+                "tree",
+                "Hierarchical view of sub-agents, roles, worktrees & fleet slots",
+            ),
+            make(
+                "inspect",
+                "Deep inspect agent #<ID> (status, model, output)",
+            ),
+            make("steer", "Send live steering directive to agent #<ID>"),
+            make(
+                "spawn",
+                "Spawn sub-agent (--role --profile --model --repo --after <ID>)",
+            ),
+            make(
+                "after",
+                "Chain a dependent sub-agent: /agents after <ID> <ASK>",
+            ),
+            make("logs", "Tail recent output lines: /agents logs <ID> [N]"),
+            make(
+                "summary",
+                "Synthesized rollup of all completed & failed sub-agents",
+            ),
+            make(
+                "kill",
+                "Cancel one or all active sub-agents (/agents kill <ID|all>)",
+            ),
+            make(
+                "list",
+                "List active & recent background agents and worktrees",
+            ),
+            make("tail", "Tail the last N output lines of agent #<ID>"),
+            make(
+                "diff",
+                "Show git status & diffstat in agent #<ID>'s workspace",
+            ),
+            make(
+                "ask",
+                "Continue finished sub-agent #<ID> with a follow-up ask",
+            ),
+            make("wait", "Wait for agent #<ID> (or 'all') to complete"),
+            make("cancel", "Cancel running background agent #<ID>"),
+            make(
+                "attach",
+                "Switch active workspace to agent #<ID>'s directory",
+            ),
+            make("clean", "Prune completed/failed background agent records"),
+        ],
+        "/chat" | "/snapshot" => vec![
+            make("list", "List all saved conversation snapshots"),
+            make("save", "Save current conversation under <TAG>"),
+            make("resume", "Restore saved conversation snapshot <TAG>"),
+            make("delete", "Delete saved snapshot <TAG>"),
+        ],
+        "/notify" => vec![
+            make("on", "Enable OSC 9 terminal completion alerts"),
+            make("off", "Disable OSC 9 terminal completion alerts"),
+            make("status", "Show current notification state"),
+        ],
+        "/fleet" => vec![
+            make(
+                "board",
+                "Unified workspace, fleet health, agents & queue board",
+            ),
+            make("health", "Live health, latency & circuit-breaker matrix"),
+            make("status", "Live GPU table with tok/s & active worker slots"),
+            make("route", "Pin sticky task-class route (<CLASS> <PROFILE>)"),
+            make("list", "List configured fleet profiles"),
+            make("use", "Switch active session model to fleet profile <ID>"),
+            make("assign", "Spawn sub-agent pinned to <PROFILE> <ASK>"),
+            make(
+                "balance",
+                "Preview optimal 1-to-N GPU assignment for Ask queue",
+            ),
+            make("discover", "Scan local/LAN endpoints for OpenAI models"),
+        ],
+        "/distribute" | "/fanout" | "/parallel" | "/swarm" => vec![
+            make("--strategy race", "Race N profiles; first valid wins"),
+            make("--strategy consensus", "Compare N models side-by-side"),
+            make(
+                "--strategy pipeline",
+                "Chain stages sequentially via --after",
+            ),
+            make("--strategy map-reduce", "Parallel map + chained reducer"),
+            make(
+                "--profiles",
+                "Restrict distribution to explicit comma-separated IDs",
+            ),
+            make(
+                "--queue",
+                "Fan out all queued Asks across healthy fleet GPUs",
+            ),
+        ],
+        "/incidents" | "/warnings" | "/errors" | "/failures" => vec![
+            make("list", "Show session failure incident ledger"),
+            make("clear", "Clear recorded session incidents"),
+        ],
+        "/retry" => vec![
+            make(
+                "--model",
+                "Retry last failed Ask on a fallback model/profile",
+            ),
+            make("--with", "Retry last failed Ask with extra steering hint"),
+        ],
+        "/bg" | "/spawn" => vec![
+            make(
+                "--profile",
+                "Pin background sub-agent to fleet profile <ID>",
+            ),
+            make("--role", "Assign role (planner|coder|reviewer|research)"),
+            make("--after", "Chain execution after sub-agent #<ID> completes"),
+            make("--repo", "Target a specific repository path or name"),
+        ],
+        "/copy" => vec![make("code", "Copy only the last fenced code block")],
+        "/export" => vec![
+            make("md", "Export session transcript as Markdown"),
+            make("json", "Export session transcript & telemetry as JSON"),
+        ],
+        "/pin" | "/pins" => vec![],
+        "/unpin" => vec![make("all", "Unpin all persistent context files")],
+        "/todos" | "/todo" => vec![
+            make("list", "Show current session checklist items"),
+            make("add", "Add a new checklist item"),
+            make("done", "Toggle completion of todo #<N>"),
+            make("drop", "Remove todo #<N>"),
+            make("clear", "Clear all session checklist items"),
+        ],
+        "/think" => vec![
+            make("low", "Fastest response with minimal reasoning budget"),
+            make("medium", "Balanced reasoning speed and thoroughness"),
+            make("high", "Deep reasoning for complex multi-file architecture"),
+            make(
+                "max",
+                "Maximum reasoning depth for hardest engineering tasks",
+            ),
+        ],
+        "/theme" => vec![
+            make("default", "Balanced cyan dock with status colors"),
+            make("minimal", "Clean low-chrome monochrome accents"),
+            make("vivid", "High-contrast status & telemetry palette"),
+            make("plain", "Disable ANSI color styling (NO_COLOR)"),
+        ],
+        _ => Vec::new(),
+    }
+}
+
+pub fn compute_context_popup(
+    input: &str,
+    fleet_items: &[(String, String)],
+    cwd: &Path,
+) -> Vec<PopupItem> {
+    let slash_items = compute_slash_popup(input, fleet_items);
+    if !slash_items.is_empty() {
+        return slash_items;
+    }
+    if let Some(at_pos) = input.rfind('@')
+        && (at_pos == 0
+            || input
+                .as_bytes()
+                .get(at_pos - 1)
+                .is_some_and(u8::is_ascii_whitespace))
+    {
+        let partial = &input[at_pos + 1..];
+        if !partial.contains(char::is_whitespace) {
+            let prefix = &input[..at_pos];
+            return crate::attachments::complete_workspace_path(partial, cwd)
+                .into_iter()
+                .take(8)
+                .map(|path| PopupItem {
+                    insert: format!("{prefix}@{path} "),
+                    label: format!("@{path}"),
+                    description: "Attach file context to prompt".to_owned(),
+                    has_subcommands: false,
+                })
+                .collect();
+        }
+    }
+    Vec::new()
+}
+
+pub fn compute_slash_popup(input: &str, fleet_items: &[(String, String)]) -> Vec<PopupItem> {
+    let trimmed_start = input.trim_start();
+    if !trimmed_start.starts_with('/') {
+        return Vec::new();
+    }
+    if let Some((cmd_raw, rest)) = trimmed_start.split_once(' ') {
+        let cmd = cmd_raw.to_ascii_lowercase();
+        if rest.contains(' ') {
+            return Vec::new();
+        }
+        let needle = rest.to_ascii_lowercase();
+        return subcommand_popup_items(&cmd, fleet_items)
+            .into_iter()
+            .filter(|item| needle.is_empty() || item.label.to_ascii_lowercase().contains(&needle))
+            .take(8)
+            .collect();
+    }
+    let needle = trimmed_start[1..].to_ascii_lowercase();
+    const FEATURED: [&str; 19] = [
+        "model",
+        "cd",
+        "insight",
+        "watch",
+        "verbosity",
+        "steer",
+        "queue",
+        "schedule",
+        "autonomy",
+        "decompose",
+        "dispatch",
+        "usage",
+        "turns",
+        "diff",
+        "effort",
+        "attach",
+        "shortcuts",
+        "help",
+        "quit",
+    ];
+    let rank_of = |name: &str| -> usize {
+        FEATURED
+            .iter()
+            .position(|&f| f == name)
+            .unwrap_or(FEATURED.len() + 1)
+    };
+    let mut matched: Vec<(usize, PopupItem)> = commands()
+        .iter()
+        .filter(|c| {
+            needle.is_empty()
+                || c.name.starts_with(&needle)
+                || c.name.contains(&needle)
+                || c.aliases.iter().any(|a| a.starts_with(&needle))
+        })
+        .map(|c| {
+            let cmd_str = format!("/{}", c.name);
+            let has_sub = !subcommand_popup_items(&cmd_str, fleet_items).is_empty();
+            let prefix_bonus = if !needle.is_empty() && c.name.starts_with(&needle) {
+                0
+            } else {
+                100
+            };
+            (
+                prefix_bonus + rank_of(c.name),
+                PopupItem {
+                    insert: cmd_str.clone(),
+                    label: cmd_str,
+                    description: c.description.to_owned(),
+                    has_subcommands: has_sub,
+                },
+            )
+        })
+        .collect();
+    matched.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.label.cmp(&b.1.label)));
+    matched.into_iter().take(8).map(|(_, item)| item).collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_bottom_dock_and_popup(
+    cols: usize,
+    rows: usize,
+    status_line: &str,
+    prompt_plain: &str,
+    input_text: &str,
+    cursor_idx: usize,
+    popup_items: &[PopupItem],
+    popup_sel: usize,
+    prev_popup_rows: usize,
+    color: bool,
+) -> (String, usize) {
+    render_bottom_dock_with_accent(
+        cols,
+        rows,
+        status_line,
+        prompt_plain,
+        input_text,
+        cursor_idx,
+        popup_items,
+        popup_sel,
+        prev_popup_rows,
+        color,
+        "label",
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_bottom_dock_with_accent(
+    cols: usize,
+    rows: usize,
+    status_line: &str,
+    prompt_plain: &str,
+    input_text: &str,
+    cursor_idx: usize,
+    popup_items: &[PopupItem],
+    popup_sel: usize,
+    prev_popup_rows: usize,
+    color: bool,
+    accent: &str,
+) -> (String, usize) {
+    let w = cols.max(24);
+    let h = rows.max(8);
+    let dock_top = h.saturating_sub(3);
+    let rule = RULE_CHAR.repeat(w.saturating_sub(1));
+    let mut out = String::new();
+    out.push_str("\x1b[?2026h\x1b[?25l");
+
+    let max_popup = h.saturating_sub(8).min(8);
+    let shown: &[PopupItem] = if popup_items.len() > max_popup {
+        &popup_items[..max_popup]
+    } else {
+        popup_items
+    };
+    let cur_popup_rows = if shown.is_empty() { 0 } else { shown.len() + 2 };
+    if prev_popup_rows > cur_popup_rows {
+        let clear_start = dock_top.saturating_sub(prev_popup_rows);
+        let clear_end = dock_top.saturating_sub(cur_popup_rows);
+        for r in clear_start..clear_end {
+            out.push_str(&format!("\x1b[{r};1H\x1b[2K"));
+        }
+    }
+
+    if !shown.is_empty() {
+        let box_w = w.saturating_sub(2).clamp(32, 96);
+        let inner_w = box_w.saturating_sub(2);
+        let popup_start = dock_top.saturating_sub(cur_popup_rows);
+        let hdr = " Commands (↑/↓ select · Tab fill · Enter run · Esc close) ";
+        let hdr_clipped: String = hdr.chars().take(inner_w.saturating_sub(2)).collect();
+        let dashes = inner_w.saturating_sub(hdr_clipped.chars().count() + 1);
+        let top_border = format!("┌─{hdr_clipped}{}┐", "─".repeat(dashes));
+        out.push_str(&format!(
+            "\x1b[{popup_start};1H\x1b[2K{}",
+            ansi_paint(&top_border, "label", color)
+        ));
+        let label_col = shown
+            .iter()
+            .map(|i| i.label.chars().count())
+            .max()
+            .unwrap_or(10)
+            .clamp(10, 22);
+        for (idx, item) in shown.iter().enumerate() {
+            let r = popup_start + 1 + idx;
+            let selected = idx == popup_sel.min(shown.len().saturating_sub(1));
+            let marker = if selected { "▸" } else { " " };
+            let lbl: String = item.label.chars().take(label_col).collect();
+            let pad = label_col.saturating_sub(lbl.chars().count());
+            let desc_max = inner_w.saturating_sub(label_col + 5);
+            let desc: String = item.description.chars().take(desc_max).collect();
+            let body = format!(" {marker} {lbl}{}  {desc}", " ".repeat(pad));
+            let body_pad = inner_w.saturating_sub(body.chars().count());
+            let row_str = if selected && color {
+                format!(
+                    "{}\x1b[7;36m{body}{}\x1b[0m{}",
+                    ansi_paint("│", "label", color),
+                    " ".repeat(body_pad),
+                    ansi_paint("│", "label", color)
+                )
+            } else {
+                format!(
+                    "{}{body}{}{}",
+                    ansi_paint("│", "label", color),
+                    " ".repeat(body_pad),
+                    ansi_paint("│", "label", color)
+                )
+            };
+            out.push_str(&format!("\x1b[{r};1H\x1b[2K{row_str}"));
+        }
+        let bot_r = popup_start + 1 + shown.len();
+        let bot_border = format!("└{}┘", "─".repeat(inner_w));
+        out.push_str(&format!(
+            "\x1b[{bot_r};1H\x1b[2K{}",
+            ansi_paint(&bot_border, "label", color)
+        ));
+    }
+
+    let prompt_len = display_str_width(prompt_plain);
+    let max_input = w.saturating_sub(prompt_len + 2).max(8);
+    let safe_input = sanitize_single_line_for_dock(input_text);
+    let chars: Vec<char> = safe_input.chars().collect();
+    let clamped_cur = cursor_idx.min(chars.len());
+    let scroll_off = clamped_cur.saturating_sub(max_input.saturating_sub(1));
+    let vis_raw: String = chars.iter().skip(scroll_off).collect();
+    let visible_input = truncate_display_width(&vis_raw, max_input);
+    let before_cur: String = chars
+        .iter()
+        .skip(scroll_off)
+        .take(clamped_cur.saturating_sub(scroll_off))
+        .collect();
+    let cursor_col = (prompt_len + display_str_width(&before_cur) + 1).min(w.saturating_sub(1));
+    let rendered_input = if visible_input.is_empty() && !prompt_plain.starts_with("Secret") {
+        let ph: String = "Ask anything · @file · / cmds · # remember · Shift+Tab mode"
+            .chars()
+            .take(max_input)
+            .collect();
+        if color {
+            format!("\x1b[90m{ph}\x1b[0m")
+        } else {
+            ph
+        }
+    } else {
+        visible_input
+    };
+
+    let status_clipped = truncate_display_width(status_line, w.saturating_sub(2));
+    let status_color = match accent {
+        "red" => "red",
+        "warn" => "warn",
+        "green" => "green",
+        _ => "white",
+    };
+    out.push_str(&format!(
+        "\x1b[{dock_top};1H\x1b[2K{}",
+        ansi_paint(&rule, accent, color)
+    ));
+    out.push_str(&format!(
+        "\x1b[{};1H\x1b[2K{}{rendered_input}",
+        dock_top + 1,
+        ansi_paint(prompt_plain, accent, color)
+    ));
+    out.push_str(&format!(
+        "\x1b[{};1H\x1b[2K{}",
+        dock_top + 2,
+        ansi_paint(&rule, accent, color)
+    ));
+    out.push_str(&format!(
+        "\x1b[{};1H\x1b[2K{}",
+        dock_top + 3,
+        ansi_paint(&status_clipped, status_color, color)
+    ));
+    out.push_str(&format!(
+        "\x1b[{};{cursor_col}H\x1b[?25h\x1b[?2026l",
+        dock_top + 1
+    ));
+    (out, cur_popup_rows)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EditorStep {
     Continue { changed: bool },
     Submit(String),
+    PasteClipboard,
     ClearScreen,
     CancelLine,
     Eof,
@@ -15976,6 +25059,8 @@ pub struct LineEditor {
     cursor: usize,
     history: Vec<String>,
     history_index: Option<usize>,
+    reverse_search_query: Option<String>,
+    reverse_search_idx: Option<usize>,
     saved_draft: String,
     secret_mode: bool,
     in_bracketed_paste: bool,
@@ -15983,7 +25068,56 @@ pub struct LineEditor {
     pastes_dir: Option<PathBuf>,
     paste_counter: usize,
     kill_buffer: String,
+    undo_stack: Vec<(Vec<char>, usize)>,
     cwd: PathBuf,
+}
+
+fn common_prefix(matches: &[String]) -> String {
+    let Some((first, rest)) = matches.split_first() else {
+        return String::new();
+    };
+    let mut prefix: Vec<char> = first.chars().collect();
+    for item in rest {
+        let mut len = 0;
+        for (a, b) in prefix.iter().zip(item.chars()) {
+            if *a == b {
+                len += 1;
+            } else {
+                break;
+            }
+        }
+        prefix.truncate(len);
+    }
+    prefix.into_iter().collect()
+}
+
+fn slash_subcommand_candidates(cmd: &str) -> &'static [&'static str] {
+    match cmd {
+        "/model" => &["auto", "clear"],
+        "/effort" => &["low", "medium", "high", "max"],
+        "/watch" | "/w" => &["--json"],
+        "/diff" => &["--stat"],
+        "/queue" | "/q" => &[
+            "list", "add", "edit", "next", "move", "pop", "pause", "resume", "run", "drop", "clear",
+        ],
+        "/steer" => &["list", "pop", "clear"],
+        "/verbosity" | "/v" | "/loglevel" => &["quiet", "normal", "verbose", "trace"],
+        "/insight" | "/i" => &[
+            "--probe", "--bench", "--plan", "--route", "--events", "--json",
+        ],
+        "/schedule" | "/cron" => &["list", "add", "pause", "resume", "run", "drop", "clear"],
+        "/autonomy" | "/auto" => &["status", "on", "off", "tick"],
+        "/decompose" => &["--llm"],
+        "/dispatch" => &[
+            "--bench",
+            "--dry-run",
+            "--max-parallel",
+            "--max-retries",
+            "--plan",
+        ],
+        "/attach" | "/paste" => &["list", "clear", "drop"],
+        _ => &[],
+    }
 }
 
 impl LineEditor {
@@ -15993,6 +25127,8 @@ impl LineEditor {
             cursor: 0,
             history,
             history_index: None,
+            reverse_search_query: None,
+            reverse_search_idx: None,
             saved_draft: String::new(),
             secret_mode,
             in_bracketed_paste: false,
@@ -16000,8 +25136,26 @@ impl LineEditor {
             pastes_dir: None,
             paste_counter: 0,
             kill_buffer: String::new(),
+            undo_stack: Vec::new(),
             cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
         }
+    }
+
+    fn push_undo(&mut self) {
+        if self.undo_stack.len() >= 32 {
+            self.undo_stack.remove(0);
+        }
+        self.undo_stack.push((self.chars.clone(), self.cursor));
+    }
+
+    pub fn undo(&mut self) -> bool {
+        let Some((prev_chars, prev_cursor)) = self.undo_stack.pop() else {
+            return false;
+        };
+        self.chars = prev_chars;
+        self.cursor = prev_cursor.min(self.chars.len());
+        self.history_index = None;
+        true
     }
 
     pub fn with_cwd(mut self, cwd: &Path) -> Self {
@@ -16066,6 +25220,19 @@ impl LineEditor {
                 }
             }
         }
+        if let Some((cmd, rest)) = current.split_once(' ') {
+            let sub_opts = slash_subcommand_candidates(cmd);
+            if !sub_opts.is_empty() && !rest.contains(' ') {
+                let matching: Vec<String> = sub_opts
+                    .iter()
+                    .filter(|opt| opt.starts_with(rest))
+                    .map(|opt| (*opt).to_owned())
+                    .collect();
+                if matching.len() > 1 {
+                    return matching;
+                }
+            }
+        }
         if let Some(rest) = current
             .strip_prefix("/paste ")
             .or_else(|| current.strip_prefix("/attach "))
@@ -16078,6 +25245,47 @@ impl LineEditor {
             }
         }
         Vec::new()
+    }
+
+    pub fn reverse_history_search(&mut self) -> bool {
+        if self.secret_mode || self.history.is_empty() {
+            return false;
+        }
+        let query = match &self.reverse_search_query {
+            Some(q) => q.clone(),
+            None => {
+                let current = self.text();
+                self.saved_draft = current.clone();
+                self.reverse_search_query = Some(current.clone());
+                current
+            }
+        };
+        let query_lower = query.to_ascii_lowercase();
+        let start_before = self.reverse_search_idx.unwrap_or(self.history.len());
+        for idx in (0..start_before).rev() {
+            let entry = &self.history[idx];
+            if query_lower.is_empty() || entry.to_ascii_lowercase().contains(&query_lower) {
+                self.reverse_search_idx = Some(idx);
+                self.history_index = Some(idx);
+                self.chars = entry.chars().collect();
+                self.cursor = self.chars.len();
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn set_text(&mut self, text: &str) {
+        self.push_undo();
+        self.chars = text.chars().collect();
+        self.cursor = self.chars.len();
+        self.history_index = None;
+    }
+
+    pub fn set_text_with_cursor(&mut self, text: &str, cursor: usize) {
+        self.chars = text.chars().collect();
+        self.cursor = cursor.min(self.chars.len());
+        self.history_index = None;
     }
 
     pub fn text(&self) -> String {
@@ -16158,6 +25366,8 @@ impl LineEditor {
         self.chars.insert(self.cursor, ch);
         self.cursor += 1;
         self.history_index = None;
+        self.reverse_search_query = None;
+        self.reverse_search_idx = None;
         true
     }
 
@@ -16186,6 +25396,7 @@ impl LineEditor {
         if self.cursor == 0 {
             return false;
         }
+        self.push_undo();
         let end = self.cursor;
         self.move_word_left();
         let start = self.cursor;
@@ -16197,6 +25408,7 @@ impl LineEditor {
 
     pub fn kill_to_end(&mut self) -> bool {
         if self.cursor < self.chars.len() {
+            self.push_undo();
             self.kill_buffer = self.chars[self.cursor..].iter().collect();
             self.chars.truncate(self.cursor);
             self.history_index = None;
@@ -16208,6 +25420,7 @@ impl LineEditor {
 
     pub fn kill_to_start(&mut self) -> bool {
         if self.cursor > 0 {
+            self.push_undo();
             self.kill_buffer = self.chars[0..self.cursor].iter().collect();
             self.chars.drain(0..self.cursor);
             self.cursor = 0;
@@ -16304,6 +25517,34 @@ impl LineEditor {
                 [] => false,
             };
         }
+        if let Some((cmd, rest)) = current.split_once(' ') {
+            let sub_opts = slash_subcommand_candidates(cmd);
+            if !sub_opts.is_empty() && !rest.contains(' ') {
+                let matching: Vec<String> = sub_opts
+                    .iter()
+                    .filter(|opt| opt.starts_with(rest))
+                    .map(|opt| (*opt).to_owned())
+                    .collect();
+                match matching.as_slice() {
+                    [only] => {
+                        let next_text = format!("{cmd} {only} ");
+                        self.chars = next_text.chars().collect();
+                        self.cursor = self.chars.len();
+                        return true;
+                    }
+                    items if items.len() > 1 => {
+                        let lcp = common_prefix(items);
+                        if lcp.len() > rest.len() {
+                            let next_text = format!("{cmd} {lcp}");
+                            self.chars = next_text.chars().collect();
+                            self.cursor = self.chars.len();
+                            return true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
         if let Some(at_pos) = current.rfind('@') {
             if at_pos == 0
                 || current
@@ -16321,6 +25562,15 @@ impl LineEditor {
                         self.cursor = self.chars.len();
                         return true;
                     }
+                    if matches.len() > 1 {
+                        let lcp = common_prefix(&matches);
+                        if lcp.len() > partial.len() {
+                            let next_text = format!("{}@{lcp}", &current[..at_pos]);
+                            self.chars = next_text.chars().collect();
+                            self.cursor = self.chars.len();
+                            return true;
+                        }
+                    }
                 }
             }
         }
@@ -16337,6 +25587,15 @@ impl LineEditor {
                     self.chars = next_text.chars().collect();
                     self.cursor = self.chars.len();
                     return true;
+                }
+                if matches.len() > 1 {
+                    let lcp = common_prefix(&matches);
+                    if lcp.len() > rest.len() {
+                        let next_text = format!("{prefix}{lcp}");
+                        self.chars = next_text.chars().collect();
+                        self.cursor = self.chars.len();
+                        return true;
+                    }
                 }
             }
         }
@@ -16375,7 +25634,9 @@ impl LineEditor {
                 }
                 0x03 => {
                     pending.drain(0..1);
-                    if !self.chars.is_empty() {
+                    if self.in_bracketed_paste || !self.chars.is_empty() {
+                        self.in_bracketed_paste = false;
+                        self.paste_buffer.clear();
                         self.chars.clear();
                         self.cursor = 0;
                         self.history_index = None;
@@ -16422,9 +25683,19 @@ impl LineEditor {
                     pending.drain(0..1);
                     changed |= self.kill_to_end();
                 }
+                0x12 => {
+                    pending.drain(0..1);
+                    changed |= self.reverse_history_search();
+                }
                 0x15 => {
                     pending.drain(0..1);
                     changed |= self.kill_to_start();
+                }
+                0x16 => {
+                    pending.drain(0..1);
+                    if !self.secret_mode {
+                        return EditorStep::PasteClipboard;
+                    }
                 }
                 0x17 => {
                     pending.drain(0..1);
@@ -16433,6 +25704,10 @@ impl LineEditor {
                 0x19 => {
                     pending.drain(0..1);
                     changed |= self.yank();
+                }
+                0x1a => {
+                    pending.drain(0..1);
+                    changed |= self.undo();
                 }
                 0x0c => {
                     pending.drain(0..1);
@@ -16609,7 +25884,7 @@ impl Drop for RawTerminalGuard {
     fn drop(&mut self) {
         use winsafe::prelude::*;
         let _ = std::io::stdout()
-            .write_all(b"\x1b[?2004l")
+            .write_all(b"\x1b[?2026l\x1b[r\x1b[?2004l\x1b[?25h")
             .and_then(|()| std::io::stdout().flush());
         let _ = self.in_handle.SetConsoleMode(self.orig_in_mode);
         if let Some((ref out_h, orig_out)) = self.out_handle {
@@ -16690,7 +25965,317 @@ pub fn route_live_run_line(
     if trimmed.is_empty() {
         return None;
     }
-    if let Some(note) = trimmed.strip_prefix("/steer").map(str::trim) {
+    if trimmed == "/steer pop" || trimmed == "/s pop" {
+        let popped = match steering_inbox.lock() {
+            Ok(mut guard) => guard.pop_back(),
+            Err(poisoned) => poisoned.into_inner().pop_back(),
+        };
+        return Some(match popped {
+            Some(note) => {
+                let preview: String = note.chars().take(80).collect();
+                format!("[Steer] Removed last pending note: {preview}\n")
+            }
+            None => "[Steer] No pending steering notes to pop.\n".to_owned(),
+        });
+    }
+    if trimmed == "/queue clear" || trimmed == "/q clear" {
+        let cleared = match live_queue.lock() {
+            Ok(mut guard) => {
+                let n = guard.len();
+                guard.clear();
+                n
+            }
+            Err(poisoned) => {
+                let mut guard = poisoned.into_inner();
+                let n = guard.len();
+                guard.clear();
+                n
+            }
+        };
+        return Some(format!("[Queue] Cleared {cleared} live-queued Ask(s).\n"));
+    }
+    if trimmed == "/queue pop" || trimmed == "/q pop" {
+        let popped = match live_queue.lock() {
+            Ok(mut guard) => guard.pop(),
+            Err(poisoned) => poisoned.into_inner().pop(),
+        };
+        return Some(match popped {
+            Some(ask) => {
+                let preview: String = ask.chars().take(80).collect();
+                format!("[Queue] Removed last live-queued Ask: {preview}\n")
+            }
+            None => "[Queue] No live-queued Asks to pop.\n".to_owned(),
+        });
+    }
+    if let Some(num_str) = trimmed
+        .strip_prefix("/queue drop ")
+        .or_else(|| trimmed.strip_prefix("/q drop "))
+        .or_else(|| trimmed.strip_prefix("/queue rm "))
+        .or_else(|| trimmed.strip_prefix("/q rm "))
+        .map(str::trim)
+    {
+        let Ok(pos) = num_str.trim_start_matches('#').parse::<usize>() else {
+            return Some("Use /q drop <1-based-index>.\n".to_owned());
+        };
+        let removed = match live_queue.lock() {
+            Ok(mut guard) => {
+                if pos == 0 || pos > guard.len() {
+                    None
+                } else {
+                    Some(guard.remove(pos - 1))
+                }
+            }
+            Err(poisoned) => {
+                let mut guard = poisoned.into_inner();
+                if pos == 0 || pos > guard.len() {
+                    None
+                } else {
+                    Some(guard.remove(pos - 1))
+                }
+            }
+        };
+        return Some(match removed {
+            Some(ask) => {
+                let preview: String = ask.chars().take(80).collect();
+                format!("[Queue] Dropped Ask #{pos}: {preview}\n")
+            }
+            None => format!("[Queue] No live-queued Ask at position #{pos}.\n"),
+        });
+    }
+    if let Some(num_str) = trimmed
+        .strip_prefix("/queue promote ")
+        .or_else(|| trimmed.strip_prefix("/q promote "))
+        .or_else(|| trimmed.strip_prefix("/queue next "))
+        .or_else(|| trimmed.strip_prefix("/q next "))
+        .map(str::trim)
+    {
+        let Ok(pos) = num_str.trim_start_matches('#').parse::<usize>() else {
+            return Some("Use /q promote <1-based-index>.\n".to_owned());
+        };
+        let promoted = match live_queue.lock() {
+            Ok(mut guard) => {
+                if pos == 0 || pos > guard.len() {
+                    None
+                } else {
+                    let item = guard.remove(pos - 1);
+                    guard.insert(0, item.clone());
+                    Some(item)
+                }
+            }
+            Err(poisoned) => {
+                let mut guard = poisoned.into_inner();
+                if pos == 0 || pos > guard.len() {
+                    None
+                } else {
+                    let item = guard.remove(pos - 1);
+                    guard.insert(0, item.clone());
+                    Some(item)
+                }
+            }
+        };
+        return Some(match promoted {
+            Some(ask) => {
+                let preview: String = ask.chars().take(80).collect();
+                format!("[Queue] Promoted Ask #{pos} to #1 (next up): {preview}\n")
+            }
+            None => format!("[Queue] No live-queued Ask at position #{pos}.\n"),
+        });
+    }
+    if let Some(prio_args) = trimmed
+        .strip_prefix("/queue priority ")
+        .or_else(|| trimmed.strip_prefix("/q priority "))
+        .map(str::trim)
+    {
+        let mut sp = prio_args.split_whitespace();
+        let pos = sp
+            .next()
+            .and_then(|s| s.trim_start_matches('#').parse::<usize>().ok());
+        let tier = sp.next().map(str::to_ascii_lowercase);
+        if let (Some(idx), Some(t)) = (pos, tier)
+            && matches!(t.as_str(), "high" | "normal" | "low")
+        {
+            let updated = match live_queue.lock() {
+                Ok(mut guard) => {
+                    if idx == 0 || idx > guard.len() {
+                        None
+                    } else {
+                        let base = strip_queue_priority_tag(&guard[idx - 1]).to_owned();
+                        let tagged = match t.as_str() {
+                            "high" => format!("[HIGH] {base}"),
+                            "low" => format!("[LOW] {base}"),
+                            _ => base,
+                        };
+                        guard[idx - 1] = tagged.clone();
+                        sort_ask_queue_by_priority(&mut guard);
+                        Some(tagged)
+                    }
+                }
+                Err(poisoned) => {
+                    let mut guard = poisoned.into_inner();
+                    if idx == 0 || idx > guard.len() {
+                        None
+                    } else {
+                        let base = strip_queue_priority_tag(&guard[idx - 1]).to_owned();
+                        let tagged = match t.as_str() {
+                            "high" => format!("[HIGH] {base}"),
+                            "low" => format!("[LOW] {base}"),
+                            _ => base,
+                        };
+                        guard[idx - 1] = tagged.clone();
+                        sort_ask_queue_by_priority(&mut guard);
+                        Some(tagged)
+                    }
+                }
+            };
+            return Some(match updated {
+                Some(ask) => format!("[Queue] Set Ask #{idx} priority -> {t}: {ask}\n"),
+                None => format!("[Queue] No live-queued Ask at position #{idx}.\n"),
+            });
+        }
+        return Some("Use /q priority <N> <high|normal|low>.\n".to_owned());
+    }
+    if let Some(edit_args) = trimmed
+        .strip_prefix("/queue edit ")
+        .or_else(|| trimmed.strip_prefix("/q edit "))
+        .map(str::trim)
+    {
+        if let Some((num_s, repl)) = edit_args.split_once(char::is_whitespace)
+            && let Ok(idx) = num_s.trim().trim_start_matches('#').parse::<usize>()
+            && !repl.trim().is_empty()
+        {
+            let replacement = repl.trim().to_owned();
+            let ok = match live_queue.lock() {
+                Ok(mut guard) => {
+                    if idx == 0 || idx > guard.len() {
+                        false
+                    } else {
+                        guard[idx - 1] = replacement.clone();
+                        true
+                    }
+                }
+                Err(poisoned) => {
+                    let mut guard = poisoned.into_inner();
+                    if idx == 0 || idx > guard.len() {
+                        false
+                    } else {
+                        guard[idx - 1] = replacement.clone();
+                        true
+                    }
+                }
+            };
+            return Some(if ok {
+                format!("[Queue] Updated Ask #{idx}: {replacement}\n")
+            } else {
+                format!("[Queue] No live-queued Ask at position #{idx}.\n")
+            });
+        }
+        return Some("Use /q edit <N> <NEW_ASK>.\n".to_owned());
+    }
+    if let Some(mv_args) = trimmed
+        .strip_prefix("/queue move ")
+        .or_else(|| trimmed.strip_prefix("/q move "))
+        .map(str::trim)
+    {
+        let mut sp = mv_args.split_whitespace();
+        let f = sp
+            .next()
+            .and_then(|s| s.trim_start_matches('#').parse::<usize>().ok());
+        let t = sp
+            .next()
+            .and_then(|s| s.trim_start_matches('#').parse::<usize>().ok());
+        if let (Some(from), Some(to)) = (f, t) {
+            let moved = match live_queue.lock() {
+                Ok(mut guard) => {
+                    if from == 0 || to == 0 || from > guard.len() || to > guard.len() {
+                        None
+                    } else {
+                        let item = guard.remove(from - 1);
+                        guard.insert(to - 1, item.clone());
+                        Some(item)
+                    }
+                }
+                Err(poisoned) => {
+                    let mut guard = poisoned.into_inner();
+                    if from == 0 || to == 0 || from > guard.len() || to > guard.len() {
+                        None
+                    } else {
+                        let item = guard.remove(from - 1);
+                        guard.insert(to - 1, item.clone());
+                        Some(item)
+                    }
+                }
+            };
+            return Some(match moved {
+                Some(ask) => format!("[Queue] Moved Ask #{from} -> #{to}: {ask}\n"),
+                None => "[Queue] Invalid positions for /q move <FROM> <TO>.\n".to_owned(),
+            });
+        }
+        return Some("Use /q move <FROM> <TO>.\n".to_owned());
+    }
+    if trimmed == "/steer clear" || trimmed == "/s clear" {
+        let cleared = match steering_inbox.lock() {
+            Ok(mut guard) => {
+                let n = guard.len();
+                guard.clear();
+                n
+            }
+            Err(poisoned) => {
+                let mut guard = poisoned.into_inner();
+                let n = guard.len();
+                guard.clear();
+                n
+            }
+        };
+        return Some(format!(
+            "[Steer] Cleared {cleared} pending steering note(s).\n"
+        ));
+    }
+    if trimmed == "/steer" || trimmed == "/steer list" || trimmed == "/s" || trimmed == "/s list" {
+        let notes = match steering_inbox.lock() {
+            Ok(guard) => guard.iter().cloned().collect::<Vec<_>>(),
+            Err(poisoned) => poisoned.into_inner().iter().cloned().collect::<Vec<_>>(),
+        };
+        if notes.is_empty() {
+            return Some("[Steer] No pending mid-run steering notes. Type any text (or /s TEXT) to steer the next thought.\n".to_owned());
+        }
+        let body = notes
+            .iter()
+            .enumerate()
+            .map(|(i, n)| format!("  {}. {}", i + 1, n.chars().take(100).collect::<String>()))
+            .collect::<Vec<_>>()
+            .join("\n");
+        return Some(format!(
+            "[Steer] {} pending note(s):\n{body}\n",
+            notes.len()
+        ));
+    }
+    if trimmed == "/queue" || trimmed == "/queue list" || trimmed == "/q" || trimmed == "/q list" {
+        let items = match live_queue.lock() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        };
+        if items.is_empty() {
+            return Some(
+                "[Queue] No live-queued Asks yet. Type /q TEXT (or press Tab) to schedule the next Ask.\n"
+                    .to_owned(),
+            );
+        }
+        let body = items
+            .iter()
+            .enumerate()
+            .map(|(i, a)| format!("  {}. {}", i + 1, a.chars().take(100).collect::<String>()))
+            .collect::<Vec<_>>()
+            .join("\n");
+        return Some(format!(
+            "[Queue] {} live-queued Ask(s):\n{body}\n",
+            items.len()
+        ));
+    }
+    if let Some(note) = trimmed
+        .strip_prefix("/steer ")
+        .or_else(|| trimmed.strip_prefix("/s "))
+        .map(str::trim)
+    {
         if note.is_empty() || note.len() > 2048 {
             return Some("Use /steer TEXT (max 2048 chars).\n".to_owned());
         }
@@ -16706,16 +26291,19 @@ pub fn route_live_run_line(
             }
         };
         let preview: String = note.chars().take(100).collect();
-        return Some(format!(
-            "[Steer #{n} queued -> next coder turn; Allowed Files & TASK.md unchanged]: {preview}\n"
-        ));
+        return Some(format!("[Steer #{n} queued -> next thought]: {preview}\n"));
     }
-    if let Some(ask) = trimmed
+    if let Some(raw_ask) = trimmed
         .strip_prefix("/queue ")
+        .or_else(|| trimmed.strip_prefix("/q "))
         .or_else(|| trimmed.strip_prefix("/qs "))
         .or_else(|| trimmed.strip_prefix("q:"))
         .map(str::trim)
     {
+        let ask = raw_ask
+            .strip_prefix("add ")
+            .map(str::trim)
+            .unwrap_or(raw_ask);
         if ask.is_empty() || ask.len() > 4096 {
             return None;
         }
@@ -16740,7 +26328,7 @@ pub fn route_live_run_line(
     }
     if trimmed.starts_with('/') {
         return Some(
-            "[Busy] Active run in progress. Use /steer TEXT, /queue TEXT, or Ctrl+C to cancel.\n"
+            "[Busy] Active run in progress. Type text to steer, /q TEXT (or Tab) to queue, or Ctrl+C to cancel.\n"
                 .to_owned(),
         );
     }
@@ -16757,7 +26345,7 @@ pub fn route_live_run_line(
     };
     let preview: String = trimmed.chars().take(100).collect();
     Some(format!(
-        "[Steer #{n} queued -> next coder turn (use /queue TEXT to queue next Ask)]: {preview}\n"
+        "[Steer #{n} queued -> next thought (Tab or /q TEXT to queue next Ask)]: {preview}\n"
     ))
 }
 
@@ -16805,6 +26393,7 @@ impl LiveRunInputGuard {
                     Ok(0) => continue,
                     Ok(n) => {
                         let text = String::from_utf8_lossy(&buf[..n]);
+                        let mut out = std::io::stdout();
                         for ch in text.chars() {
                             match ch {
                                 '\r' | '\n' => {
@@ -16814,17 +26403,34 @@ impl LiveRunInputGuard {
                                         &steering_inbox,
                                         &live_queue,
                                     ) {
-                                        let mut out = std::io::stdout();
-                                        let _ = out.write_all(b"\r\n");
+                                        let _ = out.write_all(b"\r\x1b[2K");
                                         let _ = out.write_all(msg.as_bytes());
                                         let _ = out.flush();
                                     }
                                 }
+                                '\x15' => {
+                                    if !line_buf.is_empty() {
+                                        line_buf.clear();
+                                        let _ = out.write_all(b"\r\x1b[2K");
+                                        let _ = out.flush();
+                                    }
+                                }
                                 '\x7f' | '\x08' => {
-                                    line_buf.pop();
+                                    if line_buf.pop().is_some() {
+                                        let preview = if line_buf.is_empty() {
+                                            "\r\x1b[2K".to_owned()
+                                        } else {
+                                            format!("\r\x1b[2Klive> {line_buf}")
+                                        };
+                                        let _ = out.write_all(preview.as_bytes());
+                                        let _ = out.flush();
+                                    }
                                 }
                                 c if !c.is_control() && line_buf.len() < 4096 => {
                                     line_buf.push(c);
+                                    let preview = format!("\r\x1b[2Klive> {line_buf}");
+                                    let _ = out.write_all(preview.as_bytes());
+                                    let _ = out.flush();
                                 }
                                 _ => {}
                             }
@@ -16858,21 +26464,298 @@ impl Drop for LiveRunInputGuard {
 }
 
 #[cfg(not(unix))]
-struct LiveRunInputGuard;
+struct WindowsPersistentStdin {
+    rx: std::sync::Arc<std::sync::Mutex<std::sync::mpsc::Receiver<Option<Vec<u8>>>>>,
+    _raw_guard: Option<RawTerminalGuard>,
+}
+
+#[cfg(not(unix))]
+impl WindowsPersistentStdin {
+    fn spawn() -> Self {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let raw_guard = RawTerminalGuard::enter();
+        let is_raw = raw_guard.is_some();
+        std::thread::spawn(move || {
+            if is_raw {
+                use winsafe::{self as w, co, prelude::*};
+                let Ok(mut in_g) = w::HSTD::GetStdHandle(co::STD_HANDLE::INPUT) else {
+                    let _ = tx.send(None);
+                    return;
+                };
+                let in_handle = in_g.leak();
+                loop {
+                    let mut wbuf = w::WString::new_alloc_buf(64);
+                    match in_handle.ReadConsole(&mut wbuf, None) {
+                        Ok(0) => {
+                            let _ = tx.send(None);
+                            break;
+                        }
+                        Ok(n) => {
+                            let slice = &wbuf.as_slice()[..n as usize];
+                            let bytes = String::from_utf16_lossy(slice).into_bytes();
+                            if tx.send(Some(bytes)).is_err() {
+                                break;
+                            }
+                        }
+                        Err(_) => {
+                            let _ = tx.send(None);
+                            break;
+                        }
+                    }
+                }
+            } else {
+                use std::io::BufRead;
+                let stdin = std::io::stdin();
+                let mut lock = stdin.lock();
+                loop {
+                    let mut line = String::new();
+                    match lock.read_line(&mut line) {
+                        Ok(0) => {
+                            let _ = tx.send(None);
+                            break;
+                        }
+                        Ok(_) => {
+                            if tx.send(Some(line.into_bytes())).is_err() {
+                                break;
+                            }
+                        }
+                        Err(_) => {
+                            let _ = tx.send(None);
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        Self {
+            rx: std::sync::Arc::new(std::sync::Mutex::new(rx)),
+            _raw_guard: raw_guard,
+        }
+    }
+}
+
+#[cfg(not(unix))]
+struct LiveRunInputGuard {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
 
 #[cfg(not(unix))]
 impl LiveRunInputGuard {
-    fn enter(
-        _steering_inbox: crate::seats::coder::SteeringInbox,
-        _live_queue: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    fn enter_with_rx(
+        rx: std::sync::Arc<std::sync::Mutex<std::sync::mpsc::Receiver<Option<Vec<u8>>>>>,
+        steering_inbox: crate::seats::coder::SteeringInbox,
+        live_queue: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        prompt_history: Vec<String>,
+        cwd: PathBuf,
     ) -> Option<Self> {
-        None
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_c = std::sync::Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            let mut editor = LineEditor::new(prompt_history, false).with_cwd(&cwd);
+            let carried = match carried_midrun_draft().lock() {
+                Ok(mut g) => std::mem::take(&mut *g),
+                Err(p) => std::mem::take(&mut *p.into_inner()),
+            };
+            if !carried.0.is_empty() {
+                editor.set_text_with_cursor(&carried.0, carried.1);
+                let _guard = stdout_draw_lock().lock();
+                let mut dock_opt = match active_dock_state().lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                if let Some(ref mut dock) = *dock_opt {
+                    dock.typed = editor.text();
+                    dock.cursor_idx = editor.cursor();
+                    paint_pinned_thinking_dock_locked(dock, None);
+                }
+            }
+            let mut pending = Vec::new();
+            let submit_midrun =
+                |submitted: &str,
+                 is_tab_queue: bool,
+                 steering_inbox: &crate::seats::coder::SteeringInbox,
+                 live_queue: &std::sync::Arc<std::sync::Mutex<Vec<String>>>| {
+                    let trimmed = submitted.trim();
+                    if trimmed.is_empty() {
+                        return;
+                    }
+                    let routed = if is_tab_queue {
+                        route_live_run_line(
+                            &format!("/queue {trimmed}"),
+                            steering_inbox,
+                            live_queue,
+                        )
+                    } else {
+                        route_live_run_line(trimmed, steering_inbox, live_queue)
+                    };
+                    let cur_steers: Vec<String> = match steering_inbox.lock() {
+                        Ok(g) => g.iter().cloned().collect(),
+                        Err(p) => p.into_inner().iter().cloned().collect(),
+                    };
+                    let cur_q: Vec<String> = match live_queue.lock() {
+                        Ok(g) => g.clone(),
+                        Err(p) => p.into_inner().clone(),
+                    };
+                    let _guard = stdout_draw_lock().lock();
+                    let mut dock_opt = match active_dock_state().lock() {
+                        Ok(g) => g,
+                        Err(p) => p.into_inner(),
+                    };
+                    if let Some(ref mut dock) = *dock_opt {
+                        dock.typed.clear();
+                        dock.cursor_idx = 0;
+                        dock.pending_steer = cur_steers;
+                        dock.pending_queue = cur_q;
+                        if let Some(ref msg) = routed {
+                            let (cols, _) = terminal_dimensions();
+                            let one_line = truncate_display_width(
+                                &format!("  ● {}", msg.trim()),
+                                cols.saturating_sub(2).max(20),
+                            );
+                            push_dock_activity_line(dock, one_line.clone());
+                            paint_pinned_thinking_dock_locked(dock, None);
+                            let (_, rows) = terminal_dimensions();
+                            let max_r = rows.saturating_sub(4 + dock.prev_tray_rows).max(1);
+                            let seq = if dock.output_row <= max_r {
+                                let r = dock.output_row.max(1);
+                                dock.output_row += 1;
+                                format!("\x1b[?25l\x1b[1;{max_r}r\x1b[{r};1H\x1b[2K{one_line}")
+                            } else {
+                                format!(
+                                    "\x1b[?25l\x1b[1;{max_r}r\x1b[{max_r};1H\r\n\x1b[{max_r};1H\x1b[2K{one_line}"
+                                )
+                            };
+                            let mut out = std::io::stdout();
+                            let _ = out.write_all(seq.as_bytes()).and_then(|()| out.flush());
+                        }
+                        paint_pinned_thinking_dock_locked(dock, None);
+                    } else if let Some(ref msg) = routed {
+                        let mut out = std::io::stdout();
+                        let _ = out
+                            .write_all(format!("\r\x1b[2K  ● {msg}").as_bytes())
+                            .and_then(|()| out.flush());
+                    }
+                };
+            while !stop_c.load(std::sync::atomic::Ordering::Relaxed) {
+                let recv = match rx.lock() {
+                    Ok(g) => g.recv_timeout(std::time::Duration::from_millis(60)),
+                    Err(p) => p
+                        .into_inner()
+                        .recv_timeout(std::time::Duration::from_millis(60)),
+                };
+                match recv {
+                    Ok(Some(bytes)) => {
+                        if (bytes == b"\t" || bytes == b"\x11") && !editor.text().trim().is_empty()
+                        {
+                            let submitted = editor.text();
+                            editor.set_text("");
+                            submit_midrun(&submitted, true, &steering_inbox, &live_queue);
+                            continue;
+                        }
+                        if bytes.len() > 1 && bytes.ends_with(b"\t") {
+                            let prefix = &bytes[..bytes.len() - 1];
+                            let _ = editor.feed_bytes(&mut pending, prefix);
+                            if !editor.text().trim().is_empty() {
+                                let submitted = editor.text();
+                                editor.set_text("");
+                                submit_midrun(&submitted, true, &steering_inbox, &live_queue);
+                                continue;
+                            }
+                        }
+                        match editor.feed_bytes(&mut pending, &bytes) {
+                            EditorStep::Continue { changed } => {
+                                if changed {
+                                    let _guard = stdout_draw_lock().lock();
+                                    let mut dock_opt = match active_dock_state().lock() {
+                                        Ok(g) => g,
+                                        Err(p) => p.into_inner(),
+                                    };
+                                    if let Some(ref mut dock) = *dock_opt {
+                                        dock.typed = editor.text();
+                                        dock.cursor_idx = editor.cursor();
+                                        paint_pinned_thinking_dock_locked(dock, None);
+                                    }
+                                }
+                            }
+                            EditorStep::Submit(submitted) => {
+                                editor.set_text("");
+                                submit_midrun(&submitted, false, &steering_inbox, &live_queue);
+                            }
+                            EditorStep::CancelLine => {
+                                let _guard = stdout_draw_lock().lock();
+                                let mut dock_opt = match active_dock_state().lock() {
+                                    Ok(g) => g,
+                                    Err(p) => p.into_inner(),
+                                };
+                                if let Some(ref mut dock) = *dock_opt {
+                                    dock.typed.clear();
+                                    dock.cursor_idx = 0;
+                                    paint_pinned_thinking_dock_locked(dock, None);
+                                }
+                            }
+                            EditorStep::Eof => {
+                                let _ = match active_turn_cancel().lock() {
+                                    Ok(g) => g
+                                        .as_ref()
+                                        .map(|src| src.cancel(crate::cancel::Reason::Cancelled)),
+                                    Err(p) => p
+                                        .into_inner()
+                                        .as_ref()
+                                        .map(|src| src.cancel(crate::cancel::Reason::Cancelled)),
+                                };
+                            }
+                            EditorStep::PasteClipboard | EditorStep::ClearScreen => {}
+                        }
+                    }
+                    Ok(None) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        if pending == [0x1b] {
+                            pending.clear();
+                        }
+                    }
+                }
+            }
+        });
+        Some(Self {
+            stop,
+            handle: Some(handle),
+        })
     }
 }
 
 #[cfg(not(unix))]
 impl Drop for LiveRunInputGuard {
-    fn drop(&mut self) {}
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+        let _guard = stdout_draw_lock().lock();
+        let prev = match active_dock_state().lock() {
+            Ok(mut g) => g.take(),
+            Err(p) => p.into_inner().take(),
+        };
+        if let Some(dock) = prev {
+            if !dock.typed.is_empty() {
+                match carried_midrun_draft().lock() {
+                    Ok(mut g) => *g = (dock.typed.clone(), dock.cursor_idx),
+                    Err(p) => *p.into_inner() = (dock.typed.clone(), dock.cursor_idx),
+                }
+            }
+            let (_, rows) = terminal_dimensions();
+            let dock_top = rows.saturating_sub(3);
+            let clear_from = dock_top.saturating_sub(dock.prev_tray_rows);
+            let mut seq = String::from("\x1b[?25l\x1b[r");
+            for r in clear_from..=rows {
+                seq.push_str(&format!("\x1b[{r};1H\x1b[2K"));
+            }
+            let r = dock.output_row.clamp(1, rows.saturating_sub(4).max(1));
+            seq.push_str(&format!("\x1b[{r};1H\x1b[?25h"));
+            let mut out = std::io::stdout();
+            let _ = out.write_all(seq.as_bytes()).and_then(|()| out.flush());
+        }
+    }
 }
 
 fn format_multiline_editor_repaint(
@@ -17017,6 +26900,13 @@ fn read_interactive_line(
                             cols,
                         )?;
                     }
+                    EditorStep::PasteClipboard => {
+                        stdout
+                            .write_all(b"\r\n")
+                            .and_then(|()| stdout.flush())
+                            .map_err(|e| Error::new("Error", e.to_string()))?;
+                        return Ok(Some("/paste".to_owned()));
+                    }
                     EditorStep::ClearScreen => {
                         stdout
                             .write_all(b"\x1b[2J\x1b[H")
@@ -17081,6 +26971,7 @@ pub async fn start_repl(
     environment: &Value,
     debug_enabled: bool,
 ) -> Result<u8, Error> {
+    enable_windows_vt_mode();
     let mut session = ShellSession::new(cwd, installation, environment, debug_enabled)?;
     let color = std::env::var_os("NO_COLOR").is_none();
     session.live_output = true;
@@ -17093,9 +26984,39 @@ pub async fn start_repl(
         .and_then(|()| stdout.flush())
         .map_err(|e| Error::new("Error", e.to_string()))?;
 
+    #[cfg(unix)]
     let mut current_prompt = String::from("roster> ");
+    #[cfg(not(unix))]
+    let win_stdin = WindowsPersistentStdin::spawn();
+    #[cfg(not(unix))]
+    let mut output_cursor_row: usize = 8;
+    #[cfg(not(unix))]
+    let mut transcript_lines: Vec<String> = Vec::new();
+    #[cfg(not(unix))]
+    let mut stashed_draft: Option<(String, usize)> = None;
+    #[cfg(not(unix))]
+    let mut announced_bg_ids: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
     loop {
+        if session.autonomy_enabled {
+            let now_epoch = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            let fired = session.enqueue_due_scheduled_jobs(now_epoch);
+            if !fired.is_empty() {
+                let notice = format!(
+                    "[autonomy] Enqueued {} due scheduled job(s): {}\n",
+                    fired.len(),
+                    fired.join("; ")
+                );
+                let _ = stdout
+                    .write_all(notice.as_bytes())
+                    .and_then(|()| stdout.flush());
+                session.tray_visible = false;
+            }
+        }
+        #[cfg(unix)]
         let cols = terminal_columns();
+        #[cfg(unix)]
         if !session.tray_visible {
             let now_ms = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -17133,17 +27054,841 @@ pub async fn start_repl(
                 .map_err(|e| Error::new("Error", e.to_string()))?;
         }
 
-        let pastes_dir = session.session_storage_root().join("pastes");
-        let Some(trimmed_line) = read_interactive_line(
-            &mut stdout,
-            &current_prompt,
-            session.history.lines(),
-            session.pending_secret.is_some(),
-            cols,
-            &session.cwd,
-            Some(&pastes_dir),
-        )?
-        else {
+        #[cfg(not(unix))]
+        let Some(trimmed_line) = ({
+            let (mut cols, mut rows) = terminal_dimensions();
+            let h = winapi_util::HandleRef::stdout();
+            if let Ok(info) = winapi_util::console::screen_buffer_info(&h) {
+                let rel =
+                    i32::from(info.cursor_position().1) - i32::from(info.window_rect().top) + 1;
+                if rel >= 1 {
+                    output_cursor_row = (rel as usize).min(rows.saturating_sub(4).max(1));
+                }
+            }
+            let fleet_popup_items: Vec<(String, String)> = {
+                let root = session.current_root();
+                let benchmarks = session.load_fleet_benchmarks();
+                crate::fleet::load_with_env(
+                    &root,
+                    Some(&session.installation),
+                    Some(&session.environment),
+                )
+                .map(|fl| {
+                    fl.profiles()
+                        .iter()
+                        .map(|p| {
+                            let pv = p.as_value();
+                            let pid = clean_display(pv.get("id"), "-");
+                            let pmodel = clean_display(pv.get("model"), "-");
+                            let hw = clean_display(pv.get("hardware"), "-");
+                            let ctx = domain::safe_integer(pv.get("context_max"))
+                                .map(format_context_compact)
+                                .unwrap_or_else(|| "-".to_owned());
+                            let tps = benchmarks
+                                .get(&pid)
+                                .filter(|b| b.tok_per_sec > 0.1)
+                                .map(|b| format!("{:.1} tok/s", b.tok_per_sec))
+                                .unwrap_or_default();
+                            let desc = if tps.is_empty() {
+                                format!("{pmodel} · {hw} · {ctx}")
+                            } else {
+                                format!("{pmodel} · {hw} · {ctx} · {tps}")
+                            };
+                            (pid, desc)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+            };
+            let build_status = |session: &ShellSession, fleet_cnt: usize| -> String {
+                let model = session.active_model_label();
+                let effort = session
+                    .config
+                    .get("llm")
+                    .and_then(|l| l.get("effort"))
+                    .and_then(Value::as_string)
+                    .and_then(|t| t.to_utf8().ok())
+                    .unwrap_or_else(|| "m".to_owned());
+                let ctx_max = domain::safe_integer(
+                    session.config.get("llm").and_then(|l| l.get("context_max")),
+                )
+                .map(format_context_compact)
+                .unwrap_or_else(|| "-".to_owned());
+                let ctx_used = domain::safe_integer(session.display.get("contextUsed"))
+                    .map(format_context_compact)
+                    .unwrap_or_else(|| "-".to_owned());
+                let steer_n = match session.steering_inbox.lock() {
+                    Ok(g) => g.len(),
+                    Err(p) => p.into_inner().len(),
+                };
+                let repo_label = session
+                    .active_repo_root
+                    .as_ref()
+                    .unwrap_or(&session.cwd)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("workspace");
+                let sess_s =
+                    format_elapsed_compact(session.session_started_at.elapsed().as_secs_f64());
+                let state_pill = if session.pending_permission.is_some() {
+                    "⚠ APPROVAL NEEDED [y/a/n]".to_owned()
+                } else {
+                    match session.last_turn_state.as_str() {
+                        "failed" => "✗ FAILED (/retry · /why)".to_owned(),
+                        "partial" => "◐ PARTIAL (/why · /retry)".to_owned(),
+                        "cancelled" => "⊘ CANCELLED (/retry)".to_owned(),
+                        "passed" => match session.last_turn_duration_s {
+                            Some(s) if s >= 0.1 => {
+                                format!("✓ PASSED ({})", format_elapsed_compact(s))
+                            }
+                            _ => "✓ PASSED".to_owned(),
+                        },
+                        _ => "● READY".to_owned(),
+                    }
+                };
+                let mut parts = vec![format!("{state_pill} │ {repo_label} │ {model} ({effort})")];
+                let (bg_running, bg_done, bg_failed) = match session.bg_agents.lock() {
+                    Ok(g) => (
+                        g.iter().filter(|a| a.status == "running").count(),
+                        g.iter().filter(|a| a.status == "done").count(),
+                        g.iter().filter(|a| a.status == "failed").count(),
+                    ),
+                    Err(p) => {
+                        let g = p.into_inner();
+                        (
+                            g.iter().filter(|a| a.status == "running").count(),
+                            g.iter().filter(|a| a.status == "done").count(),
+                            g.iter().filter(|a| a.status == "failed").count(),
+                        )
+                    }
+                };
+                if bg_running > 0 {
+                    let mut seg = format!("⚡ {bg_running} run");
+                    if bg_done > 0 {
+                        seg.push_str(&format!(" · ✓ {bg_done}"));
+                    }
+                    if bg_failed > 0 {
+                        seg.push_str(&format!(" · ✗ {bg_failed}"));
+                    }
+                    seg.push_str(" (/agents)");
+                    parts.push(seg);
+                } else if bg_failed > 0 {
+                    parts.push(format!("✗ {bg_failed} bg fail · ✓ {bg_done} (/agents)"));
+                } else if bg_done > 0 {
+                    parts.push(format!("✓ {bg_done} bg (/agents)"));
+                }
+                let open_incidents = session.incidents.iter().filter(|i| !i.retried).count();
+                if open_incidents > 0 {
+                    parts.push(format!("⚠ {open_incidents} inc"));
+                }
+                if !session.ask_queue.is_empty() {
+                    if session.queue_paused {
+                        parts.push(format!("⏸ Q:{} PAUSED", session.ask_queue.len()));
+                    } else {
+                        parts.push(format!("Q:{}", session.ask_queue.len()));
+                    }
+                }
+                if steer_n > 0 {
+                    parts.push(format!("S:{steer_n}"));
+                }
+                if session.statusline_density == "minimal" {
+                    return format!("{state_pill} │ {repo_label} │ {model}");
+                }
+                if session.statusline_density == "compact" {
+                    return parts.join(" │ ");
+                }
+                parts.push(format!("mode:{}", session.permission_mode));
+                parts.push(format!("{ctx_used} / {ctx_max}"));
+                parts.push(session.verbosity.as_str().to_owned());
+                parts.push(format!("sess {sess_s}"));
+                if !session.pinned_files.is_empty() {
+                    parts.push(format!("📌 {}", session.pinned_files.len()));
+                }
+                if !session.session_todos.is_empty() {
+                    let done_t = session.session_todos.iter().filter(|(d, _)| *d).count();
+                    parts.push(format!("☑ {done_t}/{}", session.session_todos.len()));
+                }
+                if fleet_cnt > 0 {
+                    parts.push(format!("{fleet_cnt} fleet"));
+                }
+                parts.push("/ commands · Tab".to_owned());
+                parts.join(" │ ")
+            };
+
+            let dock_accent = if session.pending_permission.is_some() {
+                "warn"
+            } else {
+                match session.last_turn_state.as_str() {
+                    "failed" => "red",
+                    "cancelled" | "partial" => "warn",
+                    "passed" => "green",
+                    _ if session.queue_paused && !session.ask_queue.is_empty() => "warn",
+                    _ => "label",
+                }
+            };
+
+            let pastes_dir = session.session_storage_root().join("pastes");
+            let prompt_history: Vec<String> = session
+                .history
+                .lines()
+                .iter()
+                .filter(|l| !l.trim_start().starts_with('/'))
+                .cloned()
+                .collect();
+            let mut editor = LineEditor::new(prompt_history, session.pending_secret.is_some())
+                .with_cwd(&session.cwd)
+                .with_pastes_dir(&pastes_dir);
+            if session.pending_secret.is_none() {
+                let carried = match carried_midrun_draft().lock() {
+                    Ok(mut g) => std::mem::take(&mut *g),
+                    Err(p) => std::mem::take(&mut *p.into_inner()),
+                };
+                if !carried.0.is_empty() {
+                    editor.set_text_with_cursor(&carried.0, carried.1);
+                }
+            }
+            let mut pending_bytes = Vec::new();
+            let mut popup_sel = 0_usize;
+            let mut popup_dismissed = false;
+            let mut pending_dims: Option<(usize, usize)> = None;
+            let mut pending_since = std::time::Instant::now();
+            let mut last_bg_count =
+                ACTIVE_BG_AGENT_COUNT.load(std::sync::atomic::Ordering::Relaxed);
+            let mut last_empty_esc: Option<std::time::Instant> = None;
+            let prompt_plain = if session.pending_secret.is_some() {
+                "Secret: "
+            } else if session.pending_permission.is_some() {
+                "Approve [y/a/n]> "
+            } else if session.shell_mode {
+                "shell!> "
+            } else {
+                "roster> "
+            };
+            let status_line = build_status(&session, fleet_popup_items.len());
+            let init_text = editor.text();
+            let init_cursor = editor.cursor();
+            let (dock_seq, mut prev_popup_rows) = render_bottom_dock_with_accent(
+                cols,
+                rows,
+                &status_line,
+                prompt_plain,
+                &init_text,
+                init_cursor,
+                &[],
+                0,
+                0,
+                color,
+                dock_accent,
+            );
+            let _ = stdout
+                .write_all(dock_seq.as_bytes())
+                .and_then(|()| stdout.flush());
+            session.tray_visible = true;
+
+            let mut received: Option<String> = None;
+            loop {
+                let res = match win_stdin.rx.lock() {
+                    Ok(g) => g.recv_timeout(std::time::Duration::from_millis(60)),
+                    Err(p) => p
+                        .into_inner()
+                        .recv_timeout(std::time::Duration::from_millis(60)),
+                };
+                match res {
+                    Ok(Some(chunk)) => {
+                        if chunk == b"\x07" && session.pending_secret.is_none() {
+                            let tmp_prompt = session
+                                .session_storage_root()
+                                .join(format!("editor-draft-{}.md", std::process::id()));
+                            let _ = fs::create_dir_all(session.session_storage_root());
+                            let _ = fs::write(&tmp_prompt, editor.text().as_bytes());
+                            let editor_bin = std::env::var("VISUAL")
+                                .or_else(|_| std::env::var("EDITOR"))
+                                .unwrap_or_else(|_| {
+                                    if cfg!(windows) {
+                                        "notepad.exe".to_owned()
+                                    } else {
+                                        "vi".to_owned()
+                                    }
+                                });
+                            let _ = StdCommand::new(&editor_bin).arg(&tmp_prompt).status();
+                            if let Ok(edited) = fs::read_to_string(&tmp_prompt) {
+                                let clean = edited.trim_end_matches(['\r', '\n']);
+                                editor.set_text(clean);
+                            }
+                            let _ = fs::remove_file(&tmp_prompt);
+                            let st = build_status(&session, fleet_popup_items.len());
+                            let (seq, pr) = render_bottom_dock_with_accent(
+                                cols,
+                                rows,
+                                &st,
+                                prompt_plain,
+                                &editor.text(),
+                                editor.cursor(),
+                                &[],
+                                0,
+                                prev_popup_rows,
+                                color,
+                                dock_accent,
+                            );
+                            prev_popup_rows = pr;
+                            let _ = stdout
+                                .write_all(seq.as_bytes())
+                                .and_then(|()| stdout.flush());
+                            continue;
+                        }
+                        if chunk == b"\x1b"
+                            && editor.text().is_empty()
+                            && prev_popup_rows == 0
+                            && session.pending_secret.is_none()
+                        {
+                            let now = std::time::Instant::now();
+                            if last_empty_esc
+                                .is_some_and(|prev| now.duration_since(prev).as_millis() <= 600)
+                            {
+                                received = Some("/checkpoints".to_owned());
+                                break;
+                            }
+                            last_empty_esc = Some(now);
+                            continue;
+                        }
+                        if chunk == b"\x03"
+                            && editor.text().is_empty()
+                            && session.pending_permission.is_some()
+                        {
+                            received = Some("n".to_owned());
+                            break;
+                        }
+                        if chunk == b"\x14" && session.pending_secret.is_none() {
+                            received = Some("/agents tree".to_owned());
+                            break;
+                        }
+                        if (chunk == b"\x1b[1;2D" || chunk == b"\x1b[1;3A")
+                            && editor.text().is_empty()
+                            && session.pending_secret.is_none()
+                            && let Some(recalled) = session.ask_queue.pop()
+                        {
+                            let _ = session.save_queue();
+                            editor.set_text(&recalled);
+                            let st = build_status(&session, fleet_popup_items.len());
+                            let (seq, pr) = render_bottom_dock_with_accent(
+                                cols,
+                                rows,
+                                &st,
+                                prompt_plain,
+                                &editor.text(),
+                                editor.cursor(),
+                                &[],
+                                0,
+                                prev_popup_rows,
+                                color,
+                                dock_accent,
+                            );
+                            prev_popup_rows = pr;
+                            let _ = stdout
+                                .write_all(seq.as_bytes())
+                                .and_then(|()| stdout.flush());
+                            continue;
+                        }
+                        if chunk == b"\x0f" {
+                            session.verbosity = match session.verbosity {
+                                Verbosity::Quiet => Verbosity::Normal,
+                                Verbosity::Normal => Verbosity::Verbose,
+                                Verbosity::Verbose => Verbosity::Trace,
+                                Verbosity::Trace => Verbosity::Quiet,
+                            };
+                            let st = build_status(&session, fleet_popup_items.len());
+                            let (seq, pr) = render_bottom_dock_with_accent(
+                                cols,
+                                rows,
+                                &st,
+                                prompt_plain,
+                                &editor.text(),
+                                editor.cursor(),
+                                &[],
+                                0,
+                                prev_popup_rows,
+                                color,
+                                dock_accent,
+                            );
+                            prev_popup_rows = pr;
+                            let _ = stdout
+                                .write_all(seq.as_bytes())
+                                .and_then(|()| stdout.flush());
+                            continue;
+                        }
+                        if chunk == b"\x13" && session.pending_secret.is_none() {
+                            if !editor.text().is_empty() {
+                                stashed_draft = Some((editor.text(), editor.cursor()));
+                                editor.set_text("");
+                            } else if let Some((stashed, cur)) = stashed_draft.take() {
+                                editor.set_text_with_cursor(&stashed, cur);
+                            }
+                            let st = build_status(&session, fleet_popup_items.len());
+                            let (seq, pr) = render_bottom_dock_with_accent(
+                                cols,
+                                rows,
+                                &st,
+                                prompt_plain,
+                                &editor.text(),
+                                editor.cursor(),
+                                &[],
+                                0,
+                                prev_popup_rows,
+                                color,
+                                dock_accent,
+                            );
+                            prev_popup_rows = pr;
+                            let _ = stdout
+                                .write_all(seq.as_bytes())
+                                .and_then(|()| stdout.flush());
+                            continue;
+                        }
+                        if chunk == b"\x1b[Z" {
+                            session.permission_mode = match session.permission_mode.as_str() {
+                                "auto" => "plan".to_owned(),
+                                "plan" => "ask".to_owned(),
+                                _ => "auto".to_owned(),
+                            };
+                            let next_popup = if popup_dismissed
+                                || session.pending_secret.is_some()
+                                || editor.history_index.is_some()
+                            {
+                                Vec::new()
+                            } else {
+                                compute_context_popup(
+                                    &editor.text(),
+                                    &fleet_popup_items,
+                                    &session.cwd,
+                                )
+                            };
+                            let st = build_status(&session, fleet_popup_items.len());
+                            let (seq, pr) = render_bottom_dock_with_accent(
+                                cols,
+                                rows,
+                                &st,
+                                prompt_plain,
+                                &editor.text(),
+                                editor.cursor(),
+                                &next_popup,
+                                popup_sel,
+                                prev_popup_rows,
+                                color,
+                                dock_accent,
+                            );
+                            prev_popup_rows = pr;
+                            let _ = stdout
+                                .write_all(seq.as_bytes())
+                                .and_then(|()| stdout.flush());
+                            continue;
+                        }
+                        let cur_popup = if popup_dismissed
+                            || session.pending_secret.is_some()
+                            || editor.history_index.is_some()
+                        {
+                            Vec::new()
+                        } else {
+                            compute_context_popup(&editor.text(), &fleet_popup_items, &session.cwd)
+                        };
+                        let mut handled_popup_key = false;
+                        if !cur_popup.is_empty() {
+                            if chunk == b"\x1b[A" && cur_popup.len() > 1 {
+                                popup_sel = if popup_sel == 0 {
+                                    cur_popup.len() - 1
+                                } else {
+                                    popup_sel - 1
+                                };
+                                handled_popup_key = true;
+                            } else if chunk == b"\x1b[B" && cur_popup.len() > 1 {
+                                popup_sel = (popup_sel + 1) % cur_popup.len();
+                                handled_popup_key = true;
+                            } else if chunk == b"\x1b" {
+                                popup_dismissed = true;
+                                handled_popup_key = true;
+                            } else if chunk == b"\t" {
+                                let chosen = &cur_popup[popup_sel.min(cur_popup.len() - 1)];
+                                let next_txt = if chosen.has_subcommands {
+                                    format!("{} ", chosen.insert)
+                                } else {
+                                    chosen.insert.clone()
+                                };
+                                editor.set_text(&next_txt);
+                                popup_sel = 0;
+                                popup_dismissed = false;
+                                handled_popup_key = true;
+                            }
+                        }
+                        if handled_popup_key {
+                            let next_popup = if popup_dismissed || session.pending_secret.is_some()
+                            {
+                                Vec::new()
+                            } else {
+                                compute_slash_popup(&editor.text(), &fleet_popup_items)
+                            };
+                            if !next_popup.is_empty() {
+                                popup_sel = popup_sel.min(next_popup.len() - 1);
+                            } else {
+                                popup_sel = 0;
+                            }
+                            let st = build_status(&session, fleet_popup_items.len());
+                            let (seq, pr) = render_bottom_dock_with_accent(
+                                cols,
+                                rows,
+                                &st,
+                                prompt_plain,
+                                &editor.text(),
+                                editor.cursor(),
+                                &next_popup,
+                                popup_sel,
+                                prev_popup_rows,
+                                color,
+                                dock_accent,
+                            );
+                            prev_popup_rows = pr;
+                            let _ = stdout
+                                .write_all(seq.as_bytes())
+                                .and_then(|()| stdout.flush());
+                            continue;
+                        }
+                        match editor.feed_bytes(&mut pending_bytes, &chunk) {
+                            EditorStep::Continue { .. } => {
+                                popup_dismissed = false;
+                                let next_popup = if session.pending_secret.is_some()
+                                    || editor.history_index.is_some()
+                                {
+                                    Vec::new()
+                                } else {
+                                    compute_context_popup(
+                                        &editor.text(),
+                                        &fleet_popup_items,
+                                        &session.cwd,
+                                    )
+                                };
+                                popup_sel = 0;
+                                let st = build_status(&session, fleet_popup_items.len());
+                                let (seq, pr) = render_bottom_dock_with_accent(
+                                    cols,
+                                    rows,
+                                    &st,
+                                    prompt_plain,
+                                    &editor.text(),
+                                    editor.cursor(),
+                                    &next_popup,
+                                    popup_sel,
+                                    prev_popup_rows,
+                                    color,
+                                    dock_accent,
+                                );
+                                prev_popup_rows = pr;
+                                let _ = stdout
+                                    .write_all(seq.as_bytes())
+                                    .and_then(|()| stdout.flush());
+                            }
+                            EditorStep::CancelLine => {
+                                popup_dismissed = false;
+                                popup_sel = 0;
+                                let st = build_status(&session, fleet_popup_items.len());
+                                let (seq, pr) = render_bottom_dock_with_accent(
+                                    cols,
+                                    rows,
+                                    &st,
+                                    prompt_plain,
+                                    "",
+                                    0,
+                                    &[],
+                                    0,
+                                    prev_popup_rows,
+                                    color,
+                                    dock_accent,
+                                );
+                                prev_popup_rows = pr;
+                                let _ = stdout
+                                    .write_all(seq.as_bytes())
+                                    .and_then(|()| stdout.flush());
+                            }
+                            EditorStep::PasteClipboard => {
+                                received = Some("/paste".to_owned());
+                                break;
+                            }
+                            EditorStep::ClearScreen => {
+                                let refreshed = collect_banner_facts(
+                                    cwd,
+                                    installation,
+                                    environment,
+                                    &session.config,
+                                );
+                                let b = format_banner(&refreshed, color);
+                                let _ = stdout
+                                    .write_all(format!("\x1b[3J\x1b[H\x1b[J{b}").as_bytes())
+                                    .and_then(|()| stdout.flush());
+                                let st = build_status(&session, fleet_popup_items.len());
+                                let (seq, pr) = render_bottom_dock_with_accent(
+                                    cols,
+                                    rows,
+                                    &st,
+                                    prompt_plain,
+                                    &editor.text(),
+                                    editor.cursor(),
+                                    &[],
+                                    0,
+                                    0,
+                                    color,
+                                    dock_accent,
+                                );
+                                prev_popup_rows = pr;
+                                let _ = stdout
+                                    .write_all(seq.as_bytes())
+                                    .and_then(|()| stdout.flush());
+                            }
+                            EditorStep::Submit(mut line) => {
+                                if !cur_popup.is_empty()
+                                    && line.starts_with('/')
+                                    && !line.contains(' ')
+                                    && line != "/"
+                                    && !cur_popup.iter().any(|p| p.insert == line)
+                                {
+                                    line = cur_popup[popup_sel.min(cur_popup.len() - 1)]
+                                        .insert
+                                        .clone();
+                                }
+                                let dock_top = rows.saturating_sub(3);
+                                let scroll_bottom = rows.saturating_sub(4).max(1);
+                                let clear_top = dock_top.saturating_sub(prev_popup_rows);
+                                let mut clear_seq = String::from("\x1b[?25l");
+                                for r in clear_top..dock_top {
+                                    clear_seq.push_str(&format!("\x1b[{r};1H\x1b[2K"));
+                                }
+                                let echo_row = output_cursor_row.clamp(1, scroll_bottom);
+                                let echo_line = if session.pending_secret.is_some() {
+                                    "Secret: ********".to_owned()
+                                } else {
+                                    format!("{}{line}", ansi_paint("roster> ", "label", color))
+                                };
+                                clear_seq.push_str(&format!(
+                                    "\x1b[1;{scroll_bottom}r\x1b[{echo_row};1H\x1b[2K{echo_line}\r\n"
+                                ));
+                                {
+                                    let _guard = stdout_draw_lock().lock();
+                                    let _ = stdout
+                                        .write_all(clear_seq.as_bytes())
+                                        .and_then(|()| stdout.flush());
+                                    let next_out_row = (echo_row + 1).min(scroll_bottom);
+                                    let init_steers: Vec<String> =
+                                        match session.steering_inbox.lock() {
+                                            Ok(g) => g.iter().cloned().collect(),
+                                            Err(p) => p.into_inner().iter().cloned().collect(),
+                                        };
+                                    if session.pending_secret.is_none() {
+                                        transcript_lines.push(format!("roster> {line}"));
+                                        if transcript_lines.len() > 240 {
+                                            let drain = transcript_lines.len() - 240;
+                                            transcript_lines.drain(0..drain);
+                                        }
+                                    }
+                                    let seed_activity: Vec<String> = transcript_lines
+                                        .iter()
+                                        .rev()
+                                        .take(80)
+                                        .rev()
+                                        .cloned()
+                                        .collect();
+                                    let mut init_dock = ActiveDockState {
+                                        typed: String::new(),
+                                        cursor_idx: 0,
+                                        color,
+                                        output_row: next_out_row,
+                                        last_footer: ansi_paint(
+                                            &format!(
+                                                "Working · {} · Enter=steer · Tab=queue",
+                                                session.active_model_label()
+                                            ),
+                                            "white",
+                                            color,
+                                        ),
+                                        pending_steer: init_steers,
+                                        pending_queue: session.ask_queue.clone(),
+                                        prev_tray_rows: 0,
+                                        last_cols: cols.max(24),
+                                        last_rows: rows.max(8),
+                                        activity_lines: seed_activity,
+                                    };
+                                    paint_pinned_thinking_dock_locked(&mut init_dock, None);
+                                    match active_dock_state().lock() {
+                                        Ok(mut g) => *g = Some(init_dock),
+                                        Err(p) => *p.into_inner() = Some(init_dock),
+                                    }
+                                }
+                                received = Some(line);
+                                break;
+                            }
+                            EditorStep::Eof => break,
+                        }
+                    }
+                    Ok(None) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        let cur_dims = terminal_dimensions();
+                        if cur_dims != (cols, rows) {
+                            if pending_dims != Some(cur_dims) {
+                                pending_dims = Some(cur_dims);
+                                pending_since = std::time::Instant::now();
+                            } else if pending_since.elapsed()
+                                >= std::time::Duration::from_millis(140)
+                            {
+                                pending_dims = None;
+                                cols = cur_dims.0;
+                                rows = cur_dims.1;
+                                if session.turn_count == 0 && transcript_lines.is_empty() {
+                                    let refreshed = collect_banner_facts(
+                                        cwd,
+                                        installation,
+                                        environment,
+                                        &session.config,
+                                    );
+                                    let b = format_banner(&refreshed, color);
+                                    let _ = stdout
+                                        .write_all(format!("\x1b[3J\x1b[H\x1b[J{b}").as_bytes())
+                                        .and_then(|()| stdout.flush());
+                                } else {
+                                    let max_body_rows = rows.saturating_sub(4).max(1);
+                                    let (body_seq, next_row) = render_reflowed_transcript_tail(
+                                        &transcript_lines,
+                                        cols,
+                                        max_body_rows,
+                                    );
+                                    output_cursor_row = next_row;
+                                    let _ = stdout
+                                        .write_all(
+                                            format!("\x1b[?25l\x1b[r\x1b[3J\x1b[H\x1b[J{body_seq}")
+                                                .as_bytes(),
+                                        )
+                                        .and_then(|()| stdout.flush());
+                                }
+                                let next_popup =
+                                    if popup_dismissed || session.pending_secret.is_some() {
+                                        Vec::new()
+                                    } else {
+                                        compute_context_popup(
+                                            &editor.text(),
+                                            &fleet_popup_items,
+                                            &session.cwd,
+                                        )
+                                    };
+                                let st = build_status(&session, fleet_popup_items.len());
+                                let (seq, pr) = render_bottom_dock_with_accent(
+                                    cols,
+                                    rows,
+                                    &st,
+                                    prompt_plain,
+                                    &editor.text(),
+                                    editor.cursor(),
+                                    &next_popup,
+                                    popup_sel,
+                                    0,
+                                    color,
+                                    dock_accent,
+                                );
+                                prev_popup_rows = pr;
+                                let _ = stdout
+                                    .write_all(seq.as_bytes())
+                                    .and_then(|()| stdout.flush());
+                            }
+                        } else {
+                            pending_dims = None;
+                            let cur_bg =
+                                ACTIVE_BG_AGENT_COUNT.load(std::sync::atomic::Ordering::Relaxed);
+                            let newly_done: Vec<(usize, String)> = match session.bg_agents.lock() {
+                                Ok(g) => g
+                                    .iter()
+                                    .filter(|e| {
+                                        e.status != "running" && !announced_bg_ids.contains(&e.id)
+                                    })
+                                    .map(|e| (e.id, e.status.clone()))
+                                    .collect(),
+                                Err(p) => p
+                                    .into_inner()
+                                    .iter()
+                                    .filter(|e| {
+                                        e.status != "running" && !announced_bg_ids.contains(&e.id)
+                                    })
+                                    .map(|e| (e.id, e.status.clone()))
+                                    .collect(),
+                            };
+                            if cur_bg != last_bg_count || !newly_done.is_empty() {
+                                last_bg_count = cur_bg;
+                                for (bid, bst) in newly_done {
+                                    announced_bg_ids.insert(bid);
+                                    let note = format!(
+                                        "✓ Sub-agent #{bid} finished ({bst}) — inspect with /agents {bid}"
+                                    );
+                                    transcript_lines.push(note.clone());
+                                    let scroll_bot = rows.saturating_sub(4).max(1);
+                                    let r = output_cursor_row.clamp(1, scroll_bot);
+                                    let _ = stdout
+                                        .write_all(
+                                            format!("\x1b[?25l\x1b[{r};1H\x1b[2K  {note}\r\n")
+                                                .as_bytes(),
+                                        )
+                                        .and_then(|()| stdout.flush());
+                                    if output_cursor_row < scroll_bot {
+                                        output_cursor_row += 1;
+                                    }
+                                }
+                                let next_popup =
+                                    if popup_dismissed || session.pending_secret.is_some() {
+                                        Vec::new()
+                                    } else {
+                                        compute_context_popup(
+                                            &editor.text(),
+                                            &fleet_popup_items,
+                                            &session.cwd,
+                                        )
+                                    };
+                                let st = build_status(&session, fleet_popup_items.len());
+                                let (seq, pr) = render_bottom_dock_with_accent(
+                                    cols,
+                                    rows,
+                                    &st,
+                                    prompt_plain,
+                                    &editor.text(),
+                                    editor.cursor(),
+                                    &next_popup,
+                                    popup_sel,
+                                    prev_popup_rows,
+                                    color,
+                                    dock_accent,
+                                );
+                                prev_popup_rows = pr;
+                                let _ = stdout
+                                    .write_all(seq.as_bytes())
+                                    .and_then(|()| stdout.flush());
+                            }
+                        }
+                    }
+                }
+            }
+            received
+        }) else {
+            break;
+        };
+        #[cfg(unix)]
+        let Some(trimmed_line) = ({
+            let pastes_dir = session.session_storage_root().join("pastes");
+            let prompt_history: Vec<String> = session
+                .history
+                .lines()
+                .iter()
+                .filter(|l| !l.trim_start().starts_with('/'))
+                .cloned()
+                .collect();
+            read_interactive_line(
+                &mut stdout,
+                &current_prompt,
+                &prompt_history,
+                session.pending_secret.is_some(),
+                cols,
+                &session.cwd,
+                Some(&pastes_dir),
+            )?
+        }) else {
             break;
         };
         session.tray_visible = false;
@@ -17152,12 +27897,34 @@ pub async fn start_repl(
             let _ = stdout.flush();
         }
         let live_queue = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        #[cfg(unix)]
         let _exec_guard = LiveRunInputGuard::enter(
             std::sync::Arc::clone(&session.steering_inbox),
             std::sync::Arc::clone(&live_queue),
         );
+        #[cfg(not(unix))]
+        let _exec_guard = {
+            let live_hist: Vec<String> = session
+                .history
+                .lines()
+                .iter()
+                .filter(|l| !l.trim_start().starts_with('/'))
+                .cloned()
+                .collect();
+            LiveRunInputGuard::enter_with_rx(
+                std::sync::Arc::clone(&win_stdin.rx),
+                std::sync::Arc::clone(&session.steering_inbox),
+                std::sync::Arc::clone(&live_queue),
+                live_hist,
+                session.cwd.clone(),
+            )
+        };
+        let turn_wall_started = std::time::Instant::now();
+        let _repl_turn_cancel = ActiveTurnCancelGuard::register();
         let dispatch_result = session.dispatch_line(&trimmed_line).await;
+        drop(_repl_turn_cancel);
         drop(_exec_guard);
+        let turn_wall_secs = turn_wall_started.elapsed().as_secs_f64();
         let live_added = match live_queue.lock() {
             Ok(mut guard) => guard.drain(..).collect::<Vec<_>>(),
             Err(poisoned) => poisoned.into_inner().drain(..).collect::<Vec<_>>(),
@@ -17170,12 +27937,42 @@ pub async fn start_repl(
         let mut exited = false;
         let was_queue_mgmt = {
             let t = trimmed_line.trim();
-            t.starts_with("/queue") || t.starts_with("/qs") || t.starts_with("/steer")
+            t.starts_with('/')
+                && !t.starts_with("/ask")
+                && !t.starts_with("/run")
+                && !t.starts_with("/retry")
         };
         let mut run_succeeded = false;
         match dispatch_result {
             Ok(ShellAction::Continue(out)) => {
-                run_succeeded = true;
+                run_succeeded = !output_indicates_failure_or_unverified(&out);
+                let is_partial = run_succeeded && output_indicates_partial_success(&out);
+                let cmd_trim = trimmed_line.trim();
+                if !cmd_trim.starts_with("/why")
+                    && !cmd_trim.starts_with("/err")
+                    && !cmd_trim.starts_with("/incidents")
+                {
+                    session.last_turn_state = if is_partial {
+                        "partial".to_owned()
+                    } else if run_succeeded {
+                        "passed".to_owned()
+                    } else {
+                        "failed".to_owned()
+                    };
+                    session.last_turn_duration_s = Some(turn_wall_secs);
+                    if session.notify_enabled && turn_wall_secs >= 2.0 {
+                        let _ = stdout
+                            .write_all(
+                                format!(
+                                    "\x1b]9;Roster: {} ({})\x07",
+                                    session.last_turn_state,
+                                    format_elapsed_compact(turn_wall_secs)
+                                )
+                                .as_bytes(),
+                            )
+                            .and_then(|()| stdout.flush());
+                    }
+                }
                 if !out.is_empty() {
                     if session.tray_visible {
                         let _ = stdout.write_all(b"\r\x1b[2K");
@@ -17190,6 +27987,16 @@ pub async fn start_repl(
                         .write_all(out.as_bytes())
                         .and_then(|()| stdout.flush())
                         .map_err(|e| Error::new("Error", e.to_string()))?;
+                    #[cfg(not(unix))]
+                    {
+                        for line in out.lines() {
+                            transcript_lines.push(line.to_owned());
+                        }
+                        if transcript_lines.len() > 240 {
+                            let drain = transcript_lines.len() - 240;
+                            transcript_lines.drain(0..drain);
+                        }
+                    }
                 }
             }
             Ok(ShellAction::ClearScreen) => {
@@ -17220,7 +28027,7 @@ pub async fn start_repl(
                     &prompt_str,
                     &[],
                     true,
-                    cols,
+                    terminal_columns(),
                     &session.cwd,
                     None,
                 )?
@@ -17233,6 +28040,14 @@ pub async fn start_repl(
                 }
             }
             Ok(ShellAction::Exit) => {
+                let guard = match session.bg_agents.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                for entry in guard.iter().filter(|e| e.status == "running") {
+                    let _ = entry.cancel.cancel(crate::cancel::Reason::Cancelled);
+                }
+                drop(guard);
                 exited = true;
             }
             Err(err) => {
@@ -17244,9 +28059,47 @@ pub async fn start_repl(
                     }
                     session.tray_visible = false;
                 }
-                let mut stderr = std::io::stderr();
-                let _ = stderr.write_all(format!("{}\n", err.message).as_bytes());
-                let _ = stderr.flush();
+                let is_cancel = err.name.eq_ignore_ascii_case("Cancelled")
+                    || err.message.to_ascii_lowercase().contains("cancelled");
+                session.last_turn_state = if is_cancel {
+                    "cancelled".to_owned()
+                } else {
+                    "failed".to_owned()
+                };
+                session.last_turn_duration_s = Some(turn_wall_secs);
+                session.last_error = Some((err.name, err.message.clone()));
+                if !is_cancel {
+                    session.record_incident(&err, "turn", &trimmed_line);
+                }
+                if !trimmed_line.trim().starts_with("/retry")
+                    && !trimmed_line.trim().starts_with("/why")
+                {
+                    session.last_failed_prompt = Some(trimmed_line.clone());
+                }
+                session.record_turn_telemetry(TurnTelemetry {
+                    turn_no: 0,
+                    prompt: trimmed_line.clone(),
+                    model: session.active_model_label(),
+                    duration_ms: (turn_wall_secs * 1000.0) as u64,
+                    tool_calls: 0,
+                    prompt_tokens: 0,
+                    completion_tokens: 0,
+                    status: session.last_turn_state.clone(),
+                });
+                let panel = format_failure_panel(&err, Some(&trimmed_line), color);
+                let _ = stdout
+                    .write_all(panel.as_bytes())
+                    .and_then(|()| stdout.flush());
+                #[cfg(not(unix))]
+                {
+                    for line in panel.lines() {
+                        transcript_lines.push(line.to_owned());
+                    }
+                    if transcript_lines.len() > 240 {
+                        let drain = transcript_lines.len() - 240;
+                        transcript_lines.drain(0..drain);
+                    }
+                }
             }
         }
         if exited {
@@ -17264,13 +28117,94 @@ pub async fn start_repl(
                 format!("\n[Queue] Running next queued Ask ({remaining} remaining): {next_ask}\n");
             let _ = stdout.write_all(banner.as_bytes());
             let _ = stdout.flush();
+            #[cfg(not(unix))]
+            {
+                let (q_cols, q_rows) = terminal_dimensions();
+                let scroll_bottom = q_rows.saturating_sub(4).max(1);
+                let mut out_row = scroll_bottom;
+                let h = winapi_util::HandleRef::stdout();
+                if let Ok(info) = winapi_util::console::screen_buffer_info(&h) {
+                    let rel =
+                        i32::from(info.cursor_position().1) - i32::from(info.window_rect().top) + 1;
+                    if rel >= 1 {
+                        out_row = (rel as usize).clamp(1, scroll_bottom);
+                    }
+                }
+                let _guard = stdout_draw_lock().lock();
+                let _ = stdout
+                    .write_all(format!("\x1b[1;{scroll_bottom}r\x1b[{out_row};1H").as_bytes())
+                    .and_then(|()| stdout.flush());
+                let init_steers: Vec<String> = match session.steering_inbox.lock() {
+                    Ok(g) => g.iter().cloned().collect(),
+                    Err(p) => p.into_inner().iter().cloned().collect(),
+                };
+                transcript_lines.push(banner.trim().to_owned());
+                if transcript_lines.len() > 240 {
+                    let drain = transcript_lines.len() - 240;
+                    transcript_lines.drain(0..drain);
+                }
+                let q_seed_activity: Vec<String> = transcript_lines
+                    .iter()
+                    .rev()
+                    .take(80)
+                    .rev()
+                    .cloned()
+                    .collect();
+                let mut q_dock = ActiveDockState {
+                    typed: String::new(),
+                    cursor_idx: 0,
+                    color,
+                    output_row: out_row,
+                    last_footer: ansi_paint(
+                        &format!(
+                            "Working · {} · Enter=steer · Tab=queue",
+                            session.active_model_label()
+                        ),
+                        "white",
+                        color,
+                    ),
+                    pending_steer: init_steers,
+                    pending_queue: session.ask_queue.clone(),
+                    prev_tray_rows: 0,
+                    last_cols: q_cols.max(24),
+                    last_rows: q_rows.max(8),
+                    activity_lines: q_seed_activity,
+                };
+                paint_pinned_thinking_dock_locked(&mut q_dock, None);
+                match active_dock_state().lock() {
+                    Ok(mut g) => *g = Some(q_dock),
+                    Err(p) => *p.into_inner() = Some(q_dock),
+                }
+            }
             let next_live_q = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            #[cfg(unix)]
             let _q_guard = LiveRunInputGuard::enter(
                 std::sync::Arc::clone(&session.steering_inbox),
                 std::sync::Arc::clone(&next_live_q),
             );
+            #[cfg(not(unix))]
+            let _q_guard = {
+                let live_hist: Vec<String> = session
+                    .history
+                    .lines()
+                    .iter()
+                    .filter(|l| !l.trim_start().starts_with('/'))
+                    .cloned()
+                    .collect();
+                LiveRunInputGuard::enter_with_rx(
+                    std::sync::Arc::clone(&win_stdin.rx),
+                    std::sync::Arc::clone(&session.steering_inbox),
+                    std::sync::Arc::clone(&next_live_q),
+                    live_hist,
+                    session.cwd.clone(),
+                )
+            };
+            let q_started = std::time::Instant::now();
+            let _q_turn_cancel = ActiveTurnCancelGuard::register();
             let q_res = session.dispatch_line(&next_ask).await;
+            drop(_q_turn_cancel);
             drop(_q_guard);
+            let q_secs = q_started.elapsed().as_secs_f64();
             let extra = match next_live_q.lock() {
                 Ok(mut guard) => guard.drain(..).collect::<Vec<_>>(),
                 Err(poisoned) => poisoned.into_inner().drain(..).collect::<Vec<_>>(),
@@ -17282,9 +28216,26 @@ pub async fn start_repl(
             }
             match q_res {
                 Ok(ShellAction::Continue(out)) => {
+                    let q_ok = !output_indicates_failure_or_unverified(&out);
+                    session.last_turn_state = if q_ok {
+                        "passed".to_owned()
+                    } else {
+                        "failed".to_owned()
+                    };
+                    session.last_turn_duration_s = Some(q_secs);
                     if !out.is_empty() {
                         let _ = stdout.write_all(out.as_bytes());
                         let _ = stdout.flush();
+                        #[cfg(not(unix))]
+                        {
+                            for line in out.lines() {
+                                transcript_lines.push(line.to_owned());
+                            }
+                            if transcript_lines.len() > 240 {
+                                let drain = transcript_lines.len() - 240;
+                                transcript_lines.drain(0..drain);
+                            }
+                        }
                     }
                 }
                 Ok(ShellAction::Exit) => {
@@ -17292,9 +28243,40 @@ pub async fn start_repl(
                 }
                 Ok(_) => {}
                 Err(err) => {
-                    let mut stderr = std::io::stderr();
-                    let _ = stderr.write_all(format!("{}\n", err.message).as_bytes());
-                    let _ = stderr.flush();
+                    let is_cancel = err.name.eq_ignore_ascii_case("Cancelled")
+                        || err.message.to_ascii_lowercase().contains("cancelled");
+                    session.last_turn_state = if is_cancel {
+                        "cancelled".to_owned()
+                    } else {
+                        "failed".to_owned()
+                    };
+                    session.last_turn_duration_s = Some(q_secs);
+                    session.last_error = Some((err.name, err.message.clone()));
+                    session.last_failed_prompt = Some(next_ask.clone());
+                    session.record_turn_telemetry(TurnTelemetry {
+                        turn_no: 0,
+                        prompt: next_ask.clone(),
+                        model: session.active_model_label(),
+                        duration_ms: (q_secs * 1000.0) as u64,
+                        tool_calls: 0,
+                        prompt_tokens: 0,
+                        completion_tokens: 0,
+                        status: session.last_turn_state.clone(),
+                    });
+                    let panel = format_failure_panel(&err, Some(&next_ask), color);
+                    let _ = stdout
+                        .write_all(panel.as_bytes())
+                        .and_then(|()| stdout.flush());
+                    #[cfg(not(unix))]
+                    {
+                        for line in panel.lines() {
+                            transcript_lines.push(line.to_owned());
+                        }
+                        if transcript_lines.len() > 240 {
+                            let drain = transcript_lines.len() - 240;
+                            transcript_lines.drain(0..drain);
+                        }
+                    }
                     break;
                 }
             }
@@ -18772,6 +29754,1113 @@ mod tests {
         let cands = tab_ed.tab_candidates();
         assert!(cands.contains(&"/queue".to_owned()));
         assert!(cands.contains(&"/quit".to_owned()));
+
+        let mut cv_ed = LineEditor::new(Vec::new(), false);
+        let mut p4 = Vec::new();
+        assert_eq!(
+            cv_ed.feed_bytes(&mut p4, b"\x16"),
+            EditorStep::PasteClipboard
+        );
+
+        let uri_drop = format!(
+            "file://{}",
+            f1.display()
+                .to_string()
+                .replace('\\', "/")
+                .replace(' ', "%20")
+        );
+        let uri_hit = crate::attachments::detect_file_drop(&uri_drop, &root, &env);
+        assert!(uri_hit.is_some());
+
+        let status_out = session.dispatch_line("/status").await?;
+        assert!(
+            matches!(status_out, ShellAction::Continue(ref s) if s.contains("Attachments: 2") && s.contains("Queued Asks: 2"))
+        );
+
+        let v_set = session.dispatch_line("/verbosity verbose").await?;
+        assert_eq!(
+            v_set,
+            ShellAction::Continue("Verbosity set to verbose.\n".to_owned())
+        );
+        assert_eq!(session.verbosity, Verbosity::Verbose);
+        assert_eq!(canonical_command("v"), "verbosity");
+        assert_eq!(canonical_command("i"), "insight");
+        assert_eq!(canonical_command("cron"), "schedule");
+
+        let sched_add = session
+            .dispatch_line("/schedule add daily Check open issues and run regression tests.")
+            .await?;
+        assert!(
+            matches!(sched_add, ShellAction::Continue(ref s) if s.contains("Scheduled job #1 [active] (daily)"))
+        );
+        let sched_cron = session
+            .dispatch_line("/schedule add 0 9 * * 1-5 Triage morning PRs.")
+            .await?;
+        assert!(
+            matches!(sched_cron, ShellAction::Continue(ref s) if s.contains("Scheduled job #2 [active] (0 9 * * 1-5)"))
+        );
+        let sched_pause = session.dispatch_line("/schedule pause 2").await?;
+        assert!(
+            matches!(sched_pause, ShellAction::Continue(ref s) if s.contains("Paused scheduled job #2"))
+        );
+        let sched_run = session.dispatch_line("/schedule run 1").await?;
+        assert!(
+            matches!(sched_run, ShellAction::Continue(ref s) if s.contains("Enqueued scheduled job #1"))
+        );
+
+        let insight_out = session.dispatch_line("/insight").await?;
+        assert!(
+            matches!(insight_out, ShellAction::Continue(ref s) if s.contains("Roster Live Orchestration Insight") && s.contains("verbosity=verbose") && s.contains("Scheduled Autonomy: 1/2 active"))
+        );
+
+        let tests = crate::execution::policy::relevant_tests(&[
+            "library/src/schemas/variant/types.ts".to_owned(),
+            "library/src/schemas/variant/variant.test-d.ts".to_owned(),
+        ])?;
+        assert!(tests.contains(&"library/src/schemas/variant/variant.test-d.ts".to_owned()));
+        assert!(crate::execution::substance::is_test_file(
+            "library/src/schemas/variant/variant.test-d.ts"
+        )?);
+
+        assert_eq!(canonical_command("auto"), "autonomy");
+        let auto_on = session.dispatch_line("/autonomy on").await?;
+        assert!(
+            matches!(auto_on, ShellAction::Continue(ref s) if s.contains("Continuous autonomy enabled"))
+        );
+        let tick1 = session.dispatch_line("/autonomy tick").await?;
+        assert!(
+            matches!(tick1, ShellAction::Continue(ref s) if s.contains("Autonomy tick enqueued 1 due job"))
+        );
+        let tick2 = session.dispatch_line("/autonomy tick").await?;
+        assert!(
+            matches!(tick2, ShellAction::Continue(ref s) if s.contains("no scheduled jobs due"))
+        );
+
+        let _ = session
+            .dispatch_line("/steer Prioritize zero-copy parsing")
+            .await?;
+        let reloaded = ShellSession::new(&root, &root, &env, false)?;
+        assert!(!reloaded.ask_queue.is_empty());
+        assert!(
+            reloaded
+                .steer_json()
+                .contains("Prioritize zero-copy parsing")
+        );
+        let watch_norm = reloaded.format_live_watch_snapshot(5, false)?;
+        assert!(watch_norm.contains("Roster Live Orchestration Watch"));
+        let watch_json = reloaded.format_live_watch_snapshot(5, true)?;
+        assert!(watch_json.contains("\"schedules_active\""));
+        let mut quiet_session = reloaded;
+        quiet_session.verbosity = Verbosity::Quiet;
+        let watch_quiet = quiet_session.format_live_watch_snapshot(5, false)?;
+        assert!(watch_quiet.starts_with("watch[quiet] "));
+
+        let palette = quiet_session.dispatch_line("/").await?;
+        assert!(
+            matches!(palette, ShellAction::Continue(ref s) if s.contains("Quick Command Palette"))
+        );
+        let shortcuts = quiet_session.dispatch_line("/shortcuts").await?;
+        assert!(matches!(shortcuts, ShellAction::Continue(ref s) if s.contains("Ctrl+R")));
+        let typo_res = quiet_session.dispatch_line("/models").await;
+        assert!(
+            matches!(typo_res, Err(ref e) if e.message.contains("Did you mean") && e.message.contains("/model"))
+        );
+        assert!(suggest_commands("insite").iter().any(|s| s == "/insight"));
+        assert!(suggest_commands("wtach").iter().any(|s| s == "/watch"));
+        let auto_mode = quiet_session.dispatch_line("/model auto").await?;
+        assert!(
+            matches!(auto_mode, ShellAction::Continue(ref s) if s.contains("Model routing set to auto"))
+        );
+
+        assert_eq!(format_elapsed_compact(4.25), "4.2s");
+        assert_eq!(format_elapsed_compact(74.0), "1m14s");
+        assert_eq!(format_elapsed_compact(3725.0), "1h02m");
+        quiet_session.record_turn_telemetry(TurnTelemetry {
+            turn_no: 0,
+            prompt: "inspect repository layout".to_owned(),
+            model: "DeepSeek-V4.1-Flash-1214".to_owned(),
+            duration_ms: 2400,
+            tool_calls: 3,
+            prompt_tokens: 1200,
+            completion_tokens: 450,
+            status: "finished".to_owned(),
+        });
+        let usage_out = quiet_session.dispatch_line("/usage").await?;
+        assert!(
+            matches!(usage_out, ShellAction::Continue(ref s) if s.contains("Turns: 1") && s.contains("Tool Calls: 3"))
+        );
+        let turns_out = quiet_session.dispatch_line("/turns").await?;
+        assert!(
+            matches!(turns_out, ShellAction::Continue(ref s) if s.contains("inspect repository layout"))
+        );
+        assert_eq!(format_spinner_clear_seq(60, 100), "\r\x1b[2K");
+        assert_eq!(format_spinner_clear_seq(102, 70), "\x1b[1A\r\x1b[J");
+        assert_eq!(format_spinner_clear_seq(102, 40), "\x1b[2A\r\x1b[J");
+        for cols in [50_usize, 80, 120, 180] {
+            let (rendered, vis_len) = format_spinner_line(
+                "⠋",
+                "thinking · synthesizing (qwen4-35b-a3b)",
+                "12.4s",
+                "1m14s",
+                "qwen4-35b-a3b",
+                cols,
+                false,
+            );
+            assert!(vis_len <= cols.saturating_sub(2).min(78));
+            assert!(rendered.contains("/steer"));
+            assert_eq!(
+                rendered.matches("qwen4-35b-a3b").count(),
+                usize::from(cols >= 78)
+            );
+        }
+
+        let fleet_sample = vec![
+            (
+                "rtx-3090-qwen4".to_owned(),
+                "qwen4-35b-a3b · rtx-3090-24gb · 65k · 30.6 tok/s".to_owned(),
+            ),
+            (
+                "spark-dsv41".to_owned(),
+                "DeepSeek-V4.1-Flash-1214 · dgx-spark-4n · 1.0m · 25.1 tok/s".to_owned(),
+            ),
+        ];
+        let root_pop = compute_slash_popup("/", &fleet_sample);
+        assert_eq!(root_pop.len(), 8);
+        assert_eq!(root_pop[0].label, "/model");
+        assert!(root_pop[0].has_subcommands);
+        let model_sub = compute_slash_popup("/model ", &fleet_sample);
+        assert!(
+            model_sub
+                .iter()
+                .any(|i| i.insert == "/model rtx-3090-qwen4")
+        );
+        assert!(model_sub.iter().any(|i| i.insert == "/model spark-dsv41"));
+        assert!(model_sub.iter().any(|i| i.insert == "/model auto"));
+        let verb_sub = compute_slash_popup("/verbosity v", &fleet_sample);
+        assert_eq!(verb_sub.len(), 1);
+        assert_eq!(verb_sub[0].insert, "/verbosity verbose");
+        let (dock, pr) = render_bottom_dock_and_popup(
+            120,
+            30,
+            "idle │ qwen4-35b-a3b (m) │ - / 65.5k │ normal",
+            "roster> ",
+            "/",
+            1,
+            &root_pop,
+            0,
+            0,
+            false,
+        );
+        assert_eq!(pr, root_pop.len() + 2);
+        assert!(dock.contains("\x1b[27;1H"));
+        assert!(dock.contains("\x1b[30;1H"));
+        assert!(dock.contains("▸ /model"));
+        let _ = quiet_session.dispatch_line("/model").await?;
+        let _ = quiet_session.dispatch_line("/verbosity verbose").await?;
+        assert!(
+            !quiet_session
+                .history
+                .lines()
+                .iter()
+                .any(|l| l.trim_start().starts_with('/'))
+        );
+
+        let mem_res = quiet_session
+            .dispatch_line("# Always prefer zero-copy slices")
+            .await?;
+        assert!(
+            matches!(mem_res, ShellAction::Continue(ref s) if s.contains("Remembered in") && s.contains("Always prefer zero-copy slices"))
+        );
+        let tray = format_live_tray_lines(
+            &["Focus on Azure Container Apps".to_owned()],
+            &["Run full unit tests".to_owned()],
+            100,
+        );
+        assert_eq!(tray.len(), 2);
+        assert!(tray[0].0 && tray[0].1.contains("Steer (next thought)"));
+        assert!(!tray[1].0 && tray[1].1.contains("Queue (runs next)"));
+        let at_probe = root.join("popup_probe.rs");
+        fs::write(&at_probe, "pub fn ok() {}").map_err(|e| Error::new("Error", e.to_string()))?;
+        let at_pop = compute_context_popup("check @popup_p", &fleet_sample, &root);
+        assert!(at_pop.iter().any(|i| i.label.contains("popup_probe.rs")));
+
+        let sample_fleet = crate::fleet::validate(&Value::object(vec![(
+            "profiles",
+            Value::Array(vec![
+                Value::object(vec![
+                    ("id", Value::string("rtx-3090-qwen4")),
+                    ("base_url", Value::string("http://127.0.0.1:8080/v1")),
+                    ("model", Value::string("qwen4-35b-a3b")),
+                    ("provider", Value::string("vllm")),
+                    ("context_max", Value::Number(65536.0)),
+                    ("concurrency", Value::Number(1.0)),
+                    ("hardware", Value::string("rtx-3090-24gb")),
+                    ("notes", Value::string("local rtx")),
+                ]),
+                Value::object(vec![
+                    ("id", Value::string("spark-dsv41")),
+                    ("base_url", Value::string("http://192.168.1.48:8000/v1")),
+                    ("model", Value::string("deepseek-v4.1-flash")),
+                    ("provider", Value::string("vllm")),
+                    ("context_max", Value::Number(1048576.0)),
+                    ("concurrency", Value::Number(1.0)),
+                    ("hardware", Value::string("dgx-spark-4n")),
+                    ("notes", Value::string("lan spark")),
+                ]),
+            ]),
+        )]))?;
+        assert_eq!(
+            recommend_fleet_profile_for_scope(&sample_fleet, 2, 2).map(|r| r.0),
+            Some("rtx-3090-qwen4".to_owned())
+        );
+        assert_eq!(
+            recommend_fleet_profile_for_scope(&sample_fleet, 4, 8).map(|r| r.0),
+            Some("spark-dsv41".to_owned())
+        );
+
+        let spaced_file = root.join("my spec file.txt");
+        fs::write(&spaced_file, "hello").map_err(|e| Error::new("Error", e.to_string()))?;
+        let escaped_input = "./my\\ spec\\ file.txt analyze this".to_owned();
+        let escaped_hits =
+            crate::attachments::detect_file_drops(&escaped_input, &root, &Value::object(vec![]));
+        assert_eq!(escaped_hits.len(), 1);
+        assert_eq!(escaped_hits[0].remainder, "analyze this");
+
+        let ml_a = root.join("zeta_one.rs");
+        let ml_b = root.join("zeta_two.rs");
+        fs::write(&ml_a, "fn a() {}").map_err(|e| Error::new("Error", e.to_string()))?;
+        fs::write(&ml_b, "fn b() {}").map_err(|e| Error::new("Error", e.to_string()))?;
+        let multiline_drops = format!("{}\n{}\nexplain both", ml_a.display(), ml_b.display());
+        let ml_hits =
+            crate::attachments::detect_file_drops(&multiline_drops, &root, &Value::object(vec![]));
+        assert_eq!(ml_hits.len(), 2);
+        assert_eq!(ml_hits[1].remainder, "explain both");
+
+        let mut hist_ed = LineEditor::new(
+            vec![
+                "/insight --probe".to_owned(),
+                "fix rust decoding bug".to_owned(),
+                "/queue add verify python".to_owned(),
+                "fix python markdown xss".to_owned(),
+            ],
+            false,
+        )
+        .with_cwd(&root);
+        let mut pbuf = Vec::new();
+        let _ = hist_ed.feed_bytes(&mut pbuf, b"python\x12");
+        assert_eq!(hist_ed.text(), "fix python markdown xss");
+        let _ = hist_ed.feed_bytes(&mut pbuf, b"\x12");
+        assert_eq!(hist_ed.text(), "/queue add verify python");
+
+        let mut sub_ed = LineEditor::new(vec![], false).with_cwd(&root);
+        let mut sbuf = Vec::new();
+        let _ = sub_ed.feed_bytes(&mut sbuf, b"/verbosity ve\t");
+        assert_eq!(sub_ed.text(), "/verbosity verbose ");
+        let mut cand_ed = LineEditor::new(vec![], false).with_cwd(&root);
+        let _ = cand_ed.feed_bytes(&mut sbuf, b"/queue ");
+        assert!(cand_ed.tab_candidates().contains(&"pause".to_owned()));
+
+        let mut lcp_ed = LineEditor::new(vec![], false).with_cwd(&root);
+        let _ = lcp_ed.feed_bytes(&mut sbuf, b"check @zet\t");
+        assert_eq!(lcp_ed.text(), "check @zeta_");
+
+        let live_steer =
+            std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
+        let live_q = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let _ = route_live_run_line("/steer keep diff tight", &live_steer, &live_q);
+        let _ = route_live_run_line("/steer also check edge cases", &live_steer, &live_q);
+        let popped_steer =
+            route_live_run_line("/steer pop", &live_steer, &live_q).unwrap_or_default();
+        assert!(popped_steer.contains("also check edge cases"));
+        let _ = route_live_run_line("/queue follow up tests", &live_steer, &live_q);
+        let _ = route_live_run_line("/queue urgent hotfix", &live_steer, &live_q);
+        let promoted =
+            route_live_run_line("/queue next 2", &live_steer, &live_q).unwrap_or_default();
+        assert!(promoted.contains("Promoted Ask #2 to #1") && promoted.contains("urgent hotfix"));
+        let popped_q = route_live_run_line("/queue pop", &live_steer, &live_q).unwrap_or_default();
+        assert!(popped_q.contains("follow up tests"));
+        let steer_list = route_live_run_line("/steer", &live_steer, &live_q).unwrap_or_default();
+        assert!(steer_list.contains("1 pending note"));
+        let queue_list = route_live_run_line("/queue", &live_steer, &live_q).unwrap_or_default();
+        assert!(queue_list.contains("1 live-queued Ask") && queue_list.contains("urgent hotfix"));
+        let cleared_q =
+            route_live_run_line("/queue clear", &live_steer, &live_q).unwrap_or_default();
+        assert!(cleared_q.contains("Cleared 1"));
+
+        let inline_file = root.join("src_inline_demo.txt");
+        let _ = std::fs::write(&inline_file, "inline pasted demo");
+        let inline_prompt = format!(
+            "Please review '{}' and ./src_inline_demo.txt before editing.",
+            inline_file.display()
+        );
+        let pasted = crate::attachments::extract_inline_pasted_paths(
+            &inline_prompt,
+            &root,
+            &Value::object(vec![]),
+        );
+        assert_eq!(pasted.len(), 1);
+        assert!(pasted[0].ends_with("src_inline_demo.txt"));
+
+        assert_eq!(schedule_interval_seconds("*/15 * * * *"), 900);
+        assert_eq!(schedule_interval_seconds("0 */2 * * *"), 7200);
+        assert_eq!(schedule_interval_seconds("30 9 * * 1-5"), 86_400);
+        assert_eq!(schedule_interval_seconds("0 0 * * 0"), 604_800);
+        let due_job = ScheduledJob {
+            id: 1,
+            interval: "*/15 * * * *".to_owned(),
+            ask: "check regressions".to_owned(),
+            enabled: true,
+            last_run_epoch: Some(1000),
+        };
+        assert_eq!(format_schedule_eta(&due_job, 1300), "in 10m");
+        assert_eq!(format_schedule_eta(&due_job, 2000), "due now");
+
+        let mut bench_map = std::collections::BTreeMap::new();
+        bench_map.insert(
+            "rtx-3090-qwen4".to_owned(),
+            FleetBenchmarkEntry {
+                profile_id: "rtx-3090-qwen4".to_owned(),
+                model: "qwen4-35b-a3b".to_owned(),
+                latency_ms: 420,
+                completion_tokens: 24,
+                tok_per_sec: 57.1,
+                status: "UP".to_owned(),
+            },
+        );
+        bench_map.insert(
+            "spark-dsv41".to_owned(),
+            FleetBenchmarkEntry {
+                profile_id: "spark-dsv41".to_owned(),
+                model: "deepseek-v4.1-flash".to_owned(),
+                latency_ms: 310,
+                completion_tokens: 24,
+                tok_per_sec: 77.4,
+                status: "UP".to_owned(),
+            },
+        );
+        let plan = build_parallel_fleet_plan(
+            &sample_fleet,
+            &[
+                "Fix compact typo in parser".to_owned(),
+                "Refactor multi-file engine across 8 modules (Diff 4)".to_owned(),
+            ],
+            &bench_map,
+        );
+        assert!(plan.contains("Parallel Worker Slots: 2"));
+        assert!(plan.contains("rtx-3090-qwen4"));
+        assert!(plan.contains("spark-dsv41"));
+        assert!(plan.contains("fleet speedup"));
+
+        bench_map.insert(
+            "spark-dsv41".to_owned(),
+            FleetBenchmarkEntry {
+                profile_id: "spark-dsv41".to_owned(),
+                model: "deepseek-v4.1-flash".to_owned(),
+                latency_ms: 0,
+                completion_tokens: 0,
+                tok_per_sec: 0.0,
+                status: "DOWN".to_owned(),
+            },
+        );
+        let failover_plan = build_parallel_fleet_plan(
+            &sample_fleet,
+            &["Fix compact typo in parser".to_owned()],
+            &bench_map,
+        );
+        assert!(failover_plan.contains("Auto-excluded unhealthy profile(s): spark-dsv41 (DOWN)"));
+        assert!(failover_plan.contains("rtx-3090-qwen4"));
+
+        session.record_event("test-event".to_owned());
+        let ev_out = session.dispatch_line("/insight --events 5").await?;
+        assert!(matches!(ev_out, ShellAction::Continue(ref s) if s.contains("test-event")));
+
+        let mut undo_ed = LineEditor::new(vec![], false).with_cwd(&root);
+        let mut ubuf = Vec::new();
+        let _ = undo_ed.feed_bytes(&mut ubuf, b"refactor parser engine\x15");
+        assert_eq!(undo_ed.text(), "");
+        let _ = undo_ed.feed_bytes(&mut ubuf, b"\x1a");
+        assert_eq!(undo_ed.text(), "refactor parser engine");
+
+        let _ = session.dispatch_line("/queue clear").await?;
+        let _ = session.dispatch_line("/queue add original ask").await?;
+        let ed_q = session
+            .dispatch_line("/queue edit 1 updated focused ask")
+            .await?;
+        assert!(
+            matches!(ed_q, ShellAction::Continue(ref s) if s.contains("Updated queued Ask #1"))
+        );
+        assert_eq!(
+            session.ask_queue.first().map(String::as_str),
+            Some("updated focused ask")
+        );
+
+        let rs_tests = crate::execution::substance::counterfactual_names(
+            "tests/test_bytes.rs",
+            &Text::from(
+                "#[test]\nfn active_case() {}\n\n#[test]\n#[ignore]\nfn skipped_case() {}\n\n#[cfg(target_arch = \"wasm32\")]\n#[test]\nfn wasm_only() {}\n",
+            ),
+        )?;
+        assert_eq!(rs_tests, vec![Text::from("active_case")]);
+
+        let json_ins = session.dispatch_line("/insight --json").await?;
+        assert!(
+            matches!(json_ins, ShellAction::Continue(ref s) if s.contains("\"total_worker_slots\"") && s.contains("\"verbosity\""))
+        );
+        let cleared_live =
+            route_live_run_line("/steer clear", &live_steer, &live_q).unwrap_or_default();
+        assert!(cleared_live.contains("Cleared 1 pending steering note"));
+
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn wave25_27_draft_carry_bg_agents_inline_shell_and_workspace_commands_work()
+    -> Result<(), Error> {
+        let root = std::env::temp_dir().join(format!(
+            "roster-wave25-test-{}-{}",
+            std::process::id(),
+            files::nonce()?
+        ));
+        files::create_private_directories(&root)?;
+        let probe = root.join("popup_probe.rs");
+        fs::write(&probe, "pub fn ok() {}").map_err(|e| Error::new("Error", e.to_string()))?;
+        let env = Value::object(vec![(
+            "ROSTER_MACHINE_HOME",
+            Value::string(&root.display().to_string()),
+        )]);
+        let mut session = ShellSession::new(&root, &root, &env, false)?;
+
+        let mut draft_ed = LineEditor::new(Vec::new(), false);
+        draft_ed.set_text_with_cursor("next ask draft", 8);
+        assert_eq!(draft_ed.text(), "next ask draft");
+        assert_eq!(draft_ed.cursor(), 8);
+
+        let pin_out = session.dispatch_line("/pin popup_probe.rs").await?;
+        assert!(matches!(pin_out, ShellAction::Continue(ref s) if s.contains("Pinned")));
+        assert_eq!(session.pinned_files.len(), 1);
+        let unpin_out = session.dispatch_line("/unpin all").await?;
+        assert!(matches!(unpin_out, ShellAction::Continue(ref s) if s.contains("Unpinned all 1")));
+        assert!(session.pinned_files.is_empty());
+
+        let todo_add = session
+            .dispatch_line("/todos add Ship Barberlytics launch")
+            .await?;
+        assert!(matches!(todo_add, ShellAction::Continue(ref s) if s.contains("Added todo #1")));
+        let todo_done = session.dispatch_line("/todos done 1").await?;
+        assert!(
+            matches!(todo_done, ShellAction::Continue(ref s) if s.contains("Marked todo #1 done"))
+        );
+        let todo_list = session.dispatch_line("/todos").await?;
+        assert!(
+            matches!(todo_list, ShellAction::Continue(ref s) if s.contains("[x] Ship Barberlytics launch"))
+        );
+
+        let shell_out = session.dispatch_line("!echo roster-inline-ok").await?;
+        assert!(
+            matches!(shell_out, ShellAction::Continue(ref s) if s.contains("roster-inline-ok"))
+        );
+        let cost_out = session.dispatch_line("/cost").await?;
+        assert!(
+            matches!(cost_out, ShellAction::Continue(ref s) if s.contains("Session Cost & Efficiency"))
+        );
+        let exp_path = root.join("session_export.md");
+        let exp_out = session
+            .dispatch_line(&format!("/export {}", exp_path.display()))
+            .await?;
+        assert!(matches!(exp_out, ShellAction::Continue(ref s) if s.contains("Exported")));
+        assert!(exp_path.is_file());
+        let agents_out = session.dispatch_line("/ps").await?;
+        assert!(
+            matches!(agents_out, ShellAction::Continue(ref s) if s.contains("Active & Recent Agents"))
+        );
+        let theme_out = session.dispatch_line("/theme vivid").await?;
+        assert!(matches!(theme_out, ShellAction::Continue(ref s) if s.contains("vivid")));
+        let agents_pop = compute_slash_popup("/agents ", &[]);
+        assert!(agents_pop.iter().any(|i| i.insert == "/agents inspect"));
+        assert!(agents_pop.iter().any(|i| i.insert == "/agents steer"));
+
+        assert_eq!(
+            translate_natural_language_command("lets swtich to the monorepo Barberlytics repo"),
+            Some("/cd Barberlytics".to_owned())
+        );
+        assert_eq!(
+            translate_natural_language_command("switch to github-agent-roster repo"),
+            Some("/cd github-agent-roster".to_owned())
+        );
+        session.record_conversation_turn(ConversationTurn {
+            user: "Audit the auth flow".to_owned(),
+            tool_summary: "read_file".to_owned(),
+            assistant: "Found JWT and OAuth handlers.".to_owned(),
+            target_repo: Some(root.display().to_string()),
+        });
+        let reloaded_sess = ShellSession::new(&root, &root, &env, false)?;
+        assert!(
+            reloaded_sess
+                .conversation_turns
+                .iter()
+                .any(|t| t.user == "Audit the auth flow")
+        );
+        let cleared_ctx = session.dispatch_line("/new").await?;
+        assert!(
+            matches!(cleared_ctx, ShellAction::Continue(ref s) if s.contains("Started fresh conversation context"))
+        );
+        assert!(session.conversation_turns.is_empty());
+
+        let prompt_md = root.join("migration_prompt.md");
+        fs::write(&prompt_md, "Summarize the migration steps.")
+            .map_err(|e| Error::new("Error", e.to_string()))?;
+        assert!(is_dropped_prompt_file(&prompt_md));
+        assert!(!is_dropped_prompt_file(&probe));
+
+        let steer_box =
+            std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
+        let q_box = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let r_bare = route_live_run_line("focus on Azure Bicep only", &steer_box, &q_box)
+            .unwrap_or_default();
+        assert!(r_bare.contains("[Steer #1 queued"));
+        let r_short_s =
+            route_live_run_line("/s skip legacy PHP", &steer_box, &q_box).unwrap_or_default();
+        assert!(r_short_s.contains("[Steer #2 queued"));
+        let r_short_q =
+            route_live_run_line("/q summarize tests next", &steer_box, &q_box).unwrap_or_default();
+        assert!(r_short_q.contains("[Queued Ask #1"));
+        let r_short_q_add =
+            route_live_run_line("/q add check CI", &steer_box, &q_box).unwrap_or_default();
+        assert!(r_short_q_add.contains("[Queued Ask #2"));
+
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn wave31_32_failure_ux_git_auto_init_queue_move_and_fleet_distribution_work()
+    -> Result<(), Error> {
+        let root = std::env::temp_dir().join(format!(
+            "roster-wave31-test-{}-{}",
+            std::process::id(),
+            files::nonce()?
+        ));
+        files::create_private_directories(&root)?;
+        let env = Value::object(vec![(
+            "ROSTER_MACHINE_HOME",
+            Value::string(&root.display().to_string()),
+        )]);
+        let mut session = ShellSession::new(&root, &root, &env, false)?;
+
+        let git_err = Error::new(
+            "NativeGitError",
+            "Approved Git operation failed: Child process exited with code 128",
+        );
+        let (cat, hints) = diagnose_error_recovery(&git_err);
+        assert!(cat.contains("Git"));
+        assert!(!hints.is_empty());
+        let panel = format_failure_panel(&git_err, Some("Convert backend to Rust"), false);
+        assert!(panel.contains("✗ FAILED") && panel.contains("/retry") && panel.contains("/why"));
+
+        let steer_box =
+            std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
+        let q_box = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let _ = route_live_run_line("/q first item", &steer_box, &q_box);
+        let _ = route_live_run_line("/q second item", &steer_box, &q_box);
+        let dropped = route_live_run_line("/q drop 1", &steer_box, &q_box).unwrap_or_default();
+        assert!(dropped.contains("Dropped Ask #1"));
+
+        let _ = session.dispatch_line("/queue clear").await?;
+        let _ = session.dispatch_line("/queue alpha").await?;
+        let _ = session.dispatch_line("/queue beta").await?;
+        let moved = session.dispatch_line("/queue move 2 1").await?;
+        assert!(
+            matches!(moved, ShellAction::Continue(ref s) if s.contains("Moved queued Ask 2 -> 1"))
+        );
+        assert_eq!(session.ask_queue.first().map(String::as_str), Some("beta"));
+
+        let tree_out = session.dispatch_line("/agents tree").await?;
+        assert!(
+            matches!(tree_out, ShellAction::Continue(ref s) if s.contains("Roster Orchestration Tree"))
+        );
+
+        let no_git_dir = root.join("fresh_proj");
+        fs::create_dir_all(&no_git_dir).map_err(|e| Error::new("Error", e.to_string()))?;
+        let did_init = ensure_git_repo_initialized(&no_git_dir)?;
+        assert!(did_init);
+        assert!(no_git_dir.join(".git").exists());
+
+        assert!(is_substantive_engineering_ask(
+            "Init the git repo for barberlytics and then manage it local only to plan and facilitate a worktree and branch for the next ask: Convert the entire backend and api/web services for the Barberlytics monorepo to Rust."
+        ));
+        assert!(!is_substantive_engineering_ask(
+            "switch to barberlytics repo"
+        ));
+        assert!(output_indicates_failure_or_unverified("Mode: unverified\n"));
+        assert!(output_indicates_failure_or_unverified(
+            "✗ Delivery UNVERIFIED\n"
+        ));
+        assert!(!output_indicates_failure_or_unverified(
+            "✓ Delivery VERIFIED\n"
+        ));
+
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn wave35_flagship_ux_unicode_snapshots_tools_and_shortcuts_work() -> Result<(), Error> {
+        let root = std::env::temp_dir().join(format!(
+            "roster-wave35-test-{}-{}",
+            std::process::id(),
+            files::nonce()?
+        ));
+        files::create_private_directories(&root)?;
+        let env = Value::object(vec![(
+            "ROSTER_MACHINE_HOME",
+            Value::string(&root.display().to_string()),
+        )]);
+        let mut session = ShellSession::new(&root, &root, &env, false)?;
+
+        assert_eq!(display_char_width('\u{0301}'), 0);
+        assert_eq!(display_char_width('中'), 2);
+        assert_eq!(display_char_width('⚡'), 2);
+        assert_eq!(display_char_width('a'), 1);
+        assert_eq!(
+            translate_natural_language_command("show me README.md"),
+            None
+        );
+        assert_eq!(canonical_command("tasks"), "agents");
+        assert_eq!(canonical_command("add"), "pin");
+        assert_eq!(canonical_command("drop"), "unpin");
+        assert_eq!(canonical_command("compress"), "compact");
+
+        session.record_conversation_turn(ConversationTurn {
+            user: "Review auth seams".to_owned(),
+            tool_summary: "read_file".to_owned(),
+            assistant: "Verified module boundaries.".to_owned(),
+            target_repo: Some(root.display().to_string()),
+        });
+        let saved = session.dispatch_line("/chat save auth-snap").await?;
+        assert!(
+            matches!(saved, ShellAction::Continue(ref s) if s.contains("Saved snapshot 'auth-snap'"))
+        );
+        let _ = session.dispatch_line("/new").await?;
+        assert!(session.conversation_turns.is_empty());
+        let resumed = session.dispatch_line("/chat resume auth-snap").await?;
+        assert!(
+            matches!(resumed, ShellAction::Continue(ref s) if s.contains("Resumed snapshot 'auth-snap'"))
+        );
+        assert_eq!(session.conversation_turns.len(), 1);
+        let tools_out = session.dispatch_line("/tools").await?;
+        assert!(
+            matches!(tools_out, ShellAction::Continue(ref s) if s.contains("Roster Built-In Tools"))
+        );
+        let notify_out = session.dispatch_line("/notify on").await?;
+        assert!(matches!(notify_out, ShellAction::Continue(ref s) if s.contains("enabled")));
+        assert!(session.notify_enabled);
+        let comp_focus = session
+            .dispatch_line("/compact preserve Bicep rules")
+            .await?;
+        assert!(
+            matches!(comp_focus, ShellAction::Continue(ref s) if s.contains("preserve Bicep rules"))
+        );
+
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn wave36_all_ecosystem_gaps_closed_and_verified() -> Result<(), Error> {
+        let root = std::env::temp_dir().join(format!(
+            "roster-wave36-test-{}-{}",
+            std::process::id(),
+            files::nonce()?
+        ));
+        files::create_private_directories(&root)?;
+        fs::write(root.join("AGENTS.md"), "# AGENTS\nRules here.\n")
+            .map_err(|e| Error::new("Error", e.to_string()))?;
+        let skill_dir = root.join("skills").join("demo-skill");
+        fs::create_dir_all(&skill_dir).map_err(|e| Error::new("Error", e.to_string()))?;
+        fs::write(skill_dir.join("SKILL.md"), "# Demo Skill\nSteps.\n")
+            .map_err(|e| Error::new("Error", e.to_string()))?;
+        let sub_dir = root.join("nested");
+        fs::create_dir_all(&sub_dir).map_err(|e| Error::new("Error", e.to_string()))?;
+        fs::write(sub_dir.join("safe.txt"), "hello")
+            .map_err(|e| Error::new("Error", e.to_string()))?;
+        fs::write(sub_dir.join(".env"), "SECRET=1")
+            .map_err(|e| Error::new("Error", e.to_string()))?;
+        fs::write(sub_dir.join("private.pem"), "KEY")
+            .map_err(|e| Error::new("Error", e.to_string()))?;
+
+        let dir_att = crate::attachments::build_session_attachment(1, &root)?;
+        let excerpt = dir_att.text_excerpt.unwrap_or_default();
+        assert!(excerpt.contains("safe.txt"));
+        assert!(!excerpt.contains(".env"));
+        assert!(!excerpt.contains("private.pem"));
+
+        let env = Value::object(vec![(
+            "ROSTER_MACHINE_HOME",
+            Value::string(&root.display().to_string()),
+        )]);
+        let mut session = ShellSession::new(&root, &root, &env, false)?;
+
+        assert_eq!(canonical_command("agent"), "agents");
+        assert_eq!(canonical_command("restore"), "rewind");
+        assert_eq!(canonical_command("swarm"), "distribute");
+        assert_eq!(canonical_command("mem"), "memory");
+
+        let m_add = session
+            .dispatch_line("/memory add Always prefer zero-copy")
+            .await?;
+        assert!(
+            matches!(m_add, ShellAction::Continue(ref s) if s.contains("Saved memory note #1"))
+        );
+        let m_srch = session.dispatch_line("/memory search zero-copy").await?;
+        assert!(matches!(m_srch, ShellAction::Continue(ref s) if s.contains("zero-copy")));
+        let m_drop = session.dispatch_line("/memory drop 1").await?;
+        assert!(
+            matches!(m_drop, ShellAction::Continue(ref s) if s.contains("Removed memory note #1"))
+        );
+
+        let inst_list = session.dispatch_line("/instructions").await?;
+        assert!(matches!(inst_list, ShellAction::Continue(ref s) if s.contains("AGENTS.md")));
+        let inst_show = session.dispatch_line("/instructions show AGENTS").await?;
+        assert!(matches!(inst_show, ShellAction::Continue(ref s) if s.contains("Rules here.")));
+
+        let sk_list = session.dispatch_line("/skills").await?;
+        assert!(matches!(sk_list, ShellAction::Continue(ref s) if s.contains("demo-skill")));
+        let sk_show = session.dispatch_line("/skills show demo-skill").await?;
+        assert!(matches!(sk_show, ShellAction::Continue(ref s) if s.contains("# Demo Skill")));
+
+        let fk = session.dispatch_line("/fork exp-branch").await?;
+        assert!(matches!(fk, ShellAction::Continue(ref s) if s.contains("exp-branch-parent")));
+
+        let sl = session.dispatch_line("/statusline compact").await?;
+        assert!(matches!(sl, ShellAction::Continue(ref s) if s.contains("compact")));
+        assert_eq!(session.statusline_density, "compact");
+
+        let sh_path = root.join("share_recap.md");
+        let sh = session
+            .dispatch_line(&format!("/share md {}", sh_path.display()))
+            .await?;
+        assert!(matches!(sh, ShellAction::Continue(ref s) if s.contains("redacted session recap")));
+        assert!(sh_path.is_file());
+
+        let wt = session.dispatch_line("/walkthrough").await?;
+        assert!(
+            matches!(wt, ShellAction::Continue(ref s) if s.contains("Session Evidence Walkthrough"))
+        );
+
+        let arch = session
+            .dispatch_line("/architect Design clean module boundaries")
+            .await?;
+        assert!(
+            matches!(arch, ShellAction::Continue(ref s) if s.contains("Architect Plan-Only Mode"))
+        );
+
+        let enter_sh = session.dispatch_line("!").await?;
+        assert!(session.shell_mode);
+        assert!(
+            matches!(enter_sh, ShellAction::Continue(ref s) if s.contains("persistent shell mode"))
+        );
+        let sh_echo = session.dispatch_line("echo shell-mode-ok").await?;
+        assert!(matches!(sh_echo, ShellAction::Continue(ref s) if s.contains("shell-mode-ok")));
+        let exit_sh = session.dispatch_line("!").await?;
+        assert!(!session.shell_mode);
+        assert!(
+            matches!(exit_sh, ShellAction::Continue(ref s) if s.contains("Exited persistent shell mode"))
+        );
+
+        let mut paste_ed = LineEditor::new(Vec::new(), false);
+        let mut pbuf = Vec::new();
+        let _ = paste_ed.feed_bytes(&mut pbuf, b"\x1b[200~partial paste");
+        let cancel_step = paste_ed.feed_bytes(&mut pbuf, b"\x03");
+        assert_eq!(cancel_step, EditorStep::CancelLine);
+
+        session.permission_mode = "ask".to_owned();
+        let perm_req = session.dispatch_line("/test").await?;
+        assert!(
+            matches!(perm_req, ShellAction::Continue(ref s) if s.contains("[Permission Required]"))
+        );
+        assert!(session.pending_permission.is_some());
+        let perm_deny = session.dispatch_line("n").await?;
+        assert!(
+            matches!(perm_deny, ShellAction::Continue(ref s) if s.contains("Denied permission"))
+        );
+        assert!(session.pending_permission.is_none());
+
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn wave38_second_order_ecosystem_parity_and_prefs_work() -> Result<(), Error> {
+        let root = std::env::temp_dir().join(format!(
+            "roster-wave38-test-{}-{}",
+            std::process::id(),
+            files::nonce()?
+        ));
+        files::create_private_directories(&root)?;
+        let hook_dir = root.join(".github").join("hooks");
+        fs::create_dir_all(&hook_dir).map_err(|e| Error::new("Error", e.to_string()))?;
+        fs::write(hook_dir.join("pre-check.sh"), "#!/bin/sh\necho ok\n")
+            .map_err(|e| Error::new("Error", e.to_string()))?;
+        fs::write(
+            root.join(".mcp.json"),
+            r#"{"mcpServers":{"demo-mcp":{"command":"npx","args":["demo"]}}}"#,
+        )
+        .map_err(|e| Error::new("Error", e.to_string()))?;
+        let agents_dir = root.join(".github").join("agents");
+        fs::create_dir_all(&agents_dir).map_err(|e| Error::new("Error", e.to_string()))?;
+        fs::write(
+            agents_dir.join("architect.agent.md"),
+            "# Architect Agent\nDesign only.\n",
+        )
+        .map_err(|e| Error::new("Error", e.to_string()))?;
+
+        let env = Value::object(vec![(
+            "ROSTER_MACHINE_HOME",
+            Value::string(&root.display().to_string()),
+        )]);
+        let mut session = ShellSession::new(&root, &root, &env, false)?;
+
+        let ren = session
+            .dispatch_line("/rename Barberlytics Rust Port")
+            .await?;
+        assert!(
+            matches!(ren, ShellAction::Continue(ref s) if s.contains("Barberlytics Rust Port"))
+        );
+        let _ = session.dispatch_line("/theme vivid").await?;
+        let _ = session.dispatch_line("/statusline compact").await?;
+        let _ = session.dispatch_line("/notify on").await?;
+        let _ = session.dispatch_line("/permissions deny rm_rf").await?;
+        let _ = session
+            .dispatch_line("/permissions allow cargo_test")
+            .await?;
+
+        let reloaded = ShellSession::new(&root, &root, &env, false)?;
+        assert_eq!(
+            reloaded.session_title.as_deref(),
+            Some("Barberlytics Rust Port")
+        );
+        assert_eq!(reloaded.theme, "vivid");
+        assert_eq!(reloaded.statusline_density, "compact");
+        assert!(reloaded.notify_enabled);
+        assert!(reloaded.deny_rules.contains(&"rm_rf".to_owned()));
+        assert!(reloaded.allow_rules.contains(&"cargo_test".to_owned()));
+
+        session.record_conversation_turn(ConversationTurn {
+            user: "Migrate Barberlytics API to Axum".to_owned(),
+            tool_summary: "read_file".to_owned(),
+            assistant: "Mapped endpoints cleanly.".to_owned(),
+            target_repo: Some(root.display().to_string()),
+        });
+        let srch = session.dispatch_line("/search Axum").await?;
+        assert!(
+            matches!(srch, ShellAction::Continue(ref s) if s.contains("Migrate Barberlytics API to Axum"))
+        );
+
+        let hk = session.dispatch_line("/hooks list").await?;
+        assert!(matches!(hk, ShellAction::Continue(ref s) if s.contains("pre-check.sh")));
+        let hk_i = session.dispatch_line("/hooks inspect pre-check").await?;
+        assert!(matches!(hk_i, ShellAction::Continue(ref s) if s.contains("echo ok")));
+
+        let mcp_l = session.dispatch_line("/mcp list").await?;
+        assert!(matches!(mcp_l, ShellAction::Continue(ref s) if s.contains("demo-mcp")));
+        let mcp_i = session.dispatch_line("/mcp inspect demo-mcp").await?;
+        assert!(matches!(mcp_i, ShellAction::Continue(ref s) if s.contains("npx")));
+
+        let prof_l = session.dispatch_line("/profiles list").await?;
+        assert!(matches!(prof_l, ShellAction::Continue(ref s) if s.contains("architect")));
+        let prof_s = session.dispatch_line("/profiles show architect").await?;
+        assert!(matches!(prof_s, ShellAction::Continue(ref s) if s.contains("# Architect Agent")));
+
+        let bc = session
+            .dispatch_line("/agents broadcast Prioritize tests")
+            .await?;
+        assert!(
+            matches!(bc, ShellAction::Continue(ref s) if s.contains("Broadcast steering directive"))
+        );
+
+        let (ml_dock, _) = render_bottom_dock_with_accent(
+            100,
+            24,
+            "● READY │ repo",
+            "roster> ",
+            "line one\nline two\r\nline three",
+            12,
+            &[],
+            0,
+            0,
+            false,
+            "label",
+        );
+        assert!(ml_dock.contains("line one↵line two↵line three"));
+        assert!(!ml_dock.contains('\n'));
+        let tray_ml = format_live_tray_lines(
+            &["first line\nsecond line".to_owned()],
+            &["q1\nq2".to_owned()],
+            80,
+        );
+        assert!(tray_ml[0].1.contains("first line↵second line"));
+        assert!(!tray_ml[0].1.contains('\n'));
+
+        let _ = session.dispatch_line("/permissions deny shell").await?;
+        let blocked = session.dispatch_line("!echo should-not-run").await;
+        assert!(
+            matches!(blocked, Err(ref e) if e.message.contains("Blocked by `/permissions deny shell`"))
+        );
+        let _ = session.dispatch_line("/permissions reset").await?;
+
+        let _ = session.dispatch_line("/chat save w39-meta").await?;
+        let cl = session.dispatch_line("/chat list").await?;
+        assert!(
+            matches!(cl, ShellAction::Continue(ref s) if s.contains("w39-meta") && s.contains("Barberlytics Rust Port") && s.contains("turn(s)"))
+        );
+
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn wave40_working_status_incidents_queue_agents_fleet_distribution() -> Result<(), Error>
+    {
+        let root = std::env::temp_dir().join(format!("roster-w40-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).map_err(|e| Error::new("Error", e.to_string()))?;
+        let env = Value::object(vec![("HOME", Value::string(&root.display().to_string()))]);
+        let mut session = ShellSession::new(&root, &root, &env, false)?;
+        session.color = false;
+
+        let (spin_norm, _) = format_spinner_line_with_idle(
+            "⠋",
+            "Running tool cargo test",
+            ("4.2s", "12.0s"),
+            "DeepSeek",
+            120,
+            false,
+            2,
+        );
+        assert!(spin_norm.contains("✓ PLAN › ✓ RUN › ● VERIFY"));
+        assert!(!spin_norm.contains("waiting"));
+        let (spin_stall, _) = format_spinner_line_with_idle(
+            "⠋",
+            "Thinking",
+            ("28.0s", "40.0s"),
+            "DeepSeek",
+            120,
+            false,
+            28,
+        );
+        assert!(spin_stall.contains("● PLAN › ○ RUN › ○ VERIFY"));
+        assert!(spin_stall.contains("⏳ waiting 28s"));
+
+        let auth_err = Error::new("Error", "HTTP 401 unauthorized API key");
+        assert_eq!(classify_error_category(&auth_err), "Auth");
+        session.record_incident(&auth_err, "turn", "/tools");
+        let inc_list = session.dispatch_line("/incidents").await?;
+        assert!(
+            matches!(inc_list, ShellAction::Continue(ref s) if s.contains("[Auth") && s.contains("#1"))
+        );
+        let why_1 = session.dispatch_line("/why #1").await?;
+        assert!(matches!(why_1, ShellAction::Continue(ref s) if s.contains("Incident #1 [Auth]")));
+        let retry_1 = session
+            .dispatch_line("/retry #1 --with \"retry safely\"")
+            .await?;
+        assert!(
+            matches!(retry_1, ShellAction::Continue(ref s) if s.contains("Tools") || s.contains("Built-in"))
+        );
+        let inc_clr = session.dispatch_line("/incidents clear").await?;
+        assert!(matches!(inc_clr, ShellAction::Continue(ref s) if s.contains("Cleared 1")));
+
+        let _ = session.dispatch_line("/queue first low task").await?;
+        let _ = session.dispatch_line("/queue second normal task").await?;
+        let _ = session.dispatch_line("/queue third urgent task").await?;
+        let prio = session.dispatch_line("/queue priority 3 high").await?;
+        assert!(
+            matches!(prio, ShellAction::Continue(ref s) if s.contains("[HIGH] third urgent task"))
+        );
+        assert!(session.ask_queue[0].starts_with("[HIGH] third urgent task"));
+        let prom = session.dispatch_line("/queue promote 2").await?;
+        assert!(
+            matches!(prom, ShellAction::Continue(ref s) if s.contains("Promoted queued Ask 2 -> 1"))
+        );
+        let live_steer =
+            std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
+        let live_q = std::sync::Arc::new(std::sync::Mutex::new(vec![
+            "alpha".to_owned(),
+            "beta".to_owned(),
+        ]));
+        let lq_prio =
+            route_live_run_line("/q priority 2 high", &live_steer, &live_q).unwrap_or_default();
+        assert!(lq_prio.contains("[HIGH] beta"));
+        let lq_edit = route_live_run_line("/q edit 2 alpha updated", &live_steer, &live_q)
+            .unwrap_or_default();
+        assert!(lq_edit.contains("Updated Ask #2: alpha updated"));
+        let lq_mv = route_live_run_line("/q move 2 1", &live_steer, &live_q).unwrap_or_default();
+        assert!(lq_mv.contains("Moved Ask #2 -> #1"));
+
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn wave40_subagents_and_fleet_distribution() -> Result<(), Error> {
+        let root = std::env::temp_dir().join(format!("roster-w40b-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).map_err(|e| Error::new("Error", e.to_string()))?;
+        let env = Value::object(vec![("HOME", Value::string(&root.display().to_string()))]);
+        let mut session = ShellSession::new(&root, &root, &env, false)?;
+        session.color = false;
+
+        let sp1 = session
+            .dispatch_line("/agents spawn --role planner /tools")
+            .await?;
+        assert!(matches!(sp1, ShellAction::Continue(ref s) if s.contains("Spawned sub-agent #1")));
+        let sp2 = session.dispatch_line("/agents after 1 /tools").await?;
+        assert!(matches!(sp2, ShellAction::Continue(ref s) if s.contains("waits for #1")));
+        let _ = session.dispatch_line("/agents wait all").await?;
+        let top = session.dispatch_line("/agents top").await?;
+        assert!(
+            matches!(top, ShellAction::Continue(ref s) if s.contains("Sub-Agents Command Center") && s.contains("✓ COMPLETED"))
+        );
+        let logs = session.dispatch_line("/agents logs 2").await?;
+        assert!(
+            matches!(logs, ShellAction::Continue(ref s) if s.contains("Dependency #1 completed"))
+        );
+        let sum = session.dispatch_line("/agents summary").await?;
+        assert!(
+            matches!(sum, ShellAction::Continue(ref s) if s.contains("Sub-Agent Rollup: 2 done"))
+        );
+
+        let rt_set = session
+            .dispatch_line("/fleet route review deepseek")
+            .await?;
+        assert!(
+            matches!(rt_set, ShellAction::Continue(ref s) if s.contains("review` -> `deepseek"))
+        );
+        let rt_ls = session.dispatch_line("/fleet route list").await?;
+        assert!(
+            matches!(rt_ls, ShellAction::Continue(ref s) if s.contains("review") && s.contains("deepseek"))
+        );
+        let board = session.dispatch_line("/fleet board").await?;
+        assert!(
+            matches!(board, ShellAction::Continue(ref s) if s.contains("Fleet Command Board") && s.contains("review->deepseek"))
+        );
+        let race = session
+            .dispatch_line("/distribute --strategy race /tools")
+            .await?;
+        assert!(matches!(race, ShellAction::Continue(ref s) if s.contains("Race Winner")));
+        let cons = session
+            .dispatch_line("/distribute --strategy consensus /tools")
+            .await?;
+        assert!(matches!(cons, ShellAction::Continue(ref s) if s.contains("Consensus Comparison")));
+        let pipe = session
+            .dispatch_line("/distribute --strategy pipeline /tools ; /tools")
+            .await?;
+        assert!(matches!(pipe, ShellAction::Continue(ref s) if s.contains("2-stage pipeline")));
+        let mr = session
+            .dispatch_line("/distribute --strategy map-reduce /tools ; /tools")
+            .await?;
+        assert!(matches!(mr, ShellAction::Continue(ref s) if s.contains("Map-Reduce")));
+        let _ = session.dispatch_line("/agents wait all").await?;
 
         let _ = fs::remove_dir_all(&root);
         Ok(())

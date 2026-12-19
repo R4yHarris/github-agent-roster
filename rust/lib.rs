@@ -1,6 +1,7 @@
 pub mod arguments;
 pub mod ask;
 pub mod attachments;
+pub mod board;
 pub mod cancel;
 pub mod capabilities;
 pub mod catalog;
@@ -8,6 +9,7 @@ pub mod clock;
 pub mod config;
 pub mod delivery;
 pub mod diagnostics;
+pub mod dispatch;
 mod domain;
 pub mod evaluation;
 pub mod execution;

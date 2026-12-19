@@ -100,10 +100,12 @@ pub fn is_code_slice(files: &[String]) -> Result<bool, Error> {
 }
 
 fn exported_names(source: &str) -> Result<Vec<String>, Error> {
-    let mut items: Vec<String> = regex(r"(?m)^export\s+(?:default\s+)?(?:async\s+)?(?:function\*?|const|let|class)\s+([A-Za-z_$][\w$]*)")?
-        .captures_iter(source)
-        .filter_map(|captures| captures.get(1).map(|entry| entry.as_str().to_owned()))
-        .collect();
+    let mut items: Vec<String> = regex(
+        r"(?m)^export\s+(?:default\s+)?(?:declare\s+)?(?:async\s+)?(?:function\*?|const|let|class|interface|type|enum)\s+([A-Za-z_$][\w$]*)",
+    )?
+    .captures_iter(source)
+    .filter_map(|captures| captures.get(1).map(|entry| entry.as_str().to_owned()))
+    .collect();
     items.extend(
         regex(r"(?m)^\s*pub(?:\([^)]*\))?\s+(?:async\s+)?(?:fn|struct|enum|trait|type|const|static|mod)\s+([A-Za-z_][A-Za-z0-9_]*)")?
             .captures_iter(source)
@@ -250,7 +252,10 @@ pub fn related_exports(
                 ))
             })
             .collect::<Result<Vec<_>, Error>>()?;
-        let score = file_hits * 2 + ranked.iter().map(|(_, hits)| (*hits).min(2)).sum::<usize>();
+        let explicit_mention = if ask.contains(file) { 5 } else { 0 };
+        let score = explicit_mention
+            + file_hits * 2
+            + ranked.iter().map(|(_, hits)| (*hits).min(2)).sum::<usize>();
         if score < 2 {
             continue;
         }
@@ -372,7 +377,7 @@ pub fn read_context(root: &Path, files: &[String], ask: &str) -> Result<Context,
             }
         }
     }
-    let related = related_exports(&sources, &readable, ask, 6, 4)?;
+    let related = related_exports(&sources, &readable, ask, 12, 8)?;
     let mut blocks = Vec::new();
     let mut used = 0;
     for (file, names) in &related {
@@ -390,7 +395,7 @@ pub fn read_context(root: &Path, files: &[String], ask: &str) -> Result<Context,
                 regex(&format!(r"^(?:async\s+)?(?:def|class)\s+{escaped}\b"))?
             } else {
                 regex(&format!(
-                    r"^export\s+(?:default\s+)?(?:async\s+)?(?:function\*?|const|let|class)\s+{escaped}\b"
+                    r"^export\s+(?:default\s+)?(?:declare\s+)?(?:async\s+)?(?:function\*?|const|let|class|interface|type|enum)\s+{escaped}\b"
                 ))?
             };
             let lines = source.split('\n').collect::<Vec<_>>();
@@ -603,6 +608,33 @@ fn name_field(input: &Value, name: &str) -> Result<String, Error> {
     text(required(input, name)?, "Design fields must be text")
 }
 
+fn workspace_package_key(path: &str) -> &str {
+    let mut parts = path.split('/');
+    let first = parts.next().unwrap_or("");
+    if matches!(
+        first,
+        "packages" | "apps" | "codemod" | "codemods" | "crates"
+    ) {
+        if let Some(second) = parts.next() {
+            let end = first.len() + 1 + second.len();
+            if end <= path.len() {
+                return &path[..end];
+            }
+        }
+    }
+    first
+}
+
+fn same_workspace_package(left: &str, right: &str) -> bool {
+    let lp = workspace_package_key(left);
+    let rp = workspace_package_key(right);
+    if lp == rp {
+        return true;
+    }
+    let is_single_pkg_dir = |k: &str| matches!(k, "src" | "lib" | "tests" | "test");
+    is_single_pkg_dir(lp) && is_single_pkg_dir(rp)
+}
+
 fn runtime_global(name: &str) -> bool {
     const GLOBALS: &str = "AbortController AbortSignal AggregateError Array ArrayBuffer BTreeMap BTreeSet BigInt BigInt64Array BigUint64Array Boolean Box BroadcastChannel Buffer ByteLengthQueuingStrategy CompressionStream CountQueuingStrategy CryptoKey CustomEvent DataView Date DecompressionStream Error EvalError Event EventTarget FinalizationRegistry Float32Array Float64Array FormData Future HashMap HashSet Headers HTMLElement Int16Array Int32Array Int8Array JSON KeyboardEvent Map Math MessageChannel MessageEvent MessagePort MouseEvent Mutex NaN Number Object Option Path PathBuf PerformanceEntry PerformanceMark PerformanceMeasure PerformanceObserver PerformanceObserverEntryList PerformanceResourceTiming Pin Promise Proxy RangeError ReadableByteStreamController ReadableStream ReadableStreamBYOBReader ReadableStreamBYOBRequest ReadableStreamDefaultController ReadableStreamDefaultReader ReferenceError Reflect RegExp Request Response Result RwLock Set SharedArrayBuffer String SubtleCrypto Symbol SyntaxError TextDecoder TextDecoderStream TextEncoder TextEncoderStream TransformStream TransformStreamDefaultController TypeError URL URLSearchParams Uint16Array Uint32Array Uint8Array Uint8ClampedArray Vec WeakMap WeakRef WeakSet WebAssembly WritableStream WritableStreamDefaultController WritableStreamDefaultWriter __defineGetter__ __defineSetter__ __lookupGetter__ __lookupSetter__ after afterEach assert before beforeEach clearImmediate clearInterval clearTimeout console decodeURI decodeURIComponent describe document encodeURI encodeURIComponent fetch globalThis hasOwnProperty isFinite isNaN isPrototypeOf it localStorage navigator parseFloat parseInt process propertyIsEnumerable queueMicrotask sessionStorage setImmediate setInterval setTimeout structuredClone test toLocaleString toString valueOf window";
     GLOBALS
@@ -681,26 +713,51 @@ pub fn errors(
     for item in members(design, "extend") {
         let file = name_field(item, "file")?;
         if !index.files.contains(&file) {
+            if is_allowed(&file, files) {
+                continue;
+            }
             errors.push(format!(
                 "design.extend names `{file}`, which is not a tracked file"
             ));
             continue;
         }
+        let is_test_source = file.starts_with("tests/")
+            || file.contains("/tests/")
+            || file.ends_with("/tests.rs")
+            || file.ends_with("_test.rs")
+            || file.ends_with(".test.ts")
+            || file.ends_with(".test-d.ts")
+            || file.ends_with(".spec.ts")
+            || file.ends_with(".test.js")
+            || file.ends_with(".spec.js");
         for export in members(Some(item), "exports") {
             let name = text(export, "Design export must be text")?;
             let exported = index.exports(&file);
-            if if exported.is_empty()
-                || file.ends_with(".rs")
-                || file.ends_with(".py")
-                || file.ends_with(".cs")
-                || file.ends_with(".java")
+            if !is_test_source
+                && if exported.is_empty()
+                    || file.ends_with(".rs")
+                    || file.ends_with(".py")
+                    || file.ends_with(".cs")
+                    || file.ends_with(".java")
+                {
+                    !index.symbols.contains(&name) && !exported.contains(&name)
+                } else {
+                    !exported.contains(&name)
+                }
             {
-                !index.symbols.contains(&name) && !exported.contains(&name)
-            } else {
-                !exported.contains(&name)
-            } {
+                let available = if exported.is_empty() {
+                    String::new()
+                } else {
+                    let sample = exported
+                        .iter()
+                        .take(12)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!(" (actual exports: {sample})")
+                };
                 errors.push(format!(
-                    "design.extend cites `{name}`, which `{file}` does not export"
+                    "design.extend cites `{name}`, which `{file}` does not export{available}"
                 ));
             }
         }
@@ -717,10 +774,12 @@ pub fn errors(
             && !file.ends_with(".py")
             && !file.ends_with(".cs")
             && !file.ends_with(".java")
-            && let Some((owner, _)) = index
-                .exports_by_file
-                .iter()
-                .find(|(other, names)| other != &file && names.contains(&name))
+            && let Some((owner, _)) = index.exports_by_file.iter().find(|(other, names)| {
+                other != &file
+                    && !is_allowed(other, files)
+                    && same_workspace_package(other, &file)
+                    && names.contains(&name)
+            })
         {
             errors.push(format!("design.new_exports `{name}` already exists in `{owner}`; extend that module instead"));
         }

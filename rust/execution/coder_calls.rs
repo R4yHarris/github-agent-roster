@@ -38,6 +38,7 @@ pub struct Decoded {
 pub struct Decoder {
     ids: BTreeSet<String>,
     malformed_corrected: bool,
+    batch_limit_corrections: u8,
     unknown_corrected: bool,
     needs_tools: bool,
     turn: u64,
@@ -102,6 +103,20 @@ impl Decoder {
                 Ok(Decoded { calls: Vec::new(), correction: Some(Text::from(format!("Tool {} does not exist. Offered tools: {}. Continue with one offered tool call, or summarize the blocker.", error.message, offered.join(", ")).as_str())), discarded_placeholders: 0 })
             }
             Err(error)
+                if error.name == "CoderToolBatchLimit" && self.batch_limit_corrections < 2 =>
+            {
+                self.batch_limit_corrections += 1;
+                self.needs_tools = true;
+                Ok(Decoded {
+                    calls: Vec::new(),
+                    correction: Some(Text::from(
+                        "Tool batch exceeded the per-turn limit (max 16 calls and 128 KiB total). Split your work into smaller turns of at most 8 tool calls and continue.",
+                    )),
+                    discarded_placeholders: 0,
+                })
+            }
+            Err(error) if error.name == "CoderToolBatchLimit" => Err(malformed(&error.message)),
+            Err(error)
                 if ["MalformedCoderTools", "MissingCoderToolName"].contains(&error.name)
                     && !self.malformed_corrected =>
             {
@@ -130,7 +145,8 @@ impl Decoder {
         let raw = domain::items(raw)
             .ok_or_else(|| malformed("LLM coder returned malformed tool calls"))?;
         if raw.len() > 16 || raw.iter().map(|call| call.json().len()).sum::<usize>() > 131_072 {
-            return Err(malformed(
+            return Err(Error::new(
+                "CoderToolBatchLimit",
                 "Coder tool batch exceeds sixteen calls or 128 KiB",
             ));
         }
@@ -185,8 +201,10 @@ impl Decoder {
                 .collect::<String>();
             if domain::is_text(call.get("type"), "function")
                 && !offered.contains(&name)
-                && (!KNOWN.contains(&name.as_str()) || DISCOVERY.contains(&name.as_str()))
                 && !offered.is_empty()
+                && (!KNOWN.contains(&name.as_str())
+                    || DISCOVERY.contains(&name.as_str())
+                    || matches!(name.as_str(), "run_test" | "read_file"))
             {
                 return Err(Error::new("UnknownCoderTool", safe_name));
             }
@@ -241,5 +259,65 @@ impl Decoder {
             correction: None,
             discarded_placeholders: discarded,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn oversized_completion(count: usize) -> Completion {
+        let calls = (0..count)
+            .map(|i| {
+                Value::object(vec![
+                    ("id", Value::string(&format!("c-{i}"))),
+                    ("type", Value::string("function")),
+                    (
+                        "function",
+                        Value::object(vec![
+                            ("name", Value::string("read_file")),
+                            ("arguments", Value::string("{\"path\":\"src/lib.rs\"}")),
+                        ]),
+                    ),
+                ])
+            })
+            .collect();
+        Completion {
+            message: Value::object(vec![
+                ("role", Value::string("assistant")),
+                ("tool_calls", Value::Array(calls)),
+            ]),
+            finish_reason: Some(Value::string("tool_calls")),
+            model: Text::from("test-model"),
+            usage: None,
+        }
+    }
+
+    #[test]
+    fn oversized_tool_batch_recovers_twice_then_fails_cleanly() -> Result<(), Error> {
+        let mut decoder = Decoder::default();
+        let offered = vec!["read_file".to_owned()];
+        let big = oversized_completion(17);
+
+        let first = decoder.decode(&big, &offered)?;
+        assert!(first.calls.is_empty());
+        assert!(
+            first
+                .correction
+                .as_ref()
+                .and_then(|t| t.to_utf8().ok())
+                .is_some_and(|s| s.contains("max 16 calls") && s.contains("at most 8"))
+        );
+
+        let second = decoder.decode(&big, &offered)?;
+        assert!(second.calls.is_empty());
+        assert!(second.correction.is_some());
+
+        let third = decoder.decode(&big, &offered);
+        assert!(third.is_err());
+        if let Err(err) = third {
+            assert_eq!(err.name, "MalformedCoderTools");
+        }
+        Ok(())
     }
 }

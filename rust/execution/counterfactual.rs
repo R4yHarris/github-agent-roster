@@ -477,6 +477,64 @@ fn observed(run: &backend::Run, name: &str, owner: backend::Owner<'_>) -> Result
     ]))
 }
 
+async fn is_pure_rust_build_cfg_cleanup(
+    boundary: &tools::Boundary,
+    owner: backend::Owner<'_>,
+    changes: &evidence::Changes,
+    non_test_files: &[String],
+) -> Result<bool, Error> {
+    if non_test_files.is_empty()
+        || !non_test_files.iter().all(|file| file.ends_with(".rs"))
+        || !non_test_files
+            .iter()
+            .any(|file| file == "build.rs" || file.ends_with("/build.rs"))
+    {
+        return Ok(false);
+    }
+    let cfg_re = regex(r"rustc-cfg=([A-Za-z_][A-Za-z0-9_]*)")?;
+    let mut removed_cfgs = Vec::new();
+    for file in non_test_files
+        .iter()
+        .filter(|file| *file == "build.rs" || file.ends_with("/build.rs"))
+    {
+        let prev = changes
+            .head_product(boundary, file)
+            .await?
+            .unwrap_or_default()
+            .to_utf8()?;
+        let curr = evidence::read_product(owner.root(), file, MAX_FILE_BYTES)?
+            .unwrap_or_default()
+            .to_utf8()?;
+        for cap in cfg_re.captures_iter(&prev) {
+            if let Some(name) = cap.get(1).map(|m| m.as_str())
+                && !curr.contains(name)
+                && !removed_cfgs
+                    .iter()
+                    .any(|existing: &String| existing == name)
+            {
+                removed_cfgs.push(name.to_owned());
+            }
+        }
+    }
+    if removed_cfgs.is_empty() {
+        return Ok(false);
+    }
+    for file in non_test_files
+        .iter()
+        .filter(|file| *file != "build.rs" && !file.ends_with("/build.rs"))
+    {
+        let prev = changes
+            .head_product(boundary, file)
+            .await?
+            .unwrap_or_default()
+            .to_utf8()?;
+        if !removed_cfgs.iter().any(|cfg| prev.contains(cfg)) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 pub(crate) fn node_test_name_pattern(names: &[Text]) -> Option<String> {
     let mut parts = Vec::new();
     for name in names {
@@ -514,12 +572,24 @@ pub async fn run(
         });
     }
     let mut product = false;
+    let mut non_test_files = Vec::new();
     for file in files {
-        product |= !substance::is_test_file(file)?
+        let is_product = !substance::is_test_file(file)?
             && !file.starts_with("tests/")
             && regex(r"\.[cm]?[jt]sx?$|\.rs$|\.py$")?.is_match(file);
+        product |= is_product;
+        if is_product {
+            non_test_files.push(file.clone());
+        }
     }
     if !product {
+        return Ok(Report {
+            stamp,
+            value: value("exempt", &[], Vec::new(), Vec::new()),
+            pass: true,
+        });
+    }
+    if is_pure_rust_build_cfg_cleanup(boundary, owner, changes, &non_test_files).await? {
         return Ok(Report {
             stamp,
             value: value("exempt", &[], Vec::new(), Vec::new()),
@@ -529,10 +599,20 @@ pub async fn run(
     let mut targets = Vec::new();
     let mut reasons = Vec::new();
     for file in files {
+        if file.ends_with(".test-d.ts")
+            || file.ends_with(".spec-d.ts")
+            || file.ends_with(".test-d.mts")
+            || file.ends_with(".spec-d.mts")
+        {
+            continue;
+        }
         if !(substance::is_test_file(file)? || file.ends_with(".rs"))
             || crate::planning::forbidden_read(file)
             || (file.ends_with(".rs")
-                && (!owner.root().join("Cargo.toml").is_file()
+                && (file.starts_with("shared/")
+                    || file.contains("/shared/")
+                    || file.starts_with("tests/common/")
+                    || !owner.root().join("Cargo.toml").is_file()
                     || file.starts_with("src/")
                     || file
                         .split_once("/src/")

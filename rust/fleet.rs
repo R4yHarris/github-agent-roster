@@ -122,7 +122,10 @@ pub fn normalize_base_url(value: &Value) -> Result<Text, Error> {
             "Fleet base_url must be an API base, not a complete request endpoint",
         ));
     }
-    let pathname = if pathname.ends_with("/v1") {
+    let pathname = if pathname.ends_with("/v1")
+        || pathname.ends_with("/openai")
+        || pathname.ends_with("/inference")
+    {
         pathname.to_owned()
     } else {
         format!("{pathname}/v1")
@@ -2193,6 +2196,17 @@ mod tests {
         ] {
             assert!(normalize_base_url(&Value::string(url)).is_err());
         }
+        assert_eq!(
+            normalize_base_url(&Value::string(
+                "https://generativelanguage.googleapis.com/v1beta/openai"
+            ))?
+            .to_utf8()?,
+            "https://generativelanguage.googleapis.com/v1beta/openai"
+        );
+        assert_eq!(
+            normalize_base_url(&Value::string("https://api.groq.com/openai/v1"))?.to_utf8()?,
+            "https://api.groq.com/openai/v1"
+        );
         let fleet = parse(&Text::from(EXAMPLE))?;
         let profile = fleet
             .profiles()

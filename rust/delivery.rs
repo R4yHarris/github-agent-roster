@@ -667,7 +667,7 @@ impl Log {
         run: Option<&RunRecord>,
         details: Option<Value>,
     ) -> Result<(), Error> {
-        if !secure::unchanged(&self.path, &self.snapshot, 2 * 1024 * 1024)?
+        if !secure::unchanged(&self.path, &self.snapshot, 8 * 1024 * 1024)?
             || paths::file_information(&self.path)?.links != 1
             || paths::handle_information(&self.file)?.identity != self.snapshot.identity
         {
@@ -710,9 +710,9 @@ impl Log {
             domain::put(&mut record, "details", details)?;
         }
         let bytes = format!("{}\n", record.json()).into_bytes();
-        if self.snapshot.bytes.len() + bytes.len() > 2 * 1024 * 1024 {
+        if self.snapshot.bytes.len() + bytes.len() > 8 * 1024 * 1024 {
             return Err(
-                Error::new("RunLogError", "Session log reached its bounded 2 MiB limit")
+                Error::new("RunLogError", "Session log reached its bounded 8 MiB limit")
                     .coded("ROSTER_RUN_LOG"),
             );
         }
@@ -722,7 +722,7 @@ impl Log {
             .map_err(|error| secure::io_error("Append owned session log", &self.path, error))?;
         self.snapshot.bytes.extend(bytes);
         self.count += 1;
-        if !secure::unchanged(&self.path, &self.snapshot, 2 * 1024 * 1024)?
+        if !secure::unchanged(&self.path, &self.snapshot, 8 * 1024 * 1024)?
             || paths::file_information(&self.path)?.links != 1
         {
             return Err(Error::new("RunLogError", "Session log identity or bytes changed during append; no completed recording is current").coded("ROSTER_RUN_LOG"));

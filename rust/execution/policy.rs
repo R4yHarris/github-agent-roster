@@ -147,7 +147,7 @@ pub fn relevant_tests(files: &[String]) -> Result<Vec<String>, Error> {
         return Ok(Vec::new());
     }
     let pattern = regex(
-        r"(?:^(?:tests?|__tests__)/.+\.[cm]?[jt]s$|(?:^|/)__tests__/.+\.[cm]?[jt]s$|(?:^|/)(?:test(?:[._-][^/]+)?|[^/]+[._-](?:test|spec))\.[cm]?[jt]s$)",
+        r"(?:^(?:tests?|__tests__)/.+\.[cm]?[jt]s$|(?:^|/)__tests__/.+\.[cm]?[jt]s$|(?:^|/)(?:test(?:[._-][^/]+)?|[^/]+[._-](?:test|spec)(?:-d)?)\.[cm]?[jt]s$)",
     )?;
     let extension = regex(r"\.[cm]?[jt]s$")?;
     let mut tests = Vec::new();

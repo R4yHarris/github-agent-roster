@@ -9,7 +9,7 @@ use crate::state::{layout, redaction, secure};
 use crate::text::Text;
 use crate::{Error, domain, host, paths, start};
 
-const MAX_LOG_BYTES: usize = 2 * 1024 * 1024;
+const MAX_LOG_BYTES: usize = 8 * 1024 * 1024;
 
 fn error(message: &str) -> Error {
     Error::new("StatusError", message).coded("ROSTER_STATUS_INPUT")

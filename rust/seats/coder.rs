@@ -503,11 +503,7 @@ impl Progress {
         let repeated = !self
             .fingerprints
             .insert(crate::identity::sha256_hex(fingerprint.as_bytes()));
-        let fail_count = execution::regex(r"(?m)^\s*(?:ℹ|#)\s*fail\s+(\d+)\s*$")?
-            .captures_iter(&output)
-            .last()
-            .and_then(|captures| captures.get(1))
-            .and_then(|value| value.as_str().parse::<u64>().ok());
+        let fail_count = extract_polyglot_failure_count(&output)?;
         let worse = fail_count
             .zip(self.fail_count)
             .is_some_and(|(now, before)| now > before);
@@ -594,6 +590,88 @@ impl ToolLoopDetector {
     }
 }
 
+pub(crate) fn extract_polyglot_failure_count(output: &str) -> Result<Option<u64>, Error> {
+    if let Some(n) = execution::regex(r"(?m)^\s*(?:ℹ|#)\s*fail\s+(\d+)\s*$")?
+        .captures_iter(output)
+        .last()
+        .and_then(|c| c.get(1))
+        .and_then(|m| m.as_str().parse::<u64>().ok())
+    {
+        return Ok(Some(n));
+    }
+    if let Some(n) = execution::regex(r"test result:\s*FAILED\.\s*\d+\s+passed;\s*(\d+)\s+failed;")?
+        .captures_iter(output)
+        .last()
+        .and_then(|c| c.get(1))
+        .and_then(|m| m.as_str().parse::<u64>().ok())
+    {
+        return Ok(Some(n));
+    }
+    if let Some(c) = execution::regex(r"Tests run:\s*\d+,\s*Failures:\s*(\d+),\s*Errors:\s*(\d+)")?
+        .captures_iter(output)
+        .last()
+    {
+        let f = c
+            .get(1)
+            .and_then(|m| m.as_str().parse::<u64>().ok())
+            .unwrap_or(0);
+        let e = c
+            .get(2)
+            .and_then(|m| m.as_str().parse::<u64>().ok())
+            .unwrap_or(0);
+        return Ok(Some(f.saturating_add(e)));
+    }
+    if let Some(c) = execution::regex(r"Total:\s*\d+,\s*Errors:\s*(\d+),\s*Failed:\s*(\d+)")?
+        .captures_iter(output)
+        .last()
+    {
+        let e = c
+            .get(1)
+            .and_then(|m| m.as_str().parse::<u64>().ok())
+            .unwrap_or(0);
+        let f = c
+            .get(2)
+            .and_then(|m| m.as_str().parse::<u64>().ok())
+            .unwrap_or(0);
+        return Ok(Some(e.saturating_add(f)));
+    }
+    if let Some(n) = execution::regex(r"Failed:\s*(\d+),\s*Passed:\s*\d+,\s*Skipped:\s*\d+")?
+        .captures_iter(output)
+        .last()
+        .and_then(|c| c.get(1))
+        .and_then(|m| m.as_str().parse::<u64>().ok())
+    {
+        return Ok(Some(n));
+    }
+    if let Some(n) =
+        execution::regex(r"(?m)(?:=+\s*|Tests\s+)(?:\d+\s+error[s]?,\s*)?(\d+)\s+failed\b")?
+            .captures_iter(output)
+            .last()
+            .and_then(|c| c.get(1))
+            .and_then(|m| m.as_str().parse::<u64>().ok())
+    {
+        return Ok(Some(n));
+    }
+    if let Some(c) =
+        execution::regex(r"FAILED\s*\((?:failures=(\d+))?(?:,\s*)?(?:errors=(\d+))?\)")?
+            .captures_iter(output)
+            .last()
+    {
+        let f = c
+            .get(1)
+            .and_then(|m| m.as_str().parse::<u64>().ok())
+            .unwrap_or(0);
+        let e = c
+            .get(2)
+            .and_then(|m| m.as_str().parse::<u64>().ok())
+            .unwrap_or(0);
+        if f > 0 || e > 0 {
+            return Ok(Some(f.saturating_add(e)));
+        }
+    }
+    Ok(None)
+}
+
 pub(crate) fn classify_infrastructure_failure(output: &str) -> Option<&'static str> {
     if output.contains("NETSDK1045") || output.contains("sdk-not-found") {
         return Some("dotnet SDK mismatch");
@@ -605,7 +683,13 @@ pub(crate) fn classify_infrastructure_failure(output: &str) -> Option<&'static s
         return Some("Maven plugin/dependency resolution");
     }
     if output.contains("ModuleNotFoundError: No module named") {
-        let suite_ran = output.contains(" passed") || output.contains("Ran ");
+        let suite_ran = output.contains(" passed")
+            || output.contains(" skipped")
+            || output.contains(" failed in ")
+            || output.contains(" failed,")
+            || output.contains(" deselected")
+            || (output.contains("collected ") && output.contains("FAILED "))
+            || output.contains("Ran ");
         if output.contains("No module named 'pytest'") || !suite_ran {
             return Some("missing Python module");
         }
@@ -1877,7 +1961,7 @@ impl<T: Transport, O: Observer> Driver<'_, T, O> {
                     config.as_value(),
                     admission,
                     ChatOptions {
-                        retry_length: false,
+                        retry_length: true,
                         stream: true,
                     },
                 ) {
@@ -2231,6 +2315,7 @@ impl<T: Transport, O: Observer> Driver<'_, T, O> {
             if !decoded.calls.is_empty() && synth_summary.is_none() {
                 let before = boundary.written_files();
                 let mut refresh = false;
+                let mut turn_denial_fps = BTreeSet::new();
                 for (index, call) in decoded.calls.iter().enumerate() {
                     if ![
                         "read_file",
@@ -2402,15 +2487,26 @@ impl<T: Transport, O: Observer> Driver<'_, T, O> {
                             } else {
                                 let fingerprint =
                                     format!("{}:{}:{}", call.name, call.args.json(), error.message);
-                                let count = progress.denials.entry(fingerprint).or_default();
-                                *count += 1;
-                                if *count >= 2 {
-                                    return Err(Handoff::NoProgress.error("The same invalid tool call repeated without a successful correction").caused_by(error));
+                                if turn_denial_fps.insert(fingerprint.clone()) {
+                                    let count = progress.denials.entry(fingerprint).or_default();
+                                    *count += 1;
+                                    if *count >= 3 {
+                                        return Err(Handoff::NoProgress
+                                            .error("The same invalid tool call repeated without a successful correction")
+                                            .caused_by(error));
+                                    }
                                 }
                             }
+                            let recovery_hint = match call.name.as_str() {
+                                "edit_file" => "Do NOT repeat the exact same arguments. Call read_file on the target path to inspect exact current lines before retrying edit_file.",
+                                "write_file" => "Do NOT repeat the exact same arguments. Verify the path is in Allowed Files and provide complete valid file content.",
+                                "run_test" => "Do NOT repeat the exact same arguments. Check the filter argument or call run_test with no filter.",
+                                _ => "Do NOT repeat the exact same arguments. Inspect the error message and adjust arguments or path before retrying.",
+                            };
                             Value::object(vec![
                                 ("error", Value::string(&error.message)),
                                 ("executed", Value::Boolean(false)),
+                                ("hint", Value::string(recovery_hint)),
                             ])
                         }
                         Err(error) => return Err(error),
@@ -2421,6 +2517,7 @@ impl<T: Transport, O: Observer> Driver<'_, T, O> {
                     ) && response.get("executed") != Some(&Value::Boolean(false))
                     {
                         edit_epoch = edit_epoch.saturating_add(1);
+                        progress.denials.clear();
                     }
                     let msg_idx = messages.len();
                     messages.push(tool_result(call, response.clone()));
@@ -2667,7 +2764,7 @@ impl<T: Transport, O: Observer> Driver<'_, T, O> {
                     config.as_value(),
                     admission,
                     ChatOptions {
-                        retry_length: false,
+                        retry_length: true,
                         stream: false,
                     },
                 )?

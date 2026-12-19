@@ -1191,3 +1191,100 @@ fn polyglot_grounding_indexes_python_and_rust_definitions_when_no_js_src_exists(
     assert_eq!(related.len(), 2);
     Ok(())
 }
+
+#[test]
+fn typescript_grounding_indexes_exported_interfaces_and_types_with_actionable_feedback()
+-> Result<(), Error> {
+    let files = vec![
+        "library/src/types/config.ts".to_owned(),
+        "library/src/schemas/object/object.test-d.ts".to_owned(),
+    ];
+    let sources = vec![
+        (
+            "library/src/types/config.ts".to_owned(),
+            Text::from(
+                "export interface Config<T> { lang?: T }\nexport type ConfigMode = 'strict';\n",
+            ),
+        ),
+        (
+            "library/src/schemas/object/object.test-d.ts".to_owned(),
+            Text::from("describe('object', () => {});\n"),
+        ),
+    ];
+    let index = grounding::index_sources(&files, &sources)?;
+    assert!(index.symbols.contains(&"Config".to_owned()));
+    assert!(index.symbols.contains(&"ConfigMode".to_owned()));
+    let design = Value::object(vec![(
+        "extend",
+        Value::Array(vec![Value::object(vec![
+            ("file", Value::string("library/src/types/config.ts")),
+            ("exports", Value::Array(vec![Value::string("MissingType")])),
+        ])]),
+    )]);
+    let errs = grounding::errors(&[], Some(&design), &files, "Update Config", Some(&index))?;
+    assert!(
+        errs.iter()
+            .any(|e| e.contains("actual exports: Config, ConfigMode"))
+    );
+
+    let mono_files = vec![
+        "library/src/actions/brand/brand.ts".to_owned(),
+        "codemod/zod-to-valibot/src/transform/validators/brand.ts".to_owned(),
+    ];
+    let mono_sources = vec![(
+        "library/src/actions/brand/brand.ts".to_owned(),
+        Text::from("export function brand() { return 1; }\n"),
+    )];
+    let mono_index = grounding::index_sources(&mono_files, &mono_sources)?;
+    let mono_design = Value::object(vec![(
+        "new_exports",
+        Value::Array(vec![Value::object(vec![
+            (
+                "file",
+                Value::string("codemod/zod-to-valibot/src/transform/validators/brand.ts"),
+            ),
+            ("name", Value::string("brand")),
+        ])]),
+    )]);
+    let mono_errs = grounding::errors(
+        &[],
+        Some(&mono_design),
+        &mono_files,
+        "Add brand transform in codemod",
+        Some(&mono_index),
+    )?;
+    assert!(mono_errs.is_empty(), "{mono_errs:?}");
+
+    assert_eq!(
+        task::allowed_file(&Value::string("Source/Bogus/Faker[T].Extensions.cs"))?,
+        "Source/Bogus/Faker[T].Extensions.cs"
+    );
+    assert_eq!(
+        task::allowed_file(&Value::string(
+            "packages/remeda/test/$missingPropertyType.ts"
+        ))?,
+        "packages/remeda/test/$missingPropertyType.ts"
+    );
+    assert!(task::allowed_file(&Value::string("../escape.ts")).is_err());
+    assert!(task::allowed_file(&Value::string("src/a;rm.ts")).is_err());
+
+    let new_file_design = Value::object(vec![(
+        "extend",
+        Value::Array(vec![Value::object(vec![
+            (
+                "file",
+                Value::string("packages/remeda/src/take.test-prop.ts"),
+            ),
+            ("exports", Value::Array(vec![])),
+        ])]),
+    )]);
+    let new_file_errs = grounding::errors(
+        &[],
+        Some(&new_file_design),
+        &["packages/remeda/src/take.test-prop.ts".to_owned()],
+        "Add property test for take",
+        Some(&mono_index),
+    )?;
+    assert!(new_file_errs.is_empty(), "{new_file_errs:?}");
+    Ok(())
+}

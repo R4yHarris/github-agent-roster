@@ -377,14 +377,54 @@ fn code_reference(units: &[u16]) -> bool {
         "None",
         "String",
         "Option",
+        "Vec",
+        "&[u8]",
+        "&str",
+        "str",
+        "bytes",
+        "Buffer",
+        "Uint8Array",
+        "typeof",
+        "await",
+        "new",
+        "void",
+        "this",
+        "self",
+        "super",
+        "crate",
     ]
     .contains(&s.as_str())
         || s.starts_with("Option<")
+        || s.starts_with("Vec<")
+        || s.starts_with("Box<")
+        || s.starts_with("Arc<")
+        || s.starts_with("Result<")
+        || s.starts_with("&[")
+        || s.starts_with("&str")
+        || (s.starts_with('&')
+            && s.len() >= 2
+            && s.as_bytes().get(1).is_some_and(u8::is_ascii_uppercase))
         || s.starts_with("Some(")
         || s.starts_with("serving-key")
         || s.starts_with("wrong-key")
     {
         return true;
+    }
+    if s.len() >= 4
+        && s.len() <= 32
+        && s.bytes().all(|b| b.is_ascii_alphabetic() || b == b'_')
+        && s.bytes().any(|b| b.is_ascii_uppercase())
+        && s.bytes().any(|b| b.is_ascii_lowercase())
+    {
+        let lower = s.to_ascii_lowercase();
+        if [
+            "secret", "key", "token", "pass", "auth", "cred", "opt", "cfg",
+        ]
+        .iter()
+        .any(|hint| lower.contains(hint))
+        {
+            return true;
+        }
     }
     let initial =
         |unit: u16| unit <= 127 && ((unit as u8).is_ascii_alphabetic() || matches!(unit, 36 | 95));
@@ -442,10 +482,8 @@ fn assignment(units: &[u16], position: usize, secret: bool) -> Option<(usize, Te
     while units.get(value_start).is_some_and(|unit| is_space(*unit)) {
         value_start += 1;
     }
-    if !units
-        .get(value_start)
-        .is_some_and(|unit| matches!(*unit, 58 | 61))
-    {
+    let &sep_unit = units.get(value_start)?;
+    if !matches!(sep_unit, 58 | 61) {
         return None;
     }
     value_start += 1;
@@ -475,10 +513,9 @@ fn assignment(units: &[u16], position: usize, secret: bool) -> Option<(usize, Te
         close + 1
     } else {
         let mut end = value_start;
-        while units
-            .get(end)
-            .is_some_and(|unit| !is_space(*unit) && !matches!(*unit, 44 | 59 | 34 | 39))
-        {
+        while units.get(end).is_some_and(|unit| {
+            !is_space(*unit) && !matches!(*unit, 41 | 44 | 59 | 34 | 39 | 93 | 125)
+        }) {
             end += 1;
         }
         while end > value_start && !boundary(units, end) {
@@ -494,7 +531,11 @@ fn assignment(units: &[u16], position: usize, secret: bool) -> Option<(usize, Te
         return Some((end, Text(units.get(position..end)?.to_vec())));
     }
     let mut replacement = Text(key.to_vec());
-    replacement.push_str(": ");
+    if sep_unit == 61 {
+        replacement.push_str(" = ");
+    } else {
+        replacement.push_str(": ");
+    }
     if quoted {
         replacement.0.push(first);
     }
@@ -739,5 +780,16 @@ mod tests {
         let mut source = Text::from("plain");
         source.0.extend(std::iter::repeat_n(120, 128 * 1024));
         assert_eq!(evidence(&source, &Config::default()), source);
+    }
+
+    #[test]
+    fn code_identifiers_and_equals_operators_are_preserved_during_redaction() {
+        let code = Text::from("dispatch({ secret: webhookSecret, apiKeyPresent: typeof k });");
+        assert_eq!(evidence(&code, &Config::default()), code);
+        let lit = Text::from("const WEBHOOK_SECRET = 'demo-live-secret-99';");
+        let red = evidence(&lit, &Config::default())
+            .to_utf8()
+            .unwrap_or_default();
+        assert_eq!(red, "const WEBHOOK_SECRET = '[REDACTED:SECRET]';");
     }
 }
