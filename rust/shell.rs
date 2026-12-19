@@ -1617,6 +1617,31 @@ impl Drop for ActiveTurnCancelGuard {
     }
 }
 
+fn sanitize_single_line_for_dock(s: &str) -> String {
+    let stripped = strip_vt_only(s);
+    let mut out = String::with_capacity(stripped.len());
+    let mut chars = stripped.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push('↵');
+            }
+            '\n' => out.push('↵'),
+            '\t' => out.push(' '),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn display_str_width(s: &str) -> usize {
+    s.chars().map(display_char_width).sum()
+}
+
 pub fn format_live_tray_lines(
     pending_steer: &[String],
     pending_queue: &[String],
@@ -1625,12 +1650,14 @@ pub fn format_live_tray_lines(
     let mut lines = Vec::new();
     let cap = max_width.saturating_sub(4).max(20);
     for (idx, note) in pending_steer.iter().rev().take(2).rev().enumerate() {
-        let txt = format!("↪ Steer (next thought) [{}]: {note}", idx + 1);
-        lines.push((true, txt.chars().take(cap).collect()));
+        let safe = sanitize_single_line_for_dock(note);
+        let txt = format!("↪ Steer (next thought) [{}]: {safe}", idx + 1);
+        lines.push((true, truncate_display_width(&txt, cap)));
     }
     for (idx, ask) in pending_queue.iter().take(2).enumerate() {
-        let txt = format!("⏭ Queue (runs next) [{}]: {ask}", idx + 1);
-        lines.push((false, txt.chars().take(cap).collect()));
+        let safe = sanitize_single_line_for_dock(ask);
+        let txt = format!("⏭ Queue (runs next) [{}]: {safe}", idx + 1);
+        lines.push((false, truncate_display_width(&txt, cap)));
     }
     lines
 }
@@ -1709,15 +1736,16 @@ fn paint_pinned_thinking_dock_locked(dock: &mut ActiveDockState, footer_override
     let rule = RULE_CHAR.repeat(w.saturating_sub(1));
     let prompt_plain = "roster> ";
     let max_input = w.saturating_sub(prompt_plain.len() + 2).max(8);
-    let typed_chars: Vec<char> = dock.typed.chars().collect();
+    let safe_typed = sanitize_single_line_for_dock(&dock.typed);
+    let typed_chars: Vec<char> = safe_typed.chars().collect();
     let cur_idx = dock.cursor_idx.min(typed_chars.len());
     let skip = cur_idx.saturating_sub(max_input.saturating_sub(1));
-    let vis_typed: String = typed_chars.iter().skip(skip).take(max_input).collect();
-    let placeholder: String =
-        "Type to steer next thought (Enter=steer · Tab=queue · Ctrl+C=cancel)"
-            .chars()
-            .take(max_input)
-            .collect();
+    let vis_raw: String = typed_chars.iter().skip(skip).collect();
+    let vis_typed = truncate_display_width(&vis_raw, max_input);
+    let placeholder = truncate_display_width(
+        "Type to steer next thought (Enter=steer · Tab=queue · Ctrl+C=cancel)",
+        max_input,
+    );
     let input_display = if vis_typed.is_empty() && dock.color {
         format!("\x1b[90m{placeholder}\x1b[0m")
     } else if vis_typed.is_empty() {
@@ -1725,7 +1753,13 @@ fn paint_pinned_thinking_dock_locked(dock: &mut ActiveDockState, footer_override
     } else {
         vis_typed
     };
-    let cursor_col = prompt_plain.len() + cur_idx.saturating_sub(skip) + 1;
+    let before_cursor: String = typed_chars
+        .iter()
+        .skip(skip)
+        .take(cur_idx.saturating_sub(skip))
+        .collect();
+    let cursor_col =
+        (prompt_plain.len() + display_str_width(&before_cursor) + 1).min(w.saturating_sub(1));
     let base_footer_plain = strip_vt_only(footer_override.unwrap_or(&dock.last_footer));
     let bg_n = ACTIVE_BG_AGENT_COUNT.load(std::sync::atomic::Ordering::Relaxed);
     let footer_plain = if bg_n > 0 {
@@ -1904,7 +1938,9 @@ impl LiveActivityIndicator {
         }
         let elapsed = format_elapsed_compact(self.turn_started.elapsed().as_secs_f64());
         let (cols, rows) = terminal_dimensions();
-        let clean: String = detail.chars().take(240).collect();
+        let safe_tag = sanitize_single_line_for_dock(tag);
+        let safe_detail = sanitize_single_line_for_dock(detail);
+        let clean: String = safe_detail.chars().take(240).collect();
         let _guard = stdout_draw_lock().lock();
         let mut dock_opt = match active_dock_state().lock() {
             Ok(g) => g,
@@ -1915,18 +1951,22 @@ impl LiveActivityIndicator {
             let max_vis = cols.saturating_sub(2).max(20);
             #[cfg(not(unix))]
             {
-                let plain_entry =
-                    truncate_display_width(&format!("  ● [{elapsed}] {tag}: {clean}"), max_vis);
+                let plain_entry = truncate_display_width(
+                    &format!("  ● [{elapsed}] {safe_tag}: {clean}"),
+                    max_vis,
+                );
                 push_dock_activity_line(dock, plain_entry);
             }
-            let detail_budget = max_vis.saturating_sub(elapsed.len() + tag.len() + 9).max(8);
+            let detail_budget = max_vis
+                .saturating_sub(elapsed.len() + display_str_width(&safe_tag) + 9)
+                .max(8);
             let clipped_detail = truncate_display_width(&clean, detail_budget);
             let styled_body = if self.color {
                 format!(
-                    "  \x1b[36m●\x1b[0m \x1b[90m[{elapsed}]\x1b[0m \x1b[1m{tag}\x1b[0m: {clipped_detail}"
+                    "  \x1b[36m●\x1b[0m \x1b[90m[{elapsed}]\x1b[0m \x1b[1m{safe_tag}\x1b[0m: {clipped_detail}"
                 )
             } else {
-                truncate_display_width(&format!("  * [{elapsed}] {tag}: {clean}"), max_vis)
+                truncate_display_width(&format!("  * [{elapsed}] {safe_tag}: {clean}"), max_vis)
             };
             let seq = if dock.output_row <= max_scroll_row {
                 let r = dock.output_row.max(1);
@@ -7125,6 +7165,12 @@ impl ShellSession {
                             "HEAD",
                         ],
                     )
+                    .or_else(|_| {
+                        run_banner_git(
+                            &wt,
+                            &["-c", "safe.directory=*", "--no-pager", "diff", "--stat"],
+                        )
+                    })
                     .unwrap_or_default();
                     let status = run_banner_git(
                         &wt,
@@ -8867,6 +8913,8 @@ impl ShellSession {
         }
         let bg_verbosity = self.verbosity;
         let bg_pins = self.pinned_files.clone();
+        let bg_deny = self.deny_rules.clone();
+        let bg_allow = self.allow_rules.clone();
         let bg_steering: crate::seats::coder::SteeringInbox =
             std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
         let bg_cancel = crate::cancel::CancellationSource::default();
@@ -8920,6 +8968,8 @@ impl ShellSession {
                             child.color = false;
                             child.active_repo_root = Some(bg_cwd_thread.clone());
                             child.pinned_files = bg_pins;
+                            child.deny_rules = bg_deny;
+                            child.allow_rules = bg_allow;
                             child.steering_inbox = bg_steering_task;
                             let bg_tok = bg_cancel.token();
                             let res = tokio::select! {
@@ -9171,7 +9221,29 @@ impl ShellSession {
             }
             let mut out = format!("Saved Conversation Snapshots ({}):\n", tags.len());
             for t in &tags {
-                out.push_str(&format!("  - {t}  (/chat resume {t})\n"));
+                let p = snap_dir.join(format!("{t}.json"));
+                let meta_str = fs::read_to_string(&p)
+                    .ok()
+                    .and_then(|r| crate::json::parse(&Text::from(r.as_str())).ok())
+                    .map(|v| {
+                        let turns_n = v
+                            .get("turns")
+                            .and_then(domain::items)
+                            .map_or(0, <[Value]>::len);
+                        let mdl = clean_display(v.get("model"), "-");
+                        let ttl = clean_display(v.get("title"), "");
+                        if ttl.is_empty() {
+                            format!("{turns_n} turn(s) · {mdl}")
+                        } else {
+                            format!("\"{ttl}\" · {turns_n} turn(s) · {mdl}")
+                        }
+                    })
+                    .unwrap_or_default();
+                if meta_str.is_empty() {
+                    out.push_str(&format!("  - {t}  (/chat resume {t})\n"));
+                } else {
+                    out.push_str(&format!("  - {t:<20} {meta_str}  (/chat resume {t})\n"));
+                }
             }
             return Ok(out);
         }
@@ -9220,6 +9292,13 @@ impl ShellSession {
                 .collect();
             let doc = Value::object(vec![
                 ("tag", Value::string(&clean_tag)),
+                (
+                    "title",
+                    self.session_title
+                        .as_deref()
+                        .map(Value::string)
+                        .unwrap_or(Value::Null),
+                ),
                 ("workspace", Value::string(&self.cwd.display().to_string())),
                 ("model", Value::string(&self.active_model_label())),
                 ("turns", Value::Array(turns_val)),
@@ -9661,19 +9740,38 @@ impl ShellSession {
             let _ = fs::create_dir_all(root.join(".worktrees"));
             let _ = ensure_repo_git_exclude(&root);
             let wt_s = wt_path.display().to_string();
-            let res = StdCommand::new("git")
+            let branch_exists = StdCommand::new("git")
                 .args([
                     "-c",
                     "safe.directory=*",
                     "-C",
                     &root.display().to_string(),
-                    "worktree",
-                    "add",
-                    "-b",
-                    &branch,
-                    &wt_s,
-                    "HEAD",
+                    "show-ref",
+                    "--verify",
+                    "--quiet",
+                    &format!("refs/heads/{branch}"),
                 ])
+                .status()
+                .is_ok_and(|s| s.success());
+            let mut wt_args = vec![
+                "-c".to_owned(),
+                "safe.directory=*".to_owned(),
+                "-C".to_owned(),
+                root.display().to_string(),
+                "worktree".to_owned(),
+                "add".to_owned(),
+            ];
+            if branch_exists {
+                wt_args.push(wt_s.clone());
+                wt_args.push(branch.clone());
+            } else {
+                wt_args.push("-b".to_owned());
+                wt_args.push(branch.clone());
+                wt_args.push(wt_s.clone());
+                wt_args.push("HEAD".to_owned());
+            }
+            let res = StdCommand::new("git")
+                .args(&wt_args)
                 .output()
                 .map_err(|e| Error::new("Error", format!("git worktree add failed: {e}")))?;
             if !res.status.success() {
@@ -10248,8 +10346,13 @@ impl ShellSession {
             Err(p) => p.into_inner().clone(),
         };
         let elapsed = format_elapsed_compact(self.session_started_at.elapsed().as_secs_f64());
+        let title_hdr = self
+            .session_title
+            .as_deref()
+            .map(|t| format!(" — {t}"))
+            .unwrap_or_default();
         let mut out = format!(
-            "# Session Evidence Walkthrough ({elapsed})\n\n\
+            "# Session Evidence Walkthrough{title_hdr} ({elapsed})\n\n\
              - **Workspace:** `{}`\n\
              - **Active Model:** `{}` · **State:** `{}`\n\
              - **Completed Turns:** {} · **Tool Calls:** {} · **Sub-Agents:** {}\n\n\
@@ -11662,7 +11765,26 @@ impl ShellSession {
         Ok(format!("Voice transcript: {transcript}\n"))
     }
 
+    fn check_deny_rules(&self, subject: &str) -> Result<(), Error> {
+        let low = subject.to_ascii_lowercase();
+        for rule in &self.deny_rules {
+            let r = rule.trim().to_ascii_lowercase();
+            if !r.is_empty() && (low == r || low.contains(&r)) {
+                return Err(Error::new(
+                    "PermissionDenied",
+                    format!(
+                        "Blocked by `/permissions deny {rule}` (deny rules are enforced even in auto mode; run `/permissions reset` to clear)."
+                    ),
+                )
+                .coded("ROSTER_TOOL_DENIED"));
+            }
+        }
+        Ok(())
+    }
+
     fn execute_bang_shell_command(&mut self, cmd_str: &str) -> Result<String, Error> {
+        self.check_deny_rules("shell")?;
+        self.check_deny_rules(cmd_str)?;
         let output = if cfg!(windows) {
             StdCommand::new("powershell")
                 .args(["-NoProfile", "-NonInteractive", "-Command", cmd_str])
@@ -12289,6 +12411,89 @@ impl ShellSession {
         let trimmed = raw_args.trim();
         let root = self.resolve_target_repo_root(trimmed);
         let wt = self.last_worktree.clone().unwrap_or_else(|| root.clone());
+        if trimmed == "uncommitted" {
+            let st = run_banner_git(
+                &wt,
+                &["-c", "safe.directory=*", "--no-pager", "status", "-sb"],
+            )
+            .unwrap_or_default();
+            let df = run_banner_git(
+                &wt,
+                &[
+                    "-c",
+                    "safe.directory=*",
+                    "--no-pager",
+                    "diff",
+                    "--stat",
+                    "HEAD",
+                ],
+            )
+            .or_else(|_| {
+                run_banner_git(
+                    &wt,
+                    &["-c", "safe.directory=*", "--no-pager", "diff", "--stat"],
+                )
+            })
+            .unwrap_or_default();
+            return Ok(format!(
+                "Review Preset: Uncommitted Changes ({})\n{}\n{}\n",
+                wt.display(),
+                st.trim_end(),
+                df.trim_end()
+            ));
+        }
+        if trimmed == "branch" {
+            let br = run_banner_git(
+                &wt,
+                &[
+                    "-c",
+                    "safe.directory=*",
+                    "--no-pager",
+                    "diff",
+                    "--stat",
+                    "main...HEAD",
+                ],
+            )
+            .or_else(|_| {
+                run_banner_git(
+                    &wt,
+                    &[
+                        "-c",
+                        "safe.directory=*",
+                        "--no-pager",
+                        "log",
+                        "-n",
+                        "5",
+                        "--oneline",
+                    ],
+                )
+            })
+            .unwrap_or_default();
+            return Ok(format!(
+                "Review Preset: Current Branch ({})\n{}\n",
+                wt.display(),
+                br.trim_end()
+            ));
+        }
+        if let Some(sha) = trimmed.strip_prefix("commit ").map(str::trim)
+            && !sha.is_empty()
+        {
+            let show = run_banner_git(
+                &wt,
+                &[
+                    "-c",
+                    "safe.directory=*",
+                    "--no-pager",
+                    "show",
+                    "--stat",
+                    sha,
+                ],
+            )?;
+            return Ok(format!(
+                "Review Preset: Commit {sha}\n{}\n",
+                show.trim_end()
+            ));
+        }
         if trimmed == "--again" && !wt.join("TASK.md").is_file() {
             return Err(Error::new(
                 "Error",
@@ -14051,6 +14256,19 @@ impl ShellSession {
                 ]));
 
                 for (call_id, call_name, raw_args) in normalized_calls {
+                    if let Err(deny_err) = self.check_deny_rules(&call_name) {
+                        indicator.log_event(
+                            Verbosity::Normal,
+                            "Denied",
+                            &format!("{call_name}: {}", deny_err.message),
+                        );
+                        messages.push(Value::object(vec![
+                            ("role", Value::string("tool")),
+                            ("tool_call_id", Value::string(&call_id)),
+                            ("content", Value::string(&deny_err.message)),
+                        ]));
+                        continue;
+                    }
                     let args_val = crate::json::parse(&Text::from(raw_args.as_str()))
                         .unwrap_or_else(|_| Value::object(Vec::new()));
                     if matches!(
@@ -23075,6 +23293,12 @@ fn subcommand_popup_items(cmd: &str, fleet_items: &[(String, String)]) -> Vec<Po
             make("list", "List custom agent profiles (.github/agents/*.md)"),
             make("show", "Inspect custom agent profile <NAME>"),
         ],
+        "/review" => vec![
+            make("uncommitted", "Review uncommitted working-tree changes"),
+            make("branch", "Review diff across current branch vs main"),
+            make("commit", "Review a specific commit <SHA>"),
+            make("--again", "Re-run read-only review on active task worktree"),
+        ],
         "/worktrees" => vec![
             make("list", "List all git worktrees in the active repository"),
             make("new", "Create and switch to a new managed worktree <NAME>"),
@@ -23460,12 +23684,20 @@ pub fn render_bottom_dock_with_accent(
         ));
     }
 
-    let prompt_len = prompt_plain.chars().count();
+    let prompt_len = display_str_width(prompt_plain);
     let max_input = w.saturating_sub(prompt_len + 2).max(8);
-    let chars: Vec<char> = input_text.chars().collect();
-    let scroll_off = cursor_idx.saturating_sub(max_input.saturating_sub(1));
-    let visible_input: String = chars.iter().skip(scroll_off).take(max_input).collect();
-    let cursor_col = prompt_len + cursor_idx.saturating_sub(scroll_off) + 1;
+    let safe_input = sanitize_single_line_for_dock(input_text);
+    let chars: Vec<char> = safe_input.chars().collect();
+    let clamped_cur = cursor_idx.min(chars.len());
+    let scroll_off = clamped_cur.saturating_sub(max_input.saturating_sub(1));
+    let vis_raw: String = chars.iter().skip(scroll_off).collect();
+    let visible_input = truncate_display_width(&vis_raw, max_input);
+    let before_cur: String = chars
+        .iter()
+        .skip(scroll_off)
+        .take(clamped_cur.saturating_sub(scroll_off))
+        .collect();
+    let cursor_col = (prompt_len + display_str_width(&before_cur) + 1).min(w.saturating_sub(1));
     let rendered_input = if visible_input.is_empty() && !prompt_plain.starts_with("Secret") {
         let ph: String = "Ask anything · @file · / cmds · # remember · Shift+Tab mode"
             .chars()
@@ -25330,6 +25562,8 @@ pub async fn start_repl(
     let mut transcript_lines: Vec<String> = Vec::new();
     #[cfg(not(unix))]
     let mut stashed_draft: Option<(String, usize)> = None;
+    #[cfg(not(unix))]
+    let mut announced_bg_ids: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
     loop {
         if session.autonomy_enabled {
             let now_epoch = std::time::SystemTime::now()
@@ -25667,6 +25901,13 @@ pub async fn start_repl(
                             }
                             last_empty_esc = Some(now);
                             continue;
+                        }
+                        if chunk == b"\x03"
+                            && editor.text().is_empty()
+                            && session.pending_permission.is_some()
+                        {
+                            received = Some("n".to_owned());
+                            break;
                         }
                         if chunk == b"\x14" && session.pending_secret.is_none() {
                             received = Some("/agents tree".to_owned());
@@ -26107,6 +26348,44 @@ pub async fn start_repl(
                                 ACTIVE_BG_AGENT_COUNT.load(std::sync::atomic::Ordering::Relaxed);
                             if cur_bg != last_bg_count {
                                 last_bg_count = cur_bg;
+                                let newly_done: Vec<(usize, String)> =
+                                    match session.bg_agents.lock() {
+                                        Ok(g) => g
+                                            .iter()
+                                            .filter(|e| {
+                                                e.status != "running"
+                                                    && !announced_bg_ids.contains(&e.id)
+                                            })
+                                            .map(|e| (e.id, e.status.clone()))
+                                            .collect(),
+                                        Err(p) => p
+                                            .into_inner()
+                                            .iter()
+                                            .filter(|e| {
+                                                e.status != "running"
+                                                    && !announced_bg_ids.contains(&e.id)
+                                            })
+                                            .map(|e| (e.id, e.status.clone()))
+                                            .collect(),
+                                    };
+                                for (bid, bst) in newly_done {
+                                    announced_bg_ids.insert(bid);
+                                    let note = format!(
+                                        "✓ Sub-agent #{bid} finished ({bst}) — inspect with /agents {bid}"
+                                    );
+                                    transcript_lines.push(note.clone());
+                                    let scroll_bot = rows.saturating_sub(4).max(1);
+                                    let r = output_cursor_row.clamp(1, scroll_bot);
+                                    let _ = stdout
+                                        .write_all(
+                                            format!("\x1b[?25l\x1b[{r};1H\x1b[2K  {note}\r\n")
+                                                .as_bytes(),
+                                        )
+                                        .and_then(|()| stdout.flush());
+                                    if output_cursor_row < scroll_bot {
+                                        output_cursor_row += 1;
+                                    }
+                                }
                                 let next_popup =
                                     if popup_dismissed || session.pending_secret.is_some() {
                                         Vec::new()
@@ -26309,6 +26588,14 @@ pub async fn start_repl(
                 }
             }
             Ok(ShellAction::Exit) => {
+                let guard = match session.bg_agents.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                for entry in guard.iter().filter(|e| e.status == "running") {
+                    let _ = entry.cancel.cancel(crate::cancel::Reason::Cancelled);
+                }
+                drop(guard);
                 exited = true;
             }
             Err(err) => {
@@ -28935,6 +29222,42 @@ mod tests {
             .await?;
         assert!(
             matches!(bc, ShellAction::Continue(ref s) if s.contains("Broadcast steering directive"))
+        );
+
+        let (ml_dock, _) = render_bottom_dock_with_accent(
+            100,
+            24,
+            "● READY │ repo",
+            "roster> ",
+            "line one\nline two\r\nline three",
+            12,
+            &[],
+            0,
+            0,
+            false,
+            "label",
+        );
+        assert!(ml_dock.contains("line one↵line two↵line three"));
+        assert!(!ml_dock.contains('\n'));
+        let tray_ml = format_live_tray_lines(
+            &["first line\nsecond line".to_owned()],
+            &["q1\nq2".to_owned()],
+            80,
+        );
+        assert!(tray_ml[0].1.contains("first line↵second line"));
+        assert!(!tray_ml[0].1.contains('\n'));
+
+        let _ = session.dispatch_line("/permissions deny shell").await?;
+        let blocked = session.dispatch_line("!echo should-not-run").await;
+        assert!(
+            matches!(blocked, Err(ref e) if e.message.contains("Blocked by `/permissions deny shell`"))
+        );
+        let _ = session.dispatch_line("/permissions reset").await?;
+
+        let _ = session.dispatch_line("/chat save w39-meta").await?;
+        let cl = session.dispatch_line("/chat list").await?;
+        assert!(
+            matches!(cl, ShellAction::Continue(ref s) if s.contains("w39-meta") && s.contains("Barberlytics Rust Port") && s.contains("turn(s)"))
         );
 
         let _ = fs::remove_dir_all(&root);
