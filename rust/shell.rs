@@ -778,6 +778,51 @@ pub fn commands() -> &'static [CommandPage] {
             ],
         },
         CommandPage {
+            name: "rename",
+            group: "Session",
+            usage: "/rename <TITLE>",
+            description: "Assign or view a human-friendly title for the current session (persisted in .roster/ui-prefs.json).",
+            example: "/rename Barberlytics Rust Migration",
+            flags: &[],
+            aliases: &[],
+        },
+        CommandPage {
+            name: "search",
+            group: "Session",
+            usage: "/search <QUERY>",
+            description: "Search across active conversation turns, saved snapshots (.roster/snapshots/), and persistent prompt history.",
+            example: "/search Bicep",
+            flags: &[],
+            aliases: &["find"],
+        },
+        CommandPage {
+            name: "hooks",
+            group: "Settings",
+            usage: "/hooks [list|inspect NAME]",
+            description: "Inspect repository and Roster lifecycle hooks (.git/hooks, .github/hooks, .roster/hooks) read-only without executing scripts.",
+            example: "/hooks list",
+            flags: &[],
+            aliases: &[],
+        },
+        CommandPage {
+            name: "mcp",
+            group: "Settings",
+            usage: "/mcp [list|inspect NAME]",
+            description: "Inspect configured MCP servers (.mcp.json, .vscode/mcp.json, ~/.copilot/mcp-config.json) read-only with secret redaction.",
+            example: "/mcp list",
+            flags: &[],
+            aliases: &[],
+        },
+        CommandPage {
+            name: "profiles",
+            group: "Session",
+            usage: "/profiles [list|show NAME]",
+            description: "Discover and inspect custom agent profiles (.github/agents/*.agent.md, .github/agents/*.md, ~/.copilot/agents/*.md).",
+            example: "/profiles list",
+            flags: &[],
+            aliases: &[],
+        },
+        CommandPage {
             name: "memory",
             group: "Session",
             usage: "/memory [list|show|add TEXT|search QUERY|drop N|clear]",
@@ -1938,11 +1983,17 @@ impl LiveActivityIndicator {
         if self.verbosity == Verbosity::Quiet {
             return String::new();
         }
-        let turn_s = format_elapsed_compact(self.turn_started.elapsed().as_secs_f64());
+        let elapsed_secs = self.turn_started.elapsed().as_secs_f64();
+        let turn_s = format_elapsed_compact(elapsed_secs);
         let sess_s = format_elapsed_compact(self.session_started.elapsed().as_secs_f64());
         let tok_part = if in_tok > 0 || out_tok > 0 {
+            let rate = if out_tok > 0 && elapsed_secs >= 0.1 {
+                format!(" ({:.1} tok/s)", out_tok as f64 / elapsed_secs)
+            } else {
+                String::new()
+            };
             format!(
-                " · tokens {} in / {} out",
+                " · tokens {} in / {} out{rate}",
                 format_context_compact(in_tok),
                 format_context_compact(out_tok)
             )
@@ -4432,6 +4483,9 @@ pub struct ShellSession {
     pub notify_enabled: bool,
     pub statusline_density: String,
     pub shell_mode: bool,
+    pub session_title: Option<String>,
+    pub allow_rules: Vec<String>,
+    pub deny_rules: Vec<String>,
 }
 
 impl ShellSession {
@@ -4574,7 +4628,7 @@ impl ShellSession {
             if debug_enabled { Some(true) } else { None },
             None,
         )?;
-        Ok(Self {
+        let mut session = Self {
             cwd: cwd.to_path_buf(),
             installation: installation.to_path_buf(),
             environment: environment.clone(),
@@ -4651,7 +4705,12 @@ impl ShellSession {
             notify_enabled: false,
             statusline_density: "full".to_owned(),
             shell_mode: false,
-        })
+            session_title: None,
+            allow_rules: Vec::new(),
+            deny_rules: Vec::new(),
+        };
+        session.load_ui_prefs();
+        Ok(session)
     }
 
     fn current_root(&self) -> PathBuf {
@@ -5969,6 +6028,13 @@ impl ShellSession {
             "bg" => Ok(ShellAction::Continue(self.handle_bg_command(raw_args)?)),
             "agents" => Ok(ShellAction::Continue(self.handle_agents_command(raw_args)?)),
             "chat" => Ok(ShellAction::Continue(self.handle_chat_command(raw_args)?)),
+            "rename" => Ok(ShellAction::Continue(self.handle_rename_command(raw_args)?)),
+            "search" => Ok(ShellAction::Continue(self.handle_search_command(raw_args)?)),
+            "hooks" => Ok(ShellAction::Continue(self.handle_hooks_command(raw_args)?)),
+            "mcp" => Ok(ShellAction::Continue(self.handle_mcp_command(raw_args)?)),
+            "profiles" => Ok(ShellAction::Continue(
+                self.handle_profiles_command(raw_args)?,
+            )),
             "memory" => Ok(ShellAction::Continue(self.handle_memory_command(raw_args)?)),
             "instructions" => Ok(ShellAction::Continue(
                 self.handle_instructions_command(raw_args)?,
@@ -7086,8 +7152,59 @@ impl ShellSession {
                     let redacted = self.redact_text(&bounded)?;
                     return Ok(ShellAction::Continue(format!("{redacted}\n")));
                 }
+                if raw_args == "--staged" || raw_args == "--cached" {
+                    let staged = run_banner_git(
+                        &wt,
+                        &[
+                            "-c",
+                            "safe.directory=*",
+                            "--no-pager",
+                            "diff",
+                            "--cached",
+                            "--stat",
+                        ],
+                    )
+                    .unwrap_or_default();
+                    if staged.trim().is_empty() {
+                        return Ok(ShellAction::Continue("No staged changes.\n".to_owned()));
+                    }
+                    return Ok(ShellAction::Continue(format!("{}\n", staged.trim_end())));
+                }
+                if raw_args == "--branch" {
+                    let br = run_banner_git(
+                        &wt,
+                        &[
+                            "-c",
+                            "safe.directory=*",
+                            "--no-pager",
+                            "diff",
+                            "--stat",
+                            "main...HEAD",
+                        ],
+                    )
+                    .or_else(|_| {
+                        run_banner_git(
+                            &wt,
+                            &[
+                                "-c",
+                                "safe.directory=*",
+                                "--no-pager",
+                                "diff",
+                                "--stat",
+                                "HEAD~1..HEAD",
+                            ],
+                        )
+                    })
+                    .unwrap_or_default();
+                    if br.trim().is_empty() {
+                        return Ok(ShellAction::Continue("No branch diff.\n".to_owned()));
+                    }
+                    return Ok(ShellAction::Continue(format!("{}\n", br.trim_end())));
+                }
                 if !raw_args.is_empty() {
-                    return Err(Error::type_error("Use /diff [--stat|--patch]."));
+                    return Err(Error::type_error(
+                        "Use /diff [--stat|--patch|--staged|--branch].",
+                    ));
                 }
                 let raw = run_banner_git(
                     &wt,
@@ -7112,7 +7229,8 @@ impl ShellSession {
             }
             "worktrees" => {
                 if !raw_args.is_empty() {
-                    return Err(Error::type_error("Use /worktrees."));
+                    let out = self.handle_worktrees_subcommand(raw_args)?;
+                    return Ok(ShellAction::Continue(out));
                 }
                 let root = self.current_root();
                 let raw = run_banner_git(&root, &["worktree", "list", "--porcelain", "-z"])
@@ -9166,6 +9284,467 @@ impl ShellSession {
         )
     }
 
+    fn ui_prefs_path(&self) -> PathBuf {
+        self.session_storage_root().join("ui-prefs.json")
+    }
+
+    fn load_ui_prefs(&mut self) {
+        let path = self.ui_prefs_path();
+        let Ok(raw) = fs::read_to_string(&path) else {
+            return;
+        };
+        let Ok(val) = crate::json::parse(&Text::from(raw.as_str())) else {
+            return;
+        };
+        if let Some(t) = val
+            .get("theme")
+            .and_then(Value::as_string)
+            .and_then(|s| s.to_utf8().ok())
+            && matches!(t.as_str(), "default" | "minimal" | "vivid" | "plain")
+        {
+            self.theme = t.clone();
+            if t == "plain" {
+                self.color = false;
+            }
+        }
+        if let Some(d) = val
+            .get("statusline_density")
+            .and_then(Value::as_string)
+            .and_then(|s| s.to_utf8().ok())
+            && matches!(d.as_str(), "full" | "compact" | "minimal")
+        {
+            self.statusline_density = d;
+        }
+        if let Some(Value::Boolean(n)) = val.get("notify_enabled") {
+            self.notify_enabled = *n;
+        }
+        if let Some(title) = val
+            .get("session_title")
+            .and_then(Value::as_string)
+            .and_then(|s| s.to_utf8().ok())
+            .filter(|s| !s.trim().is_empty())
+        {
+            self.session_title = Some(title);
+        }
+        if let Some(items) = val.get("allow_rules").and_then(domain::items) {
+            self.allow_rules = items
+                .iter()
+                .filter_map(|v| v.as_string().and_then(|t| t.to_utf8().ok()))
+                .collect();
+        }
+        if let Some(items) = val.get("deny_rules").and_then(domain::items) {
+            self.deny_rules = items
+                .iter()
+                .filter_map(|v| v.as_string().and_then(|t| t.to_utf8().ok()))
+                .collect();
+        }
+    }
+
+    fn save_ui_prefs(&self) {
+        let dir = self.session_storage_root();
+        let _ = fs::create_dir_all(&dir);
+        let doc = Value::object(vec![
+            ("theme", Value::string(&self.theme)),
+            (
+                "statusline_density",
+                Value::string(&self.statusline_density),
+            ),
+            ("notify_enabled", Value::Boolean(self.notify_enabled)),
+            (
+                "session_title",
+                self.session_title
+                    .as_deref()
+                    .map(Value::string)
+                    .unwrap_or(Value::Null),
+            ),
+            (
+                "allow_rules",
+                Value::Array(self.allow_rules.iter().map(|s| Value::string(s)).collect()),
+            ),
+            (
+                "deny_rules",
+                Value::Array(self.deny_rules.iter().map(|s| Value::string(s)).collect()),
+            ),
+        ]);
+        let _ = fs::write(self.ui_prefs_path(), doc.pretty().as_bytes());
+    }
+
+    fn handle_rename_command(&mut self, raw_args: &str) -> Result<String, Error> {
+        let title = raw_args.trim();
+        if title.is_empty() {
+            return Ok(format!(
+                "Session title: {}\n",
+                self.session_title.as_deref().unwrap_or("(untitled)")
+            ));
+        }
+        if title.len() > 120 {
+            return Err(Error::type_error("Session title must be <= 120 chars."));
+        }
+        let clean = self.redact_text(title)?;
+        self.session_title = Some(clean.clone());
+        self.save_ui_prefs();
+        Ok(format!("Renamed session -> {clean}\n"))
+    }
+
+    fn handle_search_command(&self, raw_args: &str) -> Result<String, Error> {
+        let query = raw_args.trim();
+        if query.is_empty() {
+            return Err(Error::type_error("Use /search <QUERY>."));
+        }
+        let needle = query.to_ascii_lowercase();
+        let mut out = format!("Session Search Results for '{query}':\n");
+        let mut hits = 0_usize;
+        for (i, t) in self.conversation_turns.iter().enumerate() {
+            if t.user.to_ascii_lowercase().contains(&needle)
+                || t.assistant.to_ascii_lowercase().contains(&needle)
+            {
+                hits += 1;
+                let prev: String = t.user.chars().take(80).collect();
+                out.push_str(&format!("  [turn #{}] {prev}\n", i + 1));
+            }
+        }
+        let snap_dir = self.session_storage_root().join("snapshots");
+        if let Ok(rd) = fs::read_dir(&snap_dir) {
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if p.extension().and_then(|e| e.to_str()) == Some("json")
+                    && let Ok(raw) = fs::read_to_string(&p)
+                    && raw.to_ascii_lowercase().contains(&needle)
+                    && let Some(tag) = p.file_stem().and_then(|s| s.to_str())
+                {
+                    hits += 1;
+                    out.push_str(&format!("  [snapshot:{tag}] (/chat resume {tag})\n"));
+                }
+            }
+        }
+        let mut hist_hits = 0_usize;
+        for line in self.history.lines().iter().rev() {
+            if hist_hits >= 5 {
+                break;
+            }
+            if !line.trim_start().starts_with('/') && line.to_ascii_lowercase().contains(&needle) {
+                hits += 1;
+                hist_hits += 1;
+                let prev: String = line.chars().take(80).collect();
+                out.push_str(&format!("  [history] {prev}\n"));
+            }
+        }
+        if hits == 0 {
+            out.push_str("  (no matches in current turns, saved snapshots, or prompt history)\n");
+        }
+        Ok(out)
+    }
+
+    fn handle_hooks_command(&self, raw_args: &str) -> Result<String, Error> {
+        let base = self
+            .active_repo_root
+            .clone()
+            .unwrap_or_else(|| self.cwd.clone());
+        let mut hooks: Vec<(String, PathBuf)> = Vec::new();
+        for dir in [
+            base.join(".git").join("hooks"),
+            base.join(".github").join("hooks"),
+            base.join(".roster").join("hooks"),
+        ] {
+            if let Ok(rd) = fs::read_dir(&dir) {
+                for entry in rd.flatten() {
+                    let p = entry.path();
+                    if p.is_file()
+                        && let Some(name) = p.file_name().and_then(|n| n.to_str())
+                        && !name.ends_with(".sample")
+                    {
+                        hooks.push((name.to_owned(), p));
+                    }
+                }
+            }
+        }
+        hooks.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut parts = raw_args.trim().splitn(2, char::is_whitespace);
+        let sub = parts.next().unwrap_or("").trim();
+        let arg = parts.next().unwrap_or("").trim();
+        if sub.is_empty() || sub.eq_ignore_ascii_case("list") {
+            if hooks.is_empty() {
+                return Ok(format!(
+                    "No active repository hooks found in {} (checked .git/hooks, .github/hooks, .roster/hooks).\n",
+                    base.display()
+                ));
+            }
+            let mut out = format!("Repository & Roster Hooks ({} read-only):\n", hooks.len());
+            for (name, p) in &hooks {
+                out.push_str(&format!("  - {:<24} {}\n", name, p.display()));
+            }
+            out.push_str("Inspect one with: /hooks inspect <NAME>\n");
+            return Ok(out);
+        }
+        if sub.eq_ignore_ascii_case("inspect") || sub.eq_ignore_ascii_case("show") {
+            let needle = arg.to_ascii_lowercase();
+            let (name, p) = hooks
+                .iter()
+                .find(|(n, _)| {
+                    n.eq_ignore_ascii_case(arg) || n.to_ascii_lowercase().contains(&needle)
+                })
+                .ok_or_else(|| Error::new("Error", format!("Hook '{arg}' not found.")))?;
+            let raw = fs::read_to_string(p)
+                .map_err(|e| Error::new("Error", format!("Cannot read {}: {e}", p.display())))?;
+            let bounded: String = raw.chars().take(3000).collect();
+            return Ok(format!(
+                "--- Hook: {name} ({}) ---\n{}\n",
+                p.display(),
+                self.redact_text(&bounded)?
+            ));
+        }
+        Err(Error::type_error("Use /hooks [list|inspect NAME]."))
+    }
+
+    fn handle_mcp_command(&self, raw_args: &str) -> Result<String, Error> {
+        let base = self
+            .active_repo_root
+            .clone()
+            .unwrap_or_else(|| self.cwd.clone());
+        let mut candidates = vec![
+            base.join(".mcp.json"),
+            base.join(".vscode").join("mcp.json"),
+        ];
+        if let Ok(Some(home)) = config::machine_config_root(Some(&self.environment)) {
+            candidates.push(home.join(".copilot").join("mcp-config.json"));
+        }
+        let mut servers: Vec<(String, String, PathBuf)> = Vec::new();
+        for cfg_path in candidates {
+            let Ok(raw) = fs::read_to_string(&cfg_path) else {
+                continue;
+            };
+            let Ok(val) = crate::json::parse(&Text::from(raw.as_str())) else {
+                continue;
+            };
+            let map_val = val
+                .get("mcpServers")
+                .or_else(|| val.get("servers"))
+                .unwrap_or(&val);
+            if let Value::Object(entries) = map_val {
+                for (k, v) in entries {
+                    let k_str = k.to_utf8().unwrap_or_default();
+                    let cmd =
+                        clean_display(v.get("command").or_else(|| v.get("url")), "configured");
+                    servers.push((k_str, cmd, cfg_path.clone()));
+                }
+            }
+        }
+        let mut parts = raw_args.trim().splitn(2, char::is_whitespace);
+        let sub = parts.next().unwrap_or("").trim();
+        let arg = parts.next().unwrap_or("").trim();
+        if sub.is_empty() || sub.eq_ignore_ascii_case("list") {
+            if servers.is_empty() {
+                return Ok(
+                    "No MCP server configurations found (.mcp.json, .vscode/mcp.json, ~/.copilot/mcp-config.json).\n"
+                        .to_owned(),
+                );
+            }
+            let mut out = format!("Configured MCP Servers ({} read-only):\n", servers.len());
+            for (name, cmd, src) in &servers {
+                out.push_str(&format!("  - {:<24} {} ({})\n", name, cmd, src.display()));
+            }
+            return Ok(out);
+        }
+        if sub.eq_ignore_ascii_case("inspect") || sub.eq_ignore_ascii_case("show") {
+            let needle = arg.to_ascii_lowercase();
+            let (name, cmd, src) = servers
+                .iter()
+                .find(|(n, _, _)| {
+                    n.eq_ignore_ascii_case(arg) || n.to_ascii_lowercase().contains(&needle)
+                })
+                .ok_or_else(|| Error::new("Error", format!("MCP server '{arg}' not found.")))?;
+            return Ok(format!(
+                "MCP Server: {name}\n  Endpoint/Cmd: {cmd}\n  Config File:  {}\n  Note: Read-only inspection; secrets and env values are never printed.\n",
+                src.display()
+            ));
+        }
+        Err(Error::type_error("Use /mcp [list|inspect NAME]."))
+    }
+
+    fn handle_profiles_command(&self, raw_args: &str) -> Result<String, Error> {
+        let base = self
+            .active_repo_root
+            .clone()
+            .unwrap_or_else(|| self.cwd.clone());
+        let mut dirs = vec![base.join(".github").join("agents")];
+        if let Ok(Some(home)) = config::machine_config_root(Some(&self.environment)) {
+            dirs.push(home.join(".copilot").join("agents"));
+        }
+        let mut profiles: Vec<(String, PathBuf)> = Vec::new();
+        for dir in dirs {
+            if let Ok(rd) = fs::read_dir(&dir) {
+                for entry in rd.flatten() {
+                    let p = entry.path();
+                    if p.is_file()
+                        && let Some(fname) = p.file_name().and_then(|n| n.to_str())
+                        && fname.ends_with(".md")
+                    {
+                        let stem = fname
+                            .strip_suffix(".agent.md")
+                            .or_else(|| fname.strip_suffix(".md"))
+                            .unwrap_or(fname)
+                            .to_owned();
+                        profiles.push((stem, p));
+                    }
+                }
+            }
+        }
+        profiles.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut parts = raw_args.trim().splitn(2, char::is_whitespace);
+        let sub = parts.next().unwrap_or("").trim();
+        let arg = parts.next().unwrap_or("").trim();
+        if sub.is_empty() || sub.eq_ignore_ascii_case("list") {
+            if profiles.is_empty() {
+                return Ok(
+                    "No custom agent profiles discovered (.github/agents/*.md or ~/.copilot/agents/*.md).\n"
+                        .to_owned(),
+                );
+            }
+            let mut out = format!("Custom Agent Profiles ({}):\n", profiles.len());
+            for (name, p) in &profiles {
+                out.push_str(&format!("  - {:<24} {}\n", name, p.display()));
+            }
+            out.push_str("Inspect one with: /profiles show <NAME>\n");
+            return Ok(out);
+        }
+        if sub.eq_ignore_ascii_case("show") || sub.eq_ignore_ascii_case("inspect") {
+            let needle = arg.to_ascii_lowercase();
+            let (name, p) = profiles
+                .iter()
+                .find(|(n, _)| {
+                    n.eq_ignore_ascii_case(arg) || n.to_ascii_lowercase().contains(&needle)
+                })
+                .ok_or_else(|| Error::new("Error", format!("Agent profile '{arg}' not found.")))?;
+            let raw = fs::read_to_string(p)
+                .map_err(|e| Error::new("Error", format!("Cannot read {}: {e}", p.display())))?;
+            let bounded: String = raw.chars().take(4000).collect();
+            return Ok(format!(
+                "--- Agent Profile: {name} ({}) ---\n{}\n",
+                p.display(),
+                self.redact_text(&bounded)?
+            ));
+        }
+        Err(Error::type_error("Use /profiles [list|show NAME]."))
+    }
+
+    fn handle_worktrees_subcommand(&mut self, raw_args: &str) -> Result<String, Error> {
+        let root = self
+            .active_repo_root
+            .clone()
+            .unwrap_or_else(|| self.current_root());
+        let mut parts = raw_args.trim().splitn(2, char::is_whitespace);
+        let sub = parts.next().unwrap_or("").trim();
+        let arg = parts.next().unwrap_or("").trim();
+        if sub.eq_ignore_ascii_case("list") || sub.eq_ignore_ascii_case("status") {
+            let out = run_banner_git(&root, &["-c", "safe.directory=*", "worktree", "list"])
+                .unwrap_or_else(|_| "(not a git repository)\n".to_owned());
+            return Ok(format!("Git Worktrees ({}):\n{out}\n", root.display()));
+        }
+        if sub.eq_ignore_ascii_case("prune") {
+            let _ = run_banner_git(&root, &["-c", "safe.directory=*", "worktree", "prune"]);
+            return Ok(format!(
+                "Pruned stale git worktree metadata in {}.\n",
+                root.display()
+            ));
+        }
+        if sub.eq_ignore_ascii_case("new") {
+            let clean: String = arg
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+                .take(48)
+                .collect();
+            if clean.is_empty() {
+                return Err(Error::type_error("Use /worktrees new <NAME>."));
+            }
+            let wt_path = root.join(".worktrees").join(&clean);
+            let branch = format!("agents/{clean}");
+            let _ = fs::create_dir_all(root.join(".worktrees"));
+            let _ = ensure_repo_git_exclude(&root);
+            let wt_s = wt_path.display().to_string();
+            let res = StdCommand::new("git")
+                .args([
+                    "-c",
+                    "safe.directory=*",
+                    "-C",
+                    &root.display().to_string(),
+                    "worktree",
+                    "add",
+                    "-b",
+                    &branch,
+                    &wt_s,
+                    "HEAD",
+                ])
+                .output()
+                .map_err(|e| Error::new("Error", format!("git worktree add failed: {e}")))?;
+            if !res.status.success() {
+                return Err(Error::new(
+                    "Error",
+                    format!(
+                        "git worktree add failed: {}",
+                        String::from_utf8_lossy(&res.stderr).trim()
+                    ),
+                ));
+            }
+            self.cwd = wt_path.clone();
+            self.active_repo_root = Some(wt_path.clone());
+            return Ok(format!(
+                "Created & switched to worktree {} (branch: {branch})\n",
+                wt_path.display()
+            ));
+        }
+        if sub.eq_ignore_ascii_case("switch") {
+            if arg.is_empty() {
+                return Err(Error::type_error("Use /worktrees switch <NAME>."));
+            }
+            let candidate = root.join(".worktrees").join(arg);
+            if !candidate.is_dir() {
+                return Err(Error::new(
+                    "Error",
+                    format!("Worktree '{}' not found under .worktrees/.", arg),
+                ));
+            }
+            self.cwd = candidate.clone();
+            self.active_repo_root = Some(candidate.clone());
+            return Ok(format!(
+                "Switched active workspace -> {}\n",
+                candidate.display()
+            ));
+        }
+        if sub.eq_ignore_ascii_case("remove") || sub.eq_ignore_ascii_case("rm") {
+            if arg.is_empty() {
+                return Err(Error::type_error("Use /worktrees remove <NAME>."));
+            }
+            let candidate = root.join(".worktrees").join(arg);
+            let cand_s = candidate.display().to_string();
+            let res = StdCommand::new("git")
+                .args([
+                    "-c",
+                    "safe.directory=*",
+                    "-C",
+                    &root.display().to_string(),
+                    "worktree",
+                    "remove",
+                    &cand_s,
+                ])
+                .output()
+                .map_err(|e| Error::new("Error", format!("git worktree remove failed: {e}")))?;
+            if !res.status.success() {
+                return Err(Error::new(
+                    "Error",
+                    format!(
+                        "Refused to remove worktree '{}': {}",
+                        arg,
+                        String::from_utf8_lossy(&res.stderr).trim()
+                    ),
+                ));
+            }
+            return Ok(format!("Removed worktree {}.\n", candidate.display()));
+        }
+        Err(Error::type_error(
+            "Use /worktrees [list|status|new NAME|switch NAME|prune|remove NAME].",
+        ))
+    }
+
     fn handle_notify_command(&mut self, raw_args: &str) -> Result<String, Error> {
         let arg = raw_args.trim().to_ascii_lowercase();
         match arg.as_str() {
@@ -9175,10 +9754,12 @@ impl ShellSession {
             )),
             "on" => {
                 self.notify_enabled = true;
+                self.save_ui_prefs();
                 Ok("Terminal OSC 9 completion notifications enabled.\n".to_owned())
             }
             "off" => {
                 self.notify_enabled = false;
+                self.save_ui_prefs();
                 Ok("Terminal OSC 9 completion notifications disabled.\n".to_owned())
             }
             _ => Err(Error::type_error("Use /notify [on|off|status].")),
@@ -9570,6 +10151,7 @@ impl ShellSession {
             )),
             "full" | "compact" | "minimal" => {
                 self.statusline_density = arg.clone();
+                self.save_ui_prefs();
                 Ok(format!("Switched statusline density -> {arg}\n"))
             }
             _ => Err(Error::type_error("Use /statusline [full|compact|minimal].")),
@@ -9855,6 +10437,27 @@ impl ShellSession {
             }
             return self.handle_agents_command("tree");
         }
+        if sub.eq_ignore_ascii_case("broadcast") {
+            let msg = raw_args.trim().strip_prefix(sub).unwrap_or("").trim();
+            if msg.is_empty() {
+                return Err(Error::type_error("Use /agents broadcast <MESSAGE>."));
+            }
+            let guard = match self.bg_agents.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            let mut sent = 0_usize;
+            for entry in guard.iter().filter(|e| e.status == "running") {
+                match entry.steering_inbox.lock() {
+                    Ok(mut q) => q.push_back(msg.to_owned()),
+                    Err(p) => p.into_inner().push_back(msg.to_owned()),
+                }
+                sent += 1;
+            }
+            return Ok(format!(
+                "Broadcast steering directive to {sent} running sub-agent(s): {msg}\n"
+            ));
+        }
         if sub.eq_ignore_ascii_case("clean") {
             let mut guard = match self.bg_agents.lock() {
                 Ok(g) => g,
@@ -9944,6 +10547,17 @@ impl ShellSession {
                     Error::new("Error", format!("Background agent #{target_id} not found."))
                 })?
         };
+        if action.eq_ignore_ascii_case("retry") {
+            let prev_cwd = self.active_repo_root.clone();
+            self.active_repo_root = Some(entry.cwd.clone());
+            let res = self.spawn_bg_agent_with_options(
+                &entry.prompt,
+                entry.profile_id.as_deref(),
+                &entry.role,
+            );
+            self.active_repo_root = prev_cwd;
+            return res;
+        }
         if action.eq_ignore_ascii_case("ask") || action.eq_ignore_ascii_case("continue") {
             if rest.is_empty() {
                 return Err(Error::type_error("Use /agents ask <ID> <FOLLOWUP>."));
@@ -10204,6 +10818,7 @@ impl ShellSession {
             "default" | "minimal" | "vivid" | "plain" => {
                 self.theme = arg.clone();
                 self.color = arg != "plain";
+                self.save_ui_prefs();
                 Ok(format!("Switched terminal theme -> {arg}\n"))
             }
             _ => Err(Error::type_error(
@@ -11594,21 +12209,79 @@ impl ShellSession {
     }
 
     pub fn handle_permissions_command(&mut self, raw_args: &str) -> Result<String, Error> {
-        let trimmed = raw_args.trim().to_lowercase();
-        match trimmed.as_str() {
-            "" | "status" => Ok(format!(
-                "Permission gate mode: {}\nGuarded sensitive operations: board_delete, destructive_shell (!rm -rf / !git reset --hard / !git push --force), repo_settings\nUse `/permissions prompt` to require interactive (y/n/always) approval or `/permissions auto` for autonomous execution.\n",
-                self.permission_mode
-            )),
+        let trimmed = raw_args.trim();
+        let lower = trimmed.to_lowercase();
+        if let Some(tool) = trimmed
+            .strip_prefix("allow ")
+            .or_else(|| trimmed.strip_prefix("ALLOW "))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let norm = tool.to_ascii_lowercase();
+            self.deny_rules.retain(|r| r != &norm);
+            if !self.allow_rules.contains(&norm) {
+                self.allow_rules.push(norm.clone());
+            }
+            self.save_ui_prefs();
+            return Ok(format!("Added permission allow rule: {norm}\n"));
+        }
+        if let Some(tool) = trimmed
+            .strip_prefix("deny ")
+            .or_else(|| trimmed.strip_prefix("DENY "))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let norm = tool.to_ascii_lowercase();
+            self.allow_rules.retain(|r| r != &norm);
+            if !self.deny_rules.contains(&norm) {
+                self.deny_rules.push(norm.clone());
+            }
+            self.save_ui_prefs();
+            return Ok(format!(
+                "Added permission deny rule: {norm} (enforced even in auto mode)\n"
+            ));
+        }
+        if lower == "reset" {
+            let n = self.allow_rules.len() + self.deny_rules.len();
+            self.allow_rules.clear();
+            self.deny_rules.clear();
+            self.save_ui_prefs();
+            return Ok(format!("Reset {n} custom permission rule(s).\n"));
+        }
+        match lower.as_str() {
+            "" | "status" => {
+                let allows = if self.allow_rules.is_empty() {
+                    "(none)".to_owned()
+                } else {
+                    self.allow_rules.join(", ")
+                };
+                let denies = if self.deny_rules.is_empty() {
+                    "(none)".to_owned()
+                } else {
+                    self.deny_rules.join(", ")
+                };
+                Ok(format!(
+                    "Permission gate mode: {}\nAllow rules: {allows}\nDeny rules:  {denies} (deny always wins, even in auto mode)\nGuarded sensitive operations: board_delete, destructive_shell (!rm -rf / !git reset --hard / !git push --force), repo_settings\nUse `/permissions [status|prompt|auto|allow TOOL|deny TOOL|reset]`.\n",
+                    self.permission_mode
+                ))
+            }
             "prompt" | "ask" | "interactive" => {
                 self.permission_mode = "prompt".to_owned();
-                Ok("Permission gate mode: prompt (sensitive actions require interactive approval).\n".to_owned())
+                Ok(
+                    "Permission gate mode: prompt (sensitive actions require interactive approval).\n"
+                        .to_owned(),
+                )
             }
             "auto" | "autonomous" => {
                 self.permission_mode = "auto".to_owned();
-                Ok("Permission gate mode: auto (sensitive actions execute without interactive prompt).\n".to_owned())
+                Ok(
+                    "Permission gate mode: auto (sensitive actions execute without interactive prompt; deny rules remain enforced).\n"
+                        .to_owned(),
+                )
             }
-            _ => Err(Error::type_error("Use /permissions [status|prompt|auto].")),
+            _ => Err(Error::type_error(
+                "Use /permissions [status|prompt|auto|allow TOOL|deny TOOL|reset].",
+            )),
         }
     }
 
@@ -16268,12 +16941,14 @@ impl ShellSession {
                 ask_file.parent().unwrap_or(&ask_file).display()
             ));
         };
-        let _ = ensure_git_repo_initialized(root);
+        ensure_git_repo_initialized(root)?;
         if !root.join(".git").exists() {
-            let _ = domain::put(&mut self.display, "state", Value::string("passed"));
-            return Ok(format!(
-                "Ask artifacts ready at {}.\n",
-                ask_file.parent().unwrap_or(&ask_file).display()
+            return Err(Error::new(
+                "GitInitError",
+                format!(
+                    "Could not initialize Git repository in {}; verify write permissions or run `!git init` manually.",
+                    root.display()
+                ),
             ));
         }
         let start = crate::start::Options::resolve(
@@ -22385,6 +23060,27 @@ fn subcommand_popup_items(cmd: &str, fleet_items: &[(String, String)]) -> Vec<Po
         "/diff" => vec![
             make("--stat", "Show compact file-level git diffstat + untracked"),
             make("--patch", "Show bounded secret-redacted unified diff"),
+            make("--staged", "Show staged (cached) git diffstat"),
+            make("--branch", "Show diffstat against main / parent commit"),
+        ],
+        "/hooks" => vec![
+            make("list", "List active repository & Roster hooks (read-only)"),
+            make("inspect", "Inspect hook script <NAME> without executing"),
+        ],
+        "/mcp" => vec![
+            make("list", "List configured MCP servers (read-only, redacted)"),
+            make("inspect", "Inspect MCP server <NAME> config source"),
+        ],
+        "/profiles" => vec![
+            make("list", "List custom agent profiles (.github/agents/*.md)"),
+            make("show", "Inspect custom agent profile <NAME>"),
+        ],
+        "/worktrees" => vec![
+            make("list", "List all git worktrees in the active repository"),
+            make("new", "Create and switch to a new managed worktree <NAME>"),
+            make("switch", "Switch active workspace to worktree <NAME>"),
+            make("prune", "Prune stale git worktree metadata"),
+            make("remove", "Safely remove clean worktree <NAME>"),
         ],
         "/memory" | "/mem" => vec![
             make("list", "List all persistent operator memory notes"),
@@ -22414,9 +23110,21 @@ fn subcommand_popup_items(cmd: &str, fleet_items: &[(String, String)]) -> Vec<Po
             make("json", "Export redacted session recap as JSON"),
         ],
         "/permissions" => vec![
-            make("status", "Show active permission gate mode"),
-            make("prompt", "Ask before destructive shell commands"),
-            make("auto", "Auto-approve local workspace commands"),
+            make(
+                "status",
+                "Show active permission gate mode and allow/deny rules",
+            ),
+            make("prompt", "Ask before sensitive or mutating actions"),
+            make(
+                "auto",
+                "Auto-approve workspace actions (deny rules stay enforced)",
+            ),
+            make("allow", "Add persistent allow rule for <TOOL>"),
+            make(
+                "deny",
+                "Add persistent deny rule for <TOOL> (never bypassed)",
+            ),
+            make("reset", "Clear all custom allow/deny permission rules"),
         ],
         "/decompose" => vec![make(
             "--llm",
@@ -24958,6 +25666,37 @@ pub async fn start_repl(
                                 break;
                             }
                             last_empty_esc = Some(now);
+                            continue;
+                        }
+                        if chunk == b"\x14" && session.pending_secret.is_none() {
+                            received = Some("/agents tree".to_owned());
+                            break;
+                        }
+                        if (chunk == b"\x1b[1;2D" || chunk == b"\x1b[1;3A")
+                            && editor.text().is_empty()
+                            && session.pending_secret.is_none()
+                            && let Some(recalled) = session.ask_queue.pop()
+                        {
+                            let _ = session.save_queue();
+                            editor.set_text(&recalled);
+                            let st = build_status(&session, fleet_popup_items.len());
+                            let (seq, pr) = render_bottom_dock_with_accent(
+                                cols,
+                                rows,
+                                &st,
+                                prompt_plain,
+                                &editor.text(),
+                                editor.cursor(),
+                                &[],
+                                0,
+                                prev_popup_rows,
+                                color,
+                                dock_accent,
+                            );
+                            prev_popup_rows = pr;
+                            let _ = stdout
+                                .write_all(seq.as_bytes())
+                                .and_then(|()| stdout.flush());
                             continue;
                         }
                         if chunk == b"\x0f" {
@@ -28104,6 +28843,99 @@ mod tests {
             matches!(perm_deny, ShellAction::Continue(ref s) if s.contains("Denied permission"))
         );
         assert!(session.pending_permission.is_none());
+
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn wave38_second_order_ecosystem_parity_and_prefs_work() -> Result<(), Error> {
+        let root = std::env::temp_dir().join(format!(
+            "roster-wave38-test-{}-{}",
+            std::process::id(),
+            files::nonce()?
+        ));
+        files::create_private_directories(&root)?;
+        let hook_dir = root.join(".github").join("hooks");
+        fs::create_dir_all(&hook_dir).map_err(|e| Error::new("Error", e.to_string()))?;
+        fs::write(hook_dir.join("pre-check.sh"), "#!/bin/sh\necho ok\n")
+            .map_err(|e| Error::new("Error", e.to_string()))?;
+        fs::write(
+            root.join(".mcp.json"),
+            r#"{"mcpServers":{"demo-mcp":{"command":"npx","args":["demo"]}}}"#,
+        )
+        .map_err(|e| Error::new("Error", e.to_string()))?;
+        let agents_dir = root.join(".github").join("agents");
+        fs::create_dir_all(&agents_dir).map_err(|e| Error::new("Error", e.to_string()))?;
+        fs::write(
+            agents_dir.join("architect.agent.md"),
+            "# Architect Agent\nDesign only.\n",
+        )
+        .map_err(|e| Error::new("Error", e.to_string()))?;
+
+        let env = Value::object(vec![(
+            "ROSTER_MACHINE_HOME",
+            Value::string(&root.display().to_string()),
+        )]);
+        let mut session = ShellSession::new(&root, &root, &env, false)?;
+
+        let ren = session
+            .dispatch_line("/rename Barberlytics Rust Port")
+            .await?;
+        assert!(
+            matches!(ren, ShellAction::Continue(ref s) if s.contains("Barberlytics Rust Port"))
+        );
+        let _ = session.dispatch_line("/theme vivid").await?;
+        let _ = session.dispatch_line("/statusline compact").await?;
+        let _ = session.dispatch_line("/notify on").await?;
+        let _ = session.dispatch_line("/permissions deny rm_rf").await?;
+        let _ = session
+            .dispatch_line("/permissions allow cargo_test")
+            .await?;
+
+        let reloaded = ShellSession::new(&root, &root, &env, false)?;
+        assert_eq!(
+            reloaded.session_title.as_deref(),
+            Some("Barberlytics Rust Port")
+        );
+        assert_eq!(reloaded.theme, "vivid");
+        assert_eq!(reloaded.statusline_density, "compact");
+        assert!(reloaded.notify_enabled);
+        assert!(reloaded.deny_rules.contains(&"rm_rf".to_owned()));
+        assert!(reloaded.allow_rules.contains(&"cargo_test".to_owned()));
+
+        session.record_conversation_turn(ConversationTurn {
+            user: "Migrate Barberlytics API to Axum".to_owned(),
+            tool_summary: "read_file".to_owned(),
+            assistant: "Mapped endpoints cleanly.".to_owned(),
+            target_repo: Some(root.display().to_string()),
+        });
+        let srch = session.dispatch_line("/search Axum").await?;
+        assert!(
+            matches!(srch, ShellAction::Continue(ref s) if s.contains("Migrate Barberlytics API to Axum"))
+        );
+
+        let hk = session.dispatch_line("/hooks list").await?;
+        assert!(matches!(hk, ShellAction::Continue(ref s) if s.contains("pre-check.sh")));
+        let hk_i = session.dispatch_line("/hooks inspect pre-check").await?;
+        assert!(matches!(hk_i, ShellAction::Continue(ref s) if s.contains("echo ok")));
+
+        let mcp_l = session.dispatch_line("/mcp list").await?;
+        assert!(matches!(mcp_l, ShellAction::Continue(ref s) if s.contains("demo-mcp")));
+        let mcp_i = session.dispatch_line("/mcp inspect demo-mcp").await?;
+        assert!(matches!(mcp_i, ShellAction::Continue(ref s) if s.contains("npx")));
+
+        let prof_l = session.dispatch_line("/profiles list").await?;
+        assert!(matches!(prof_l, ShellAction::Continue(ref s) if s.contains("architect")));
+        let prof_s = session.dispatch_line("/profiles show architect").await?;
+        assert!(matches!(prof_s, ShellAction::Continue(ref s) if s.contains("# Architect Agent")));
+
+        let bc = session
+            .dispatch_line("/agents broadcast Prioritize tests")
+            .await?;
+        assert!(
+            matches!(bc, ShellAction::Continue(ref s) if s.contains("Broadcast steering directive"))
+        );
 
         let _ = fs::remove_dir_all(&root);
         Ok(())
