@@ -12409,7 +12409,15 @@ impl ShellSession {
 
     pub fn handle_review_command(&mut self, raw_args: &str) -> Result<String, Error> {
         let trimmed = raw_args.trim();
-        let root = self.resolve_target_repo_root(trimmed);
+        let is_preset =
+            trimmed == "uncommitted" || trimmed == "branch" || trimmed.starts_with("commit ");
+        let root = if is_preset {
+            self.active_repo_root
+                .clone()
+                .unwrap_or_else(|| self.current_root())
+        } else {
+            self.resolve_target_repo_root(trimmed)
+        };
         let wt = self.last_worktree.clone().unwrap_or_else(|| root.clone());
         if trimmed == "uncommitted" {
             let st = run_banner_git(
@@ -26346,28 +26354,25 @@ pub async fn start_repl(
                             pending_dims = None;
                             let cur_bg =
                                 ACTIVE_BG_AGENT_COUNT.load(std::sync::atomic::Ordering::Relaxed);
-                            if cur_bg != last_bg_count {
+                            let newly_done: Vec<(usize, String)> = match session.bg_agents.lock() {
+                                Ok(g) => g
+                                    .iter()
+                                    .filter(|e| {
+                                        e.status != "running" && !announced_bg_ids.contains(&e.id)
+                                    })
+                                    .map(|e| (e.id, e.status.clone()))
+                                    .collect(),
+                                Err(p) => p
+                                    .into_inner()
+                                    .iter()
+                                    .filter(|e| {
+                                        e.status != "running" && !announced_bg_ids.contains(&e.id)
+                                    })
+                                    .map(|e| (e.id, e.status.clone()))
+                                    .collect(),
+                            };
+                            if cur_bg != last_bg_count || !newly_done.is_empty() {
                                 last_bg_count = cur_bg;
-                                let newly_done: Vec<(usize, String)> =
-                                    match session.bg_agents.lock() {
-                                        Ok(g) => g
-                                            .iter()
-                                            .filter(|e| {
-                                                e.status != "running"
-                                                    && !announced_bg_ids.contains(&e.id)
-                                            })
-                                            .map(|e| (e.id, e.status.clone()))
-                                            .collect(),
-                                        Err(p) => p
-                                            .into_inner()
-                                            .iter()
-                                            .filter(|e| {
-                                                e.status != "running"
-                                                    && !announced_bg_ids.contains(&e.id)
-                                            })
-                                            .map(|e| (e.id, e.status.clone()))
-                                            .collect(),
-                                    };
                                 for (bid, bst) in newly_done {
                                     announced_bg_ids.insert(bid);
                                     let note = format!(
