@@ -3877,7 +3877,16 @@ fn run_banner_git(cwd: &Path, args: &[&str]) -> Result<String, Error> {
         .or_else(|| std::env::var_os("ROSTER_TEST_GIT"))
         .map_or_else(|| PathBuf::from("git"), PathBuf::from);
     let mut cmd = StdCommand::new(git_exe);
-    cmd.current_dir(cwd).env_clear().args(args);
+    cmd.current_dir(cwd).env_clear();
+    let cwd_str = cwd.to_string_lossy();
+    if cfg!(windows)
+        && (cwd_str.starts_with(r"\\")
+            || cwd_str.starts_with("//")
+            || cwd_str.to_ascii_lowercase().contains("wsl.localhost"))
+    {
+        cmd.args(["-c", "safe.directory=*", "-c", "core.filemode=false"]);
+    }
+    cmd.args(args);
     if let Some(git_dir) = wsl_worktree_git_dir(cwd) {
         cmd.env("GIT_DIR", git_dir).env("GIT_WORK_TREE", cwd);
     }

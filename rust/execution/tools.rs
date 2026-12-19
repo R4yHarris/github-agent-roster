@@ -90,6 +90,8 @@ impl Host {
         {
             all.push("-c".to_owned());
             all.push("safe.directory=*".to_owned());
+            all.push("-c".to_owned());
+            all.push("core.filemode=false".to_owned());
         }
         if args.first().is_none_or(|command| command != "check-ignore") {
             all.insert(1, "--literal-pathspecs".to_owned());
