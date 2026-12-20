@@ -18737,7 +18737,7 @@ fn warm_windows_unc_git_index(root: &Path) {
             "core.filemode=false",
             "update-index",
             "--refresh",
-            "--quiet",
+            "-q",
         ])
         .output();
 }
