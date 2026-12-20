@@ -18284,11 +18284,7 @@ impl ShellSession {
                     return Ok(format!("{plan_summary}\n{delivery_out}"));
                 }
                 Err(err) => {
-                    let _ = domain::put(&mut self.display, "state", Value::string("passed"));
-                    return Ok(format!(
-                        "{plan_summary}Local worktree execution skipped ({}); use /run after resolving or press Enter after /plan.\n",
-                        err.message
-                    ));
+                    return Err(err);
                 }
             }
         }
