@@ -1351,6 +1351,425 @@ pub struct BackgroundAgentEntry {
     pub depends_on: Option<usize>,
 }
 
+#[derive(Clone, Debug)]
+pub struct ClarificationOption {
+    pub label: String,
+    pub description: String,
+    pub recommended: bool,
+    pub allowed_files: Vec<String>,
+    pub acceptance_check: String,
+    pub directive: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct PendingClarification {
+    pub original_ask: String,
+    pub target_repo: PathBuf,
+    pub checkpoint_id: String,
+    pub question: String,
+    pub options: Vec<ClarificationOption>,
+    pub selected: usize,
+}
+
+pub fn count_wrapped_terminal_rows(plain_text: &str, cols: usize) -> usize {
+    let width = cols.max(1);
+    let mut rows = 0_usize;
+    for segment in plain_text.split('\n') {
+        let seg_w = display_str_width(segment);
+        rows += seg_w.max(1).div_ceil(width);
+    }
+    rows.max(1)
+}
+
+fn discover_repo_scope_entries(root: &Path) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let mut src_dirs = Vec::new();
+    let mut doc_entries = Vec::new();
+    let mut all_entries = Vec::new();
+    if let Ok(rd) = fs::read_dir(root) {
+        let mut names: Vec<(String, bool)> = rd
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_str()?.to_owned();
+                if name.starts_with('.')
+                    || matches!(
+                        name.as_str(),
+                        "node_modules" | "target" | "bin" | "obj" | "dist" | "vendor"
+                    )
+                {
+                    return None;
+                }
+                let is_dir = e.file_type().ok().is_some_and(|ft| ft.is_dir());
+                Some((name, is_dir))
+            })
+            .collect();
+        names.sort_by(|a, b| a.0.cmp(&b.0));
+        for (name, is_dir) in names {
+            let lower = name.to_ascii_lowercase();
+            if is_dir {
+                let glob = format!("{name}/**");
+                if crate::planning::forbidden_write(&glob) {
+                    continue;
+                }
+                if matches!(
+                    lower.as_str(),
+                    "src"
+                        | "rust"
+                        | "crates"
+                        | "api"
+                        | "backend"
+                        | "services"
+                        | "app"
+                        | "lib"
+                        | "packages"
+                        | "tests"
+                        | "test"
+                        | "infra"
+                        | "eng"
+                ) {
+                    src_dirs.push(glob.clone());
+                } else if matches!(lower.as_str(), "docs" | "architecture" | "adr") {
+                    doc_entries.push(glob.clone());
+                }
+                all_entries.push(glob);
+            } else if matches!(
+                name.as_str(),
+                "AGENTS.md"
+                    | "CLAUDE.md"
+                    | "README.md"
+                    | "Cargo.toml"
+                    | "package.json"
+                    | "Directory.Build.props"
+            ) || lower.ends_with(".slnx")
+                || lower.ends_with(".sln")
+            {
+                if crate::planning::forbidden_write(&name) {
+                    continue;
+                }
+                if lower.ends_with(".md") {
+                    doc_entries.push(name.clone());
+                }
+                all_entries.push(name);
+            }
+        }
+    }
+    if doc_entries.is_empty() {
+        doc_entries.push("docs/**".to_owned());
+    }
+    if src_dirs.is_empty() {
+        src_dirs.push("src/**".to_owned());
+    }
+    if all_entries.is_empty() {
+        all_entries.push("README.md".to_owned());
+    }
+    (src_dirs, doc_entries, all_entries)
+}
+
+pub fn build_clarification_wizard(
+    original_ask: &str,
+    root: &Path,
+    checkpoint_id: &str,
+) -> PendingClarification {
+    let repo_name = root
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("workspace");
+    let (src_dirs, doc_entries, all_entries) = discover_repo_scope_entries(root);
+    let lower = original_ask.to_ascii_lowercase();
+    let is_migration_or_init = lower.contains("migrat")
+        || lower.contains("convert")
+        || lower.contains("worktree")
+        || lower.contains("git init")
+        || lower.contains("init the git")
+        || lower.contains("rewrite")
+        || lower.contains("rust");
+
+    let mut full_scope = all_entries.clone();
+    if is_migration_or_init
+        && !full_scope
+            .iter()
+            .any(|s| s == "rust/**" || s == "Cargo.toml")
+    {
+        full_scope.push("rust/**".to_owned());
+        full_scope.push("Cargo.toml".to_owned());
+    }
+    full_scope.truncate(12);
+
+    let mut src_and_docs = src_dirs.clone();
+    for d in &doc_entries {
+        if !src_and_docs.contains(d) {
+            src_and_docs.push(d.clone());
+        }
+    }
+    src_and_docs.truncate(10);
+
+    let src_preview = src_dirs
+        .iter()
+        .take(3)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(", ");
+    let doc_preview = doc_entries
+        .iter()
+        .take(3)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(", ");
+    let all_preview = full_scope
+        .iter()
+        .take(4)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    let options = if is_migration_or_init {
+        vec![
+            ClarificationOption {
+                label: format!("Isolated worktree + full repo scope ({all_preview})"),
+                description: "Create local-only worktree/branch, preserve repo rules & execute end-to-end with verification".to_owned(),
+                recommended: true,
+                allowed_files: full_scope.clone(),
+                acceptance_check: "Isolated local worktree/branch created and scoped deliverables verified against repository build/test and policy rules without remote publication.".to_owned(),
+                directive: "Execute in an isolated local worktree/branch across the full repository scope while preserving all repository quality, security, and copyright-only comment rules.".to_owned(),
+            },
+            ClarificationOption {
+                label: format!("Plan & architecture blueprint first ({doc_preview})"),
+                description: "Write bounded migration plan, crate/package choices & work items before editing app code".to_owned(),
+                recommended: false,
+                allowed_files: doc_entries.clone(),
+                acceptance_check: "Concrete migration plan and verification checklist recorded in docs without modifying application source code yet.".to_owned(),
+                directive: "Produce a concrete, verifiable architecture and migration blueprint in docs first without modifying application source code.".to_owned(),
+            },
+            ClarificationOption {
+                label: format!("Scoped source & tests slice ({src_preview})"),
+                description: "Restrict implementation strictly to detected source and test directories".to_owned(),
+                recommended: false,
+                allowed_files: src_dirs.clone(),
+                acceptance_check: "Scoped source and test changes pass repository checks in an isolated worktree.".to_owned(),
+                directive: "Restrict changes to the detected source and test directories and verify all relevant tests pass.".to_owned(),
+            },
+            ClarificationOption {
+                label: "Other (type custom answer directly)".to_owned(),
+                description: "Specify exact directories, constraints, or instructions — original ask is preserved automatically".to_owned(),
+                recommended: false,
+                allowed_files: full_scope,
+                acceptance_check: "All user-specified constraints and acceptance criteria are satisfied and verified.".to_owned(),
+                directive: String::new(),
+            },
+        ]
+    } else {
+        vec![
+            ClarificationOption {
+                label: format!("Scoped implementation ({src_preview})"),
+                description: "Implement in detected source/test directories in an isolated worktree and run checks".to_owned(),
+                recommended: true,
+                allowed_files: src_and_docs,
+                acceptance_check: "Requested changes implemented in scoped files and verified by repository checks.".to_owned(),
+                directive: "Implement the requested change across the detected source and test directories with verification.".to_owned(),
+            },
+            ClarificationOption {
+                label: format!("Plan-only design & checklist ({doc_preview})"),
+                description: "Draft a concrete plan and acceptance criteria first without changing product code".to_owned(),
+                recommended: false,
+                allowed_files: doc_entries,
+                acceptance_check: "Concrete design and verification plan recorded in docs.".to_owned(),
+                directive: "Produce a concrete plan and checklist in docs without modifying product code.".to_owned(),
+            },
+            ClarificationOption {
+                label: format!("Full repository scope ({all_preview})"),
+                description: "Allow changes across all detected top-level project directories in an isolated worktree".to_owned(),
+                recommended: false,
+                allowed_files: full_scope.clone(),
+                acceptance_check: "All repository changes verified cleanly in an isolated worktree.".to_owned(),
+                directive: "Apply the requested changes across the full repository scope and verify all checks.".to_owned(),
+            },
+            ClarificationOption {
+                label: "Other (type custom answer directly)".to_owned(),
+                description: "Specify custom files, constraints, or instructions — original ask is preserved automatically".to_owned(),
+                recommended: false,
+                allowed_files: full_scope,
+                acceptance_check: "User-specified outcome and constraints are verified.".to_owned(),
+                directive: String::new(),
+            },
+        ]
+    };
+
+    PendingClarification {
+        original_ask: original_ask.to_owned(),
+        target_repo: root.to_path_buf(),
+        checkpoint_id: checkpoint_id.to_owned(),
+        question: format!("How should Roster scope and execute this ask in `{repo_name}`?"),
+        options,
+        selected: 0,
+    }
+}
+
+pub fn render_clarification_wizard(clar: &PendingClarification, color: bool) -> String {
+    let mut out = String::new();
+    out.push('\n');
+    out.push_str(&ansi_paint(
+        "? Clarification Needed (1/1) — Original ask preserved (no need to re-type)",
+        "warn",
+        color,
+    ));
+    out.push('\n');
+    let preview: String = clar.original_ask.trim().chars().take(120).collect();
+    out.push_str(&format!("  Ask:      {preview}\n"));
+    out.push_str(&format!("  Question: {}\n\n", clar.question));
+    for (idx, opt) in clar.options.iter().enumerate() {
+        let num = idx + 1;
+        let marker = if idx == clar.selected {
+            "▸ (●)"
+        } else {
+            "  ( )"
+        };
+        let rec = if opt.recommended {
+            " (Recommended)"
+        } else {
+            ""
+        };
+        let line = format!("  {marker} {num}. {}{rec}", opt.label);
+        if idx == clar.selected {
+            out.push_str(&ansi_paint(&line, "label", color));
+        } else {
+            out.push_str(&line);
+        }
+        out.push('\n');
+        out.push_str(&format!("          {}\n", opt.description));
+    }
+    out.push_str(
+        "\n  Respond: ↑/↓ choose · 1-4 pick · 1,2 multi · 1 <extra note> · Enter accept #1 · type custom text · Esc cancel\n",
+    );
+    out
+}
+
+pub fn clarification_popup_items(clar: &PendingClarification) -> Vec<PopupItem> {
+    clar.options
+        .iter()
+        .enumerate()
+        .map(|(idx, opt)| {
+            let rec = if opt.recommended {
+                " (Recommended)"
+            } else {
+                ""
+            };
+            PopupItem {
+                insert: format!("{}", idx + 1),
+                label: format!("{}. {}{rec}", idx + 1, opt.label),
+                description: opt.description.clone(),
+                has_subcommands: false,
+            }
+        })
+        .collect()
+}
+
+pub fn resolve_clarification_reply(
+    clar: &PendingClarification,
+    raw_reply: &str,
+) -> Result<Option<(String, String)>, Error> {
+    let trimmed = raw_reply.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "cancel" | "abort" | "esc" | "n" | "no" | "quit" | "exit" | "/clarify cancel"
+    ) {
+        return Ok(None);
+    }
+
+    let other_idx = clar.options.len().saturating_sub(1);
+    let mut chosen_indices: Vec<usize> = Vec::new();
+    let mut extra_note = String::new();
+
+    if trimmed.is_empty() {
+        chosen_indices.push(clar.selected.min(other_idx));
+    } else {
+        let mut tokens = trimmed.splitn(2, char::is_whitespace);
+        let first = tokens.next().unwrap_or("").trim();
+        let rest = tokens.next().unwrap_or("").trim();
+        let parsed_nums: Option<Vec<usize>> = first
+            .split(',')
+            .map(|p| p.trim().trim_start_matches('#').parse::<usize>().ok())
+            .collect();
+        if let Some(nums) = parsed_nums
+            && !nums.is_empty()
+            && nums.iter().all(|&n| n >= 1 && n <= clar.options.len())
+        {
+            for n in nums {
+                let idx = n - 1;
+                if !chosen_indices.contains(&idx) {
+                    chosen_indices.push(idx);
+                }
+            }
+            if !rest.is_empty() {
+                extra_note = rest.to_owned();
+            }
+        } else {
+            chosen_indices.push(other_idx);
+            extra_note = trimmed.to_owned();
+        }
+    }
+
+    if chosen_indices.len() == 1 && chosen_indices[0] == other_idx && extra_note.is_empty() {
+        return Err(Error::type_error(
+            "Type your custom clarification instructions directly (original ask is preserved), or press Enter for option 1.",
+        ));
+    }
+
+    let mut allowed: Vec<String> = Vec::new();
+    let mut checks: Vec<String> = Vec::new();
+    let mut directives: Vec<String> = Vec::new();
+    let mut labels: Vec<String> = Vec::new();
+    for &idx in &chosen_indices {
+        if let Some(opt) = clar.options.get(idx) {
+            labels.push(opt.label.clone());
+            for f in &opt.allowed_files {
+                if !allowed.contains(f) {
+                    allowed.push(f.clone());
+                }
+            }
+            if !opt.acceptance_check.is_empty() && !checks.contains(&opt.acceptance_check) {
+                checks.push(opt.acceptance_check.clone());
+            }
+            if !opt.directive.is_empty() {
+                directives.push(opt.directive.clone());
+            }
+        }
+    }
+    if !extra_note.is_empty() {
+        directives.push(format!("Operator guidance: {extra_note}"));
+        checks.push(format!("Satisfy operator guidance: {extra_note}"));
+    }
+
+    let allowed_md = allowed
+        .iter()
+        .map(|f| format!("- `{f}`"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let checks_md = checks
+        .iter()
+        .map(|c| format!("- {c}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let dir_block = if directives.is_empty() {
+        String::new()
+    } else {
+        format!("\n\n## Clarification\n{}\n", directives.join("\n"))
+    };
+    let structured_ask = format!(
+        "{}{dir_block}\n## Allowed Files\n{allowed_md}\n\n## Acceptance checks\n{checks_md}\n",
+        clar.original_ask.trim()
+    );
+    let summary = if extra_note.is_empty() {
+        labels.join(" + ")
+    } else if chosen_indices.len() == 1 && chosen_indices[0] == other_idx {
+        let prev: String = extra_note.chars().take(80).collect();
+        format!("Custom: {prev}")
+    } else {
+        let prev: String = extra_note.chars().take(60).collect();
+        format!("{} · note: {prev}", labels.join(" + "))
+    };
+    Ok(Some((summary, structured_ask)))
+}
+
 #[derive(Clone)]
 pub struct IncidentRecord {
     pub id: usize,
@@ -4709,7 +5128,7 @@ pub struct ShellSession {
     pub pending_retry_command: Option<String>,
     pub pending_permission: Option<PendingPermission>,
     pub permission_mode: String,
-    pub pending_clarification: Option<String>,
+    pub pending_clarification: Option<PendingClarification>,
     pub last_measured_seat: Option<Value>,
     pub last_worktree: Option<PathBuf>,
     pub last_issue: Option<u64>,
@@ -5455,15 +5874,29 @@ impl ShellSession {
                 perm.description
             )));
         }
-        if let Some(orig_ask) = self.pending_clarification.take() {
-            if !text.is_empty()
-                && !text.starts_with('/')
-                && !text.starts_with('!')
-                && !matches!(text.to_lowercase().as_str(), "exit" | "cancel" | "quit")
-            {
-                let combined_ask = format!("{orig_ask}\n\nUser clarification: {text}");
-                let out = self.run_ask_text(&combined_ask).await?;
-                return Ok(ShellAction::Continue(out));
+        if let Some(clar) = self.pending_clarification.take() {
+            if !text.starts_with('/') && !text.starts_with('!') {
+                match resolve_clarification_reply(&clar, text) {
+                    Ok(None) => {
+                        return Ok(ShellAction::Continue(
+                            "⊘ Clarification cancelled. Original ask was not executed.\n"
+                                .to_owned(),
+                        ));
+                    }
+                    Ok(Some((summary, structured_ask))) => {
+                        let out = Box::pin(self.run_ask_text(&structured_ask)).await?;
+                        return Ok(ShellAction::Continue(format!(
+                            "✓ Clarified -> {summary} (resuming original ask)\n{out}"
+                        )));
+                    }
+                    Err(err) => {
+                        self.pending_clarification = Some(clar);
+                        return Err(err);
+                    }
+                }
+            }
+            if !text.starts_with("/clarify") {
+                self.pending_clarification = Some(clar);
             }
         }
         if text.is_empty() {
@@ -5792,7 +6225,11 @@ impl ShellSession {
         };
         let input_cmd = caps.get(1).map_or("", |m| m.as_str()).to_ascii_lowercase();
         let raw_args = caps.get(2).map_or("", |m| m.as_str()).trim();
-        let command = canonical_command(&input_cmd);
+        let command = if input_cmd == "q" && !raw_args.is_empty() {
+            "queue"
+        } else {
+            canonical_command(&input_cmd)
+        };
         match command {
             "quit" => {
                 if !raw_args.is_empty() {
@@ -7379,11 +7816,17 @@ impl ShellSession {
                     id: None,
                 };
                 if raw_args.is_empty() || raw_args == "show" {
+                    if let Some(ref clar) = self.pending_clarification {
+                        return Ok(ShellAction::Continue(render_clarification_wizard(
+                            clar, self.color,
+                        )));
+                    }
                     let record = crate::ask::read_clarification(&opts)?;
                     let out = crate::ask::format_clarification_checkpoint(record.as_ref(), true)?;
                     return Ok(ShellAction::Continue(self.redact_text(&out)?));
                 }
                 if raw_args == "cancel" {
+                    self.pending_clarification = None;
                     let cancelled = crate::ask::cancel_clarification(&opts)?;
                     return Ok(ShellAction::Continue(if cancelled {
                         "Clarification cancelled. No new execution or publication started.\n"
@@ -18098,40 +18541,11 @@ impl ShellSession {
             let cp_id = cp
                 .as_ref()
                 .map_or_else(|| "ephemeral".to_owned(), |c| c.id.clone());
-            let detail = crate::planning::intake::clarification(&Value::string(&cleaned))?;
-            let str_field = |k: &str| {
-                detail
-                    .get(k)
-                    .and_then(Value::as_string)
-                    .and_then(|t| t.to_utf8().ok())
-                    .unwrap_or_default()
-            };
-            let list_field = |k: &str| {
-                detail
-                    .get(k)
-                    .and_then(domain::items)
-                    .map(|items| {
-                        items
-                            .iter()
-                            .filter_map(|i| i.as_string()?.to_utf8().ok())
-                            .collect::<Vec<_>>()
-                    })
-                    .unwrap_or_default()
-            };
-            let clarify_out = crate::ask::AskOutcome::Clarify {
-                ask_kind: "clarify".to_owned(),
-                clarification: str_field("clarification"),
-                guidance: str_field("guidance"),
-                interpretation: str_field("interpretation"),
-                assumptions: list_field("assumptions"),
-                questions: list_field("questions"),
-                template: str_field("template"),
-                checkpoint: cp,
-            };
-            self.pending_clarification = Some(cleaned.clone());
+            let wizard = build_clarification_wizard(&cleaned, &root, &cp_id);
+            let card = render_clarification_wizard(&wizard, self.color);
+            self.pending_clarification = Some(wizard);
             return Ok(format!(
-                "{}Checkpoint saved privately: {cp_id}. Reply directly at roster> with clarification details to resume automatically, or use /clarify cancel.\n",
-                crate::ask::format_ask(&clarify_out)
+                "{card}  Checkpoint: {cp_id} · Use /clarify cancel to discard.\n"
             ));
         }
 
@@ -27537,6 +27951,11 @@ pub async fn start_repl(
                     format_elapsed_compact(session.session_started_at.elapsed().as_secs_f64());
                 let state_pill = if session.pending_permission.is_some() {
                     "⚠ APPROVAL NEEDED [y/a/n]".to_owned()
+                } else if let Some(ref clar) = session.pending_clarification {
+                    format!(
+                        "? CLARIFY [1-{} · Enter=default · type custom · Esc]",
+                        clar.options.len()
+                    )
                 } else {
                     match session.last_turn_state.as_str() {
                         "failed" => "✗ FAILED (/retry · /why)".to_owned(),
@@ -27620,7 +28039,9 @@ pub async fn start_repl(
                 parts.join(" │ ")
             };
 
-            let dock_accent = if session.pending_permission.is_some() {
+            let dock_accent = if session.pending_permission.is_some()
+                || session.pending_clarification.is_some()
+            {
                 "warn"
             } else {
                 match session.last_turn_state.as_str() {
@@ -27664,6 +28085,8 @@ pub async fn start_repl(
                 "Secret: "
             } else if session.pending_permission.is_some() {
                 "Approve [y/a/n]> "
+            } else if session.pending_clarification.is_some() {
+                "Clarify [1-4 / custom]> "
             } else if session.shell_mode {
                 "shell!> "
             } else {
@@ -27672,6 +28095,15 @@ pub async fn start_repl(
             let status_line = build_status(&session, fleet_popup_items.len());
             let init_text = editor.text();
             let init_cursor = editor.cursor();
+            let init_popup = if session.pending_secret.is_none()
+                && init_text.is_empty()
+                && let Some(ref clar) = session.pending_clarification
+            {
+                popup_sel = clar.selected;
+                clarification_popup_items(clar)
+            } else {
+                Vec::new()
+            };
             let (dock_seq, mut prev_popup_rows) = render_bottom_dock_with_accent(
                 cols,
                 rows,
@@ -27679,8 +28111,8 @@ pub async fn start_repl(
                 prompt_plain,
                 &init_text,
                 init_cursor,
-                &[],
-                0,
+                &init_popup,
+                popup_sel,
                 0,
                 color,
                 dock_accent,
@@ -27762,6 +28194,93 @@ pub async fn start_repl(
                         {
                             received = Some("n".to_owned());
                             break;
+                        }
+                        if (chunk == b"\x03" || chunk == b"\x1b")
+                            && editor.text().is_empty()
+                            && session.pending_clarification.is_some()
+                        {
+                            received = Some("cancel".to_owned());
+                            break;
+                        }
+                        if editor.text().is_empty()
+                            && let Some(ref mut clar) = session.pending_clarification
+                            && !clar.options.is_empty()
+                        {
+                            if chunk == b"\x1b[A" {
+                                clar.selected = if clar.selected == 0 {
+                                    clar.options.len() - 1
+                                } else {
+                                    clar.selected - 1
+                                };
+                                popup_sel = clar.selected;
+                                let c_items = clarification_popup_items(clar);
+                                let st = build_status(&session, fleet_popup_items.len());
+                                let (seq, pr) = render_bottom_dock_with_accent(
+                                    cols,
+                                    rows,
+                                    &st,
+                                    prompt_plain,
+                                    "",
+                                    0,
+                                    &c_items,
+                                    popup_sel,
+                                    prev_popup_rows,
+                                    color,
+                                    dock_accent,
+                                );
+                                prev_popup_rows = pr;
+                                let _ = stdout
+                                    .write_all(seq.as_bytes())
+                                    .and_then(|()| stdout.flush());
+                                continue;
+                            }
+                            if chunk == b"\x1b[B" {
+                                clar.selected = (clar.selected + 1) % clar.options.len();
+                                popup_sel = clar.selected;
+                                let c_items = clarification_popup_items(clar);
+                                let st = build_status(&session, fleet_popup_items.len());
+                                let (seq, pr) = render_bottom_dock_with_accent(
+                                    cols,
+                                    rows,
+                                    &st,
+                                    prompt_plain,
+                                    "",
+                                    0,
+                                    &c_items,
+                                    popup_sel,
+                                    prev_popup_rows,
+                                    color,
+                                    dock_accent,
+                                );
+                                prev_popup_rows = pr;
+                                let _ = stdout
+                                    .write_all(seq.as_bytes())
+                                    .and_then(|()| stdout.flush());
+                                continue;
+                            }
+                            if chunk == b"\t" {
+                                let prefill = format!("{} ", clar.selected + 1);
+                                editor.set_text(&prefill);
+                                let st = build_status(&session, fleet_popup_items.len());
+                                let (seq, pr) = render_bottom_dock_with_accent(
+                                    cols,
+                                    rows,
+                                    &st,
+                                    prompt_plain,
+                                    &editor.text(),
+                                    editor.cursor(),
+                                    &[],
+                                    0,
+                                    prev_popup_rows,
+                                    color,
+                                    dock_accent,
+                                );
+                                prev_popup_rows = pr;
+                                let _ = stdout
+                                    .write_all(seq.as_bytes())
+                                    .and_then(|()| stdout.flush());
+                                continue;
+                            }
                         }
                         if chunk == b"\x14" && session.pending_secret.is_none() {
                             received = Some("/agents tree".to_owned());
@@ -28066,8 +28585,10 @@ pub async fn start_repl(
                                 let echo_line = if session.pending_secret.is_some() {
                                     "Secret: ********".to_owned()
                                 } else {
-                                    format!("{}{line}", ansi_paint("roster> ", "label", color))
+                                    format!("{}{line}", ansi_paint(prompt_plain, "label", color))
                                 };
+                                let plain_echo = strip_vt_only(&echo_line);
+                                let wrapped_rows = count_wrapped_terminal_rows(&plain_echo, cols);
                                 clear_seq.push_str(&format!(
                                     "\x1b[1;{scroll_bottom}r\x1b[{echo_row};1H\x1b[2K{echo_line}\r\n"
                                 ));
@@ -28076,7 +28597,8 @@ pub async fn start_repl(
                                     let _ = stdout
                                         .write_all(clear_seq.as_bytes())
                                         .and_then(|()| stdout.flush());
-                                    let next_out_row = (echo_row + 1).min(scroll_bottom);
+                                    let next_out_row =
+                                        echo_row.saturating_add(wrapped_rows).min(scroll_bottom);
                                     let init_steers: Vec<String> =
                                         match session.steering_inbox.lock() {
                                             Ok(g) => g.iter().cloned().collect(),
@@ -31295,6 +31817,99 @@ mod tests {
             .await?;
         assert!(matches!(mr, ShellAction::Continue(ref s) if s.contains("Map-Reduce")));
         let _ = session.dispatch_line("/agents wait all").await?;
+
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn wave42_interactive_clarification_wizard_q_queue_and_wrapped_rows() -> Result<(), Error>
+    {
+        let root = std::env::temp_dir().join(format!("roster-w42-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("src")).map_err(|e| Error::new("Error", e.to_string()))?;
+        fs::create_dir_all(root.join("docs")).map_err(|e| Error::new("Error", e.to_string()))?;
+        fs::create_dir_all(root.join("tests")).map_err(|e| Error::new("Error", e.to_string()))?;
+        fs::write(root.join("AGENTS.md"), "# Rules\n")
+            .map_err(|e| Error::new("Error", e.to_string()))?;
+        let env = Value::object(vec![("HOME", Value::string(&root.display().to_string()))]);
+        let mut session = ShellSession::new(&root, &root, &env, false)?;
+        session.color = false;
+
+        let q_add = session
+            .dispatch_line("/q Research Rust crates for the API layer")
+            .await?;
+        assert!(matches!(q_add, ShellAction::Continue(ref s) if s.contains("Queued Ask 1")));
+        let q_list = session.dispatch_line("/q list").await?;
+        assert!(
+            matches!(q_list, ShellAction::Continue(ref s) if s.contains("Research Rust crates"))
+        );
+        let q_exit = session.dispatch_line("/q").await?;
+        assert!(matches!(q_exit, ShellAction::Exit));
+        let _ = session.dispatch_line("/q clear").await?;
+
+        assert_eq!(count_wrapped_terminal_rows("roster> short", 80), 1);
+        assert_eq!(
+            count_wrapped_terminal_rows(&format!("roster> {}", "a".repeat(170)), 80),
+            3
+        );
+        assert_eq!(count_wrapped_terminal_rows("line1\nline2", 80), 2);
+
+        let ask = "Init the git repo and migrate the backend API services to Rust";
+        let wizard = build_clarification_wizard(ask, &root, "cp-test");
+        assert_eq!(wizard.options.len(), 4);
+        assert!(wizard.options[0].recommended);
+        assert!(wizard.options[3].label.contains("Other"));
+        let card = render_clarification_wizard(&wizard, false);
+        assert!(card.contains("Clarification Needed (1/1)"));
+        assert!(card.contains("(Recommended)"));
+        assert!(card.contains("Other (type custom answer directly)"));
+
+        let empty_pick = resolve_clarification_reply(&wizard, "")?
+            .ok_or_else(|| Error::new("Error", "expected default pick"))?;
+        assert!(empty_pick.1.contains("## Allowed Files"));
+        assert!(empty_pick.1.contains("## Acceptance checks"));
+        let cls = crate::planning::intake::classify(&Value::string(&empty_pick.1), None, &[])?;
+        assert_eq!(
+            cls.get("kind")
+                .and_then(Value::as_string)
+                .and_then(|t| t.to_utf8().ok())
+                .as_deref(),
+            Some("slice")
+        );
+
+        let multi_pick =
+            resolve_clarification_reply(&wizard, "1,2 also use axum and keep copyright notices")?
+                .ok_or_else(|| Error::new("Error", "expected multi pick"))?;
+        assert!(multi_pick.0.contains("note: also use axum"));
+        assert!(multi_pick.1.contains("Operator guidance: also use axum"));
+
+        let custom_pick = resolve_clarification_reply(
+            &wizard,
+            "Modify all files in src/ and docs/ after worktree creation",
+        )?
+        .ok_or_else(|| Error::new("Error", "expected custom pick"))?;
+        assert!(custom_pick.0.starts_with("Custom: "));
+        assert!(custom_pick.1.contains("## Allowed Files"));
+        let cls_custom =
+            crate::planning::intake::classify(&Value::string(&custom_pick.1), None, &[])?;
+        assert_eq!(
+            cls_custom
+                .get("kind")
+                .and_then(Value::as_string)
+                .and_then(|t| t.to_utf8().ok())
+                .as_deref(),
+            Some("slice")
+        );
+
+        assert!(resolve_clarification_reply(&wizard, "cancel")?.is_none());
+
+        session.pending_clarification = Some(wizard);
+        let cancelled = session.dispatch_line("cancel").await?;
+        assert!(
+            matches!(cancelled, ShellAction::Continue(ref s) if s.contains("Clarification cancelled"))
+        );
+        assert!(session.pending_clarification.is_none());
 
         let _ = fs::remove_dir_all(&root);
         Ok(())
