@@ -18291,7 +18291,21 @@ impl ShellSession {
             .unwrap_or_else(|| "slice".to_owned());
 
         let mut translation_banner = String::new();
-        if ask_kind == "clarify" || !has_git {
+        let lower_clean = cleaned.to_ascii_lowercase();
+        let skip_blind_guess = ask_kind == "clarify"
+            && has_git
+            && cleaned.split_whitespace().count() <= 4
+            && !cleaned.contains('/')
+            && !cleaned.contains('\\')
+            && !cleaned.contains('.')
+            && !cleaned.contains('?')
+            && !lower_clean.starts_with("switch")
+            && !lower_clean.starts_with("use ")
+            && !lower_clean.starts_with("show ")
+            && !lower_clean.starts_with("list ")
+            && !lower_clean.starts_with("open ")
+            && !lower_clean.starts_with("read ");
+        if (ask_kind == "clarify" || !has_git) && !skip_blind_guess {
             let model_label = self.active_model_label();
             let next_turn = self.turn_count + 1;
             let mut trans_indicator = LiveActivityIndicator::start(
