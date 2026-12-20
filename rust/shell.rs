@@ -17873,6 +17873,9 @@ impl ShellSession {
                 .await;
             trans_indicator.stop_spinner();
             drop(trans_indicator);
+            if let Some(tok) = current_active_turn_token() {
+                tok.check()?;
+            }
             if let Some(translated) = translated_opt {
                 match translated {
                     NaturalLanguageTranslation::ShellCommand { command, .. } => {
@@ -18379,6 +18382,9 @@ impl ShellSession {
     }
 
     async fn execute_local_ask_delivery_in_root(&mut self, root: &Path) -> Result<String, Error> {
+        if let Some(tok) = current_active_turn_token() {
+            tok.check()?;
+        }
         if matches!(self.permission_mode.as_str(), "ask" | "prompt") {
             let root = self.resolve_target_repo_root(self.last_ask_text.as_deref().unwrap_or(""));
             let desc = if !root.join(".git").exists() {
