@@ -1647,6 +1647,13 @@ pub fn clarification_popup_items(clar: &PendingClarification) -> Vec<PopupItem> 
         .iter()
         .enumerate()
         .map(|(idx, opt)| {
+            let label = if opt.recommended {
+                format!("{}. ★ Rec", idx + 1)
+            } else if idx + 1 == clar.options.len() {
+                format!("{}. Other", idx + 1)
+            } else {
+                format!("{}. Opt {}", idx + 1, idx + 1)
+            };
             let rec = if opt.recommended {
                 " (Recommended)"
             } else {
@@ -1654,8 +1661,8 @@ pub fn clarification_popup_items(clar: &PendingClarification) -> Vec<PopupItem> 
             };
             PopupItem {
                 insert: format!("{}", idx + 1),
-                label: format!("{}. {}{rec}", idx + 1, opt.label),
-                description: opt.description.clone(),
+                label,
+                description: format!("{}{rec}", opt.label),
                 has_subcommands: false,
             }
         })
@@ -28191,6 +28198,7 @@ pub async fn start_repl(
                             && editor.text().is_empty()
                             && prev_popup_rows == 0
                             && session.pending_secret.is_none()
+                            && session.pending_clarification.is_none()
                         {
                             let now = std::time::Instant::now();
                             if last_empty_esc
@@ -28578,10 +28586,15 @@ pub async fn start_repl(
                                     .and_then(|()| stdout.flush());
                             }
                             EditorStep::Submit(mut line) => {
+                                let cmd_key = line.strip_prefix('/').unwrap_or("");
+                                let is_exact_cmd = commands()
+                                    .iter()
+                                    .any(|c| c.name == cmd_key || c.aliases.contains(&cmd_key));
                                 if !cur_popup.is_empty()
                                     && line.starts_with('/')
                                     && !line.contains(' ')
                                     && line != "/"
+                                    && !is_exact_cmd
                                     && !cur_popup.iter().any(|p| p.insert == line)
                                 {
                                     line = cur_popup[popup_sel.min(cur_popup.len() - 1)]
