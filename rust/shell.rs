@@ -19069,10 +19069,15 @@ impl ShellSession {
         }
 
         let api_key_env = self.api_key_env();
+        let already_clarified =
+            cleaned.contains("## Clarification") && cleaned.contains("## Allowed Files");
+        if already_clarified && ask_kind == "clarify" {
+            ask_kind = "slice".to_owned();
+        }
         let force_clarify = self.clarify_mode == "always"
-            && !cleaned.contains("## Clarification")
+            && !already_clarified
             && !cleaned.contains("## Allowed Files");
-        if ask_kind == "clarify" || force_clarify {
+        if (ask_kind == "clarify" && !already_clarified) || force_clarify {
             let cp = crate::ask::save_clarification(
                 &cleaned,
                 &crate::ask::ClarificationOptions {
