@@ -18345,7 +18345,7 @@ impl ShellSession {
 
     async fn execute_local_ask_delivery(&mut self) -> Result<String, Error> {
         let root = self.resolve_target_repo_root("");
-        self.execute_local_ask_delivery_in_root(&root).await
+        Box::pin(self.execute_local_ask_delivery_in_root(&root)).await
     }
 
     async fn execute_local_ask_delivery_in_root(&mut self, root: &Path) -> Result<String, Error> {
@@ -18424,13 +18424,14 @@ impl ShellSession {
             self.active_model_label(),
             self.session_started_at,
             self.turn_count + 1,
-            "running planner -> coder -> reviewer",
+            "preparing worktree",
         );
         delivery_indicator.log_event(
             Verbosity::Normal,
             "Delivery",
             &format!("Running local multi-seat delivery in {}", root.display()),
         );
+        warm_windows_unc_git_index(root);
         let mut observer = ShellLiveObserver::new(
             &mut self.display,
             &mut self.last_measured_seat,
@@ -18445,7 +18446,11 @@ impl ShellSession {
             self.last_issue,
         )
         .with_verbosity(self.verbosity)
-        .with_activity_state(std::sync::Arc::clone(&delivery_indicator.state));
+        .with_activity_state(std::sync::Arc::clone(&delivery_indicator.state))
+        .with_activity_clock(
+            std::sync::Arc::clone(&delivery_indicator.last_event_at),
+            delivery_indicator.turn_started,
+        );
         let admission = crate::llm::admission::Admission::default();
         let mut driver = crate::delivery::Driver {
             transport: &mut transport,
@@ -18456,8 +18461,36 @@ impl ShellSession {
         let mut ownership = crate::delivery::Ownership::default();
         let del_cancel = ActiveTurnCancelGuard::register();
         let token = del_cancel.token.clone();
-        let result = driver
-            .run_local_with_steering(
+        let mut result = Box::pin(driver.run_local_with_steering(
+            crate::delivery::Options {
+                cwd: root,
+                installation: &self.installation,
+                loaded: &loaded,
+                input: crate::delivery::Input::AskFile(ask_file.clone()),
+                host: host.clone(),
+                approval: approval.clone(),
+                start: start.clone(),
+                fetch: crate::start::FetchPolicy::Deny,
+                skip_review: false,
+            },
+            Some(std::sync::Arc::clone(&self.steering_inbox)),
+            token.clone(),
+            &mut ownership,
+        ))
+        .await;
+        if let Err(ref err) = result
+            && err.code == Some("ROSTER_STALE_SOURCE")
+            && ownership.root().is_none()
+        {
+            cleanup_stale_prep_worktree_from_error(root, &err.message);
+            warm_windows_unc_git_index(root);
+            delivery_indicator.log_event(
+                Verbosity::Normal,
+                "Recovery",
+                "Git index refreshed during worktree preparation — retrying cleanly...",
+            );
+            ownership = crate::delivery::Ownership::default();
+            result = Box::pin(driver.run_local_with_steering(
                 crate::delivery::Options {
                     cwd: root,
                     installation: &self.installation,
@@ -18472,8 +18505,9 @@ impl ShellSession {
                 Some(std::sync::Arc::clone(&self.steering_inbox)),
                 token,
                 &mut ownership,
-            )
+            ))
             .await;
+        }
         delivery_indicator.stop_spinner();
         match result {
             Ok(outcome) => {
@@ -18677,6 +18711,118 @@ impl ShellSession {
             }
         }
     }
+}
+
+fn warm_windows_unc_git_index(root: &Path) {
+    let root_str = root.to_string_lossy();
+    if !(cfg!(windows)
+        && (root_str.starts_with(r"\\")
+            || root_str.starts_with("//")
+            || root_str.to_ascii_lowercase().contains("wsl.localhost")))
+    {
+        return;
+    }
+    if !root.join(".git").exists() {
+        return;
+    }
+    let git_exe = std::env::var_os("ROSTER_GIT")
+        .or_else(|| std::env::var_os("ROSTER_TEST_GIT"))
+        .map_or_else(|| PathBuf::from("git"), PathBuf::from);
+    let _ = StdCommand::new(git_exe)
+        .current_dir(root)
+        .args([
+            "-c",
+            "safe.directory=*",
+            "-c",
+            "core.filemode=false",
+            "update-index",
+            "--refresh",
+            "--quiet",
+        ])
+        .output();
+}
+
+fn cleanup_stale_prep_worktree_from_error(root: &Path, err_msg: &str) {
+    let Some(loc) = err_msg
+        .split("local worktree location:")
+        .nth(1)
+        .map(|s| s.lines().next().unwrap_or("").trim())
+        .filter(|s| !s.is_empty())
+    else {
+        return;
+    };
+    let wt_path = PathBuf::from(loc);
+    let Some(wt_name) = wt_path.file_name().and_then(|n| n.to_str()) else {
+        return;
+    };
+    if !wt_name.starts_with("local-")
+        || wt_path.join("TASK.md").exists()
+        || wt_path.join("RESULT.md").exists()
+    {
+        return;
+    }
+    let git_exe = std::env::var_os("ROSTER_GIT")
+        .or_else(|| std::env::var_os("ROSTER_TEST_GIT"))
+        .map_or_else(|| PathBuf::from("git"), PathBuf::from);
+    let root_s = root.display().to_string();
+    let wt_s = wt_path.display().to_string();
+    let _ = StdCommand::new(&git_exe)
+        .args([
+            "-c",
+            "safe.directory=*",
+            "-c",
+            "core.filemode=false",
+            "-C",
+            &root_s,
+            "worktree",
+            "unlock",
+            &wt_s,
+        ])
+        .output();
+    let _ = StdCommand::new(&git_exe)
+        .args([
+            "-c",
+            "safe.directory=*",
+            "-c",
+            "core.filemode=false",
+            "-C",
+            &root_s,
+            "worktree",
+            "remove",
+            "--force",
+            &wt_s,
+        ])
+        .output();
+    let _ = StdCommand::new(&git_exe)
+        .args([
+            "-c",
+            "safe.directory=*",
+            "-c",
+            "core.filemode=false",
+            "-C",
+            &root_s,
+            "branch",
+            "-D",
+            &format!("agents/{wt_name}"),
+        ])
+        .output();
+    let _ = StdCommand::new(&git_exe)
+        .args([
+            "-c",
+            "safe.directory=*",
+            "-c",
+            "core.filemode=false",
+            "-C",
+            &root_s,
+            "worktree",
+            "prune",
+        ])
+        .output();
+    let claim_file = root
+        .join(".git")
+        .join("roster-local")
+        .join(format!("{wt_name}.json"));
+    let _ = fs::remove_file(claim_file);
 }
 
 fn ensure_delivery_tool_env(env: &Value) -> Value {
@@ -20318,6 +20464,9 @@ struct ShellLiveObserver<'a> {
     last_rows: usize,
     stream_acc: String,
     activity_state: Option<std::sync::Arc<std::sync::Mutex<String>>>,
+    activity_last_event: Option<std::sync::Arc<std::sync::Mutex<std::time::Instant>>>,
+    activity_started: std::time::Instant,
+    stream_chunks: usize,
 }
 
 impl<'a> ShellLiveObserver<'a> {
@@ -20357,6 +20506,9 @@ impl<'a> ShellLiveObserver<'a> {
             last_rows: 0,
             stream_acc: String::new(),
             activity_state: None,
+            activity_last_event: None,
+            activity_started: std::time::Instant::now(),
+            stream_chunks: 0,
         }
     }
 
@@ -20365,12 +20517,89 @@ impl<'a> ShellLiveObserver<'a> {
         self
     }
 
+    fn with_activity_clock(
+        mut self,
+        last_event: std::sync::Arc<std::sync::Mutex<std::time::Instant>>,
+        started: std::time::Instant,
+    ) -> Self {
+        self.activity_last_event = Some(last_event);
+        self.activity_started = started;
+        self
+    }
+
+    fn touch_activity(&self) {
+        if let Some(ref clk) = self.activity_last_event {
+            match clk.lock() {
+                Ok(mut g) => *g = std::time::Instant::now(),
+                Err(p) => *p.into_inner() = std::time::Instant::now(),
+            }
+        }
+    }
+
     fn set_activity(&self, label: &str) {
+        self.touch_activity();
         if let Some(ref st) = self.activity_state {
             match st.lock() {
                 Ok(mut g) => *g = label.to_owned(),
                 Err(p) => *p.into_inner() = label.to_owned(),
             }
+        }
+    }
+
+    fn emit_dock_progress(&self, tag: &str, detail: &str) {
+        if self.activity_state.is_none() || self.verbosity < Verbosity::Normal {
+            return;
+        }
+        let elapsed = format_elapsed_compact(self.activity_started.elapsed().as_secs_f64());
+        let (cols, rows) = terminal_dimensions();
+        let safe_tag = sanitize_single_line_for_dock(tag);
+        let safe_detail = sanitize_single_line_for_dock(detail);
+        let clean: String = safe_detail.chars().take(240).collect();
+        let _guard = stdout_draw_lock().lock();
+        let mut dock_opt = match active_dock_state().lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if let Some(ref mut dock) = *dock_opt {
+            let max_scroll_row = rows.saturating_sub(4 + dock.prev_tray_rows).max(1);
+            let max_vis = cols.saturating_sub(2).max(20);
+            #[cfg(not(unix))]
+            {
+                let plain_entry = truncate_display_width(
+                    &format!("  ● [{elapsed}] {safe_tag}: {clean}"),
+                    max_vis,
+                );
+                push_dock_activity_line(dock, plain_entry);
+            }
+            let detail_budget = max_vis
+                .saturating_sub(elapsed.len() + display_str_width(&safe_tag) + 9)
+                .max(8);
+            let clipped_detail = truncate_display_width(&clean, detail_budget);
+            let styled_body = if self.color {
+                format!(
+                    "  \x1b[36m●\x1b[0m \x1b[2m[{elapsed}]\x1b[0m \x1b[1m{safe_tag}:\x1b[0m {clipped_detail}"
+                )
+            } else {
+                format!("  * [{elapsed}] {safe_tag}: {clipped_detail}")
+            };
+            let log_row = dock.output_row.clamp(1, max_scroll_row);
+            let seq = format!("\x1b[?25l\x1b[{log_row};1H\x1b[2K{styled_body}\r\n");
+            let mut out = std::io::stdout();
+            let _ = out.write_all(seq.as_bytes()).and_then(|()| out.flush());
+            if dock.output_row < max_scroll_row {
+                dock.output_row += 1;
+            }
+            paint_pinned_thinking_dock_locked(dock, None);
+        } else {
+            let line = if self.color {
+                format!(
+                    "\r\x1b[2K  \x1b[36m●\x1b[0m \x1b[2m[{elapsed}]\x1b[0m \x1b[1m{safe_tag}:\x1b[0m {clean}\n"
+                )
+            } else {
+                format!("\r  * [{elapsed}] {safe_tag}: {clean}\n")
+            };
+            let mut out = std::io::stdout();
+            let _ = out.write_all(line.as_bytes()).and_then(|()| out.flush());
         }
     }
 
@@ -20471,21 +20700,47 @@ impl crate::llm::control::Observer for ShellLiveObserver<'_> {
             .and_then(Value::as_string)
             .and_then(|t| t.to_utf8().ok())
             .unwrap_or_default();
+        self.touch_activity();
         match kind.as_str() {
             "seat-start" => {
                 let seat = clean_display(event.get("seat"), "");
-                let state = match seat.as_str() {
-                    "planner" => "planning",
-                    "coder" => "drafting",
-                    "reviewer" => "reviewing",
-                    _ => "planning",
+                self.stream_chunks = 0;
+                let (state, tag, detail) = match seat.as_str() {
+                    "planner" => (
+                        "planning",
+                        "Planner",
+                        "drafting plan, RECIPE.yml & TASK.md...",
+                    ),
+                    "coder" => ("coding", "Coder", "implementing task & running checks..."),
+                    "reviewer" => (
+                        "reviewing",
+                        "Reviewer",
+                        "verifying diff & acceptance checks...",
+                    ),
+                    _ => ("planning", "Agent", "starting seat..."),
                 };
                 self.set_activity(&format!("{seat} · {state}"));
+                self.emit_dock_progress(tag, detail);
                 let _ = domain::put(self.display, "state", Value::string(state));
                 let _ = domain::put(self.display, "startedAt", Value::Number(now_ms));
                 let _ = domain::put(self.display, "contextUsed", Value::Null);
                 let _ = domain::put(self.display, "outputTokens", Value::Null);
                 let _ = domain::put(self.display, "toolCount", Value::Number(0.0));
+            }
+            "delta" | "token" | "reasoning" => {
+                self.stream_chunks = self.stream_chunks.saturating_add(1);
+                if self.stream_chunks == 1 || self.stream_chunks % 40 == 0 {
+                    let seat = clean_display(event.get("seat"), "");
+                    let cur_seat = if seat.is_empty() {
+                        clean_display(self.display.get("state"), "agent")
+                    } else {
+                        seat
+                    };
+                    self.set_activity(&format!(
+                        "{cur_seat} · streaming ({} chunks)",
+                        self.stream_chunks
+                    ));
+                }
             }
             "seat" => {
                 let seat = clean_display(event.get("seat"), "");
@@ -20512,17 +20767,13 @@ impl crate::llm::control::Observer for ShellLiveObserver<'_> {
                     format!("{tool_name}({target})")
                 };
                 self.set_activity(&format!("{seat} · calling {tool_label}"));
-                if self.activity_state.is_some() && self.verbosity >= Verbosity::Normal {
-                    let mut out = std::io::stdout();
-                    let line = if self.color {
-                        format!(
-                            "\r\x1b[2K  \x1b[36m●\x1b[0m \x1b[1m{seat}\x1b[0m tool #{count}: {tool_label}\n"
-                        )
-                    } else {
-                        format!("\r  * {seat} tool #{count}: {tool_label}\n")
-                    };
-                    let _ = out.write_all(line.as_bytes()).and_then(|()| out.flush());
-                }
+                let tag = match seat.as_str() {
+                    "planner" => "Planner",
+                    "coder" => "Coder",
+                    "reviewer" => "Reviewer",
+                    _ => "Tool",
+                };
+                self.emit_dock_progress(tag, &format!("tool #{count}: {tool_label}"));
                 if tool_name == "run_test" {
                     self.set_activity(&format!("{seat} · verifying tests"));
                     let _ = domain::put(self.display, "state", Value::string("testing"));
@@ -20572,14 +20823,35 @@ impl crate::llm::control::Observer for ShellLiveObserver<'_> {
                 }
             }
             "seat-end" => {
-                if let Some(inp) = domain::safe_integer(event.get("input")) {
+                let seat = clean_display(event.get("seat"), "");
+                let inp_opt = domain::safe_integer(event.get("input"));
+                let out_opt = domain::safe_integer(event.get("output"));
+                if let Some(inp) = inp_opt {
                     let _ = domain::put(self.display, "contextUsed", Value::Number(inp as f64));
                 }
-                if let Some(out) = domain::safe_integer(event.get("output")) {
+                if let Some(out) = out_opt {
                     let _ = domain::put(self.display, "outputTokens", Value::Number(out as f64));
                 }
+                let tag = match seat.as_str() {
+                    "planner" => "Planner",
+                    "coder" => "Coder",
+                    "reviewer" => "Reviewer",
+                    _ => "Seat",
+                };
+                let tok_note = match (inp_opt, out_opt) {
+                    (Some(i), Some(o)) if i > 0 || o > 0 => format!(
+                        " ({} in / {} out)",
+                        format_context_compact(i),
+                        format_context_compact(o)
+                    ),
+                    _ => String::new(),
+                };
                 let verdict = clean_display(event.get("verdict"), "");
                 if !verdict.is_empty() {
+                    self.emit_dock_progress(
+                        tag,
+                        &format!("finished — verdict: {verdict}{tok_note}"),
+                    );
                     let _ = domain::put(
                         self.display,
                         "state",
@@ -20590,6 +20862,8 @@ impl crate::llm::control::Observer for ShellLiveObserver<'_> {
                         }),
                     );
                     let _ = domain::put(self.display, "review", Value::string(&verdict));
+                } else if !seat.is_empty() {
+                    self.emit_dock_progress(tag, &format!("completed{tok_note}"));
                 }
             }
             "seat-error" => {

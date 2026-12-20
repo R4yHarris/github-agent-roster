@@ -77,6 +77,7 @@ impl Host {
     ) -> Command {
         let mut all = vec![
             "--no-pager".to_owned(),
+            "--no-optional-locks".to_owned(),
             "-c".to_owned(),
             "core.fsmonitor=false".to_owned(),
             "-c".to_owned(),

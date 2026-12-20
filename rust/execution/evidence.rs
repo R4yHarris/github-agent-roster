@@ -249,7 +249,7 @@ pub fn capture(
         .flatten()
         .any(|entry| {
             let s = entry.file_name().to_string_lossy().into_owned();
-            s.ends_with(".sln") || s.ends_with(".csproj")
+            s.ends_with(".sln") || s.ends_with(".slnx") || s.ends_with(".csproj")
         })
         || fs::read_dir(root.join("src"))
             .ok()
