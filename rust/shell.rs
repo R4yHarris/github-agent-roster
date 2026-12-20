@@ -20727,20 +20727,44 @@ impl crate::llm::control::Observer for ShellLiveObserver<'_> {
                 let _ = domain::put(self.display, "outputTokens", Value::Null);
                 let _ = domain::put(self.display, "toolCount", Value::Number(0.0));
             }
-            "delta" | "token" | "reasoning" => {
+            "stream" | "delta" | "token" | "reasoning" => {
                 self.stream_chunks = self.stream_chunks.saturating_add(1);
                 if self.stream_chunks == 1 || self.stream_chunks % 40 == 0 {
                     let seat = clean_display(event.get("seat"), "");
                     let cur_seat = if seat.is_empty() {
-                        clean_display(self.display.get("state"), "agent")
+                        clean_display(self.display.get("state"), "planner")
                     } else {
                         seat
                     };
+                    if self.stream_chunks == 1 {
+                        self.emit_dock_progress(
+                            "Stream",
+                            &format!("{cur_seat} receiving response stream..."),
+                        );
+                    }
                     self.set_activity(&format!(
                         "{cur_seat} · streaming ({} chunks)",
                         self.stream_chunks
                     ));
                 }
+            }
+            "wrote" => {
+                let path = clean_display(event.get("path"), "");
+                if !path.is_empty() {
+                    self.emit_dock_progress("Coder", &format!("wrote {path}"));
+                }
+            }
+            "plan-critic" => {
+                let defects = domain::safe_integer(event.get("defects")).unwrap_or(0);
+                let revised = event.get("revised").is_some_and(domain::truthy);
+                self.emit_dock_progress(
+                    "Planner",
+                    &format!("plan critic checked (defects={defects}, revised={revised})"),
+                );
+            }
+            "timeout-retry" | "rescope" | "perspective-escalation" | "review-repair" => {
+                let attempt = domain::safe_integer(event.get("attempt")).unwrap_or(1);
+                self.emit_dock_progress("Recovery", &format!("{kind} (attempt #{attempt})"));
             }
             "seat" => {
                 let seat = clean_display(event.get("seat"), "");
@@ -20782,8 +20806,16 @@ impl crate::llm::control::Observer for ShellLiveObserver<'_> {
             }
             "http" => {
                 if clean_display(event.get("phase"), "") == "start" {
-                    let seat = clean_display(event.get("seat"), "agent");
+                    let seat = clean_display(event.get("seat"), "planner");
+                    self.stream_chunks = 0;
                     self.set_activity(&format!("{seat} · thinking"));
+                    let tag = match seat.as_str() {
+                        "planner" => "Planner",
+                        "coder" => "Coder",
+                        "reviewer" => "Reviewer",
+                        _ => "Agent",
+                    };
+                    self.emit_dock_progress(tag, "waiting for LLM response...");
                     if let Some(th) = event.get("thinking").cloned() {
                         let _ = domain::put(self.display, "thinking", th);
                     }
