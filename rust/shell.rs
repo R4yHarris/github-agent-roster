@@ -1369,7 +1369,13 @@ pub type BackgroundAgentRegistry = std::sync::Arc<std::sync::Mutex<Vec<Backgroun
 pub fn classify_error_category(err: &Error) -> &'static str {
     let msg = err.message.to_ascii_lowercase();
     let name = err.name.to_ascii_lowercase();
-    if msg.contains("401")
+    if err.code == Some("ROSTER_CANCELLED")
+        || name.contains("cancel")
+        || msg.contains("cancelled")
+        || msg.contains("canceled")
+    {
+        "Cancelled"
+    } else if msg.contains("401")
         || msg.contains("403")
         || msg.contains("unauthorized")
         || msg.contains("api key")
@@ -1385,8 +1391,6 @@ pub fn classify_error_category(err: &Error) -> &'static str {
         || msg.contains("worktree")
     {
         "Git"
-    } else if name.contains("cancel") || msg.contains("cancelled") || msg.contains("canceled") {
-        "Cancelled"
     } else if msg.contains("timeout") || msg.contains("timed out") {
         "Timeout"
     } else if msg.contains("connection refused")
@@ -1546,6 +1550,34 @@ pub fn format_failure_panel(err: &Error, prompt: Option<&str>, color: bool) -> S
     let code_tag = err.code.map(|c| format!(" [{c}]")).unwrap_or_default();
     let mut out = String::new();
     out.push('\n');
+    if tax == "Cancelled" {
+        out.push_str(&ansi_paint(
+            &format!("⊘ CANCELLED · Stopped by Operator{code_tag}"),
+            "warn",
+            color,
+        ));
+        out.push('\n');
+        let first_line = err
+            .message
+            .trim()
+            .lines()
+            .next()
+            .unwrap_or("Run cancelled.");
+        out.push_str(&format!("  Status: {first_line}\n"));
+        if let Some(wt_line) = err
+            .message
+            .lines()
+            .find(|l| l.trim_start().starts_with("Worktree:"))
+        {
+            out.push_str(&format!("  {}\n", wt_line.trim()));
+        }
+        if let Some(p) = prompt.filter(|s| !s.trim().is_empty()) {
+            let preview: String = p.trim().chars().take(120).collect();
+            out.push_str(&format!("  Ask:    {preview}\n"));
+        }
+        out.push_str("  Next: /retry (re-run) · /q (inspect queued Asks)\n");
+        return out;
+    }
     out.push_str(&ansi_paint(
         &format!("✗ FAILED [{tax}] · {category} ({}{code_tag})", err.name),
         "red",
@@ -3877,7 +3909,9 @@ fn run_banner_git(cwd: &Path, args: &[&str]) -> Result<String, Error> {
         .or_else(|| std::env::var_os("ROSTER_TEST_GIT"))
         .map_or_else(|| PathBuf::from("git"), PathBuf::from);
     let mut cmd = StdCommand::new(git_exe);
-    cmd.current_dir(cwd).env_clear();
+    cmd.current_dir(cwd)
+        .stdin(std::process::Stdio::null())
+        .env_clear();
     let cwd_str = cwd.to_string_lossy();
     if cfg!(windows)
         && (cwd_str.starts_with(r"\\")
@@ -18730,6 +18764,7 @@ fn warm_windows_unc_git_index(root: &Path) {
         .map_or_else(|| PathBuf::from("git"), PathBuf::from);
     let _ = StdCommand::new(git_exe)
         .current_dir(root)
+        .stdin(std::process::Stdio::null())
         .args([
             "-c",
             "safe.directory=*",
@@ -26790,6 +26825,16 @@ impl WindowsPersistentStdin {
                 };
                 let in_handle = in_g.leak();
                 loop {
+                    if let Ok(cur_mode) = in_handle.GetConsoleMode() {
+                        let desired = (cur_mode
+                            & !(co::CONSOLE::ENABLE_LINE_INPUT
+                                | co::CONSOLE::ENABLE_ECHO_INPUT
+                                | co::CONSOLE::ENABLE_PROCESSED_INPUT))
+                            | co::CONSOLE::ENABLE_VIRTUAL_TERMINAL_INPUT;
+                        if cur_mode != desired {
+                            let _ = in_handle.SetConsoleMode(desired);
+                        }
+                    }
                     let mut wbuf = w::WString::new_alloc_buf(64);
                     match in_handle.ReadConsole(&mut wbuf, None) {
                         Ok(0) => {
@@ -26952,6 +26997,58 @@ impl LiveRunInputGuard {
                 };
                 match recv {
                     Ok(Some(bytes)) => {
+                        if bytes.contains(&0x03) {
+                            let draft = editor.text();
+                            if !draft.is_empty() {
+                                let cur = editor.cursor();
+                                match carried_midrun_draft().lock() {
+                                    Ok(mut g) => *g = (draft, cur),
+                                    Err(p) => *p.into_inner() = (draft, cur),
+                                }
+                                editor.set_text("");
+                            }
+                            let _ = match active_turn_cancel().lock() {
+                                Ok(g) => g
+                                    .as_ref()
+                                    .map(|src| src.cancel(crate::cancel::Reason::Cancelled)),
+                                Err(p) => p
+                                    .into_inner()
+                                    .as_ref()
+                                    .map(|src| src.cancel(crate::cancel::Reason::Cancelled)),
+                            };
+                            let _guard = stdout_draw_lock().lock();
+                            let mut dock_opt = match active_dock_state().lock() {
+                                Ok(g) => g,
+                                Err(p) => p.into_inner(),
+                            };
+                            if let Some(ref mut dock) = *dock_opt {
+                                dock.typed.clear();
+                                dock.cursor_idx = 0;
+                                dock.last_footer = ansi_paint(
+                                    "⊘ Cancelling active run (Ctrl+C)...",
+                                    "warn",
+                                    dock.color,
+                                );
+                                let note = "  ⊘ Cancelling active run (Ctrl+C)...".to_owned();
+                                push_dock_activity_line(dock, note.clone());
+                                let (_, rows) = terminal_dimensions();
+                                let max_r = rows.saturating_sub(4 + dock.prev_tray_rows).max(1);
+                                let log_r = dock.output_row.clamp(1, max_r);
+                                let styled = ansi_paint(&note, "warn", dock.color);
+                                let mut out = std::io::stdout();
+                                let _ = out
+                                    .write_all(
+                                        format!("\x1b[?25l\x1b[{log_r};1H\x1b[2K{styled}\r\n")
+                                            .as_bytes(),
+                                    )
+                                    .and_then(|()| out.flush());
+                                if dock.output_row < max_r {
+                                    dock.output_row += 1;
+                                }
+                                paint_pinned_thinking_dock_locked(dock, None);
+                            }
+                            continue;
+                        }
                         if (bytes == b"\t" || bytes == b"\x11") && !editor.text().trim().is_empty()
                         {
                             let submitted = editor.text();
@@ -28227,7 +28324,17 @@ pub async fn start_repl(
         };
         let turn_wall_started = std::time::Instant::now();
         let _repl_turn_cancel = ActiveTurnCancelGuard::register();
-        let dispatch_result = session.dispatch_line(&trimmed_line).await;
+        let turn_cancel_tok = _repl_turn_cancel.token.clone();
+        let dispatch_result = tokio::select! {
+            res = session.dispatch_line(&trimmed_line) => res,
+            _ = async {
+                let _ = turn_cancel_tok.cancelled().await;
+                tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+            } => Err(
+                Error::new("Cancelled", "Run cancelled by operator (Ctrl+C).")
+                    .coded("ROSTER_CANCELLED"),
+            ),
+        };
         drop(_repl_turn_cancel);
         drop(_exec_guard);
         let turn_wall_secs = turn_wall_started.elapsed().as_secs_f64();
@@ -28507,7 +28614,17 @@ pub async fn start_repl(
             };
             let q_started = std::time::Instant::now();
             let _q_turn_cancel = ActiveTurnCancelGuard::register();
-            let q_res = session.dispatch_line(&next_ask).await;
+            let q_cancel_tok = _q_turn_cancel.token.clone();
+            let q_res = tokio::select! {
+                res = session.dispatch_line(&next_ask) => res,
+                _ = async {
+                    let _ = q_cancel_tok.cancelled().await;
+                    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+                } => Err(
+                    Error::new("Cancelled", "Queued Ask cancelled by operator (Ctrl+C).")
+                        .coded("ROSTER_CANCELLED"),
+                ),
+            };
             drop(_q_turn_cancel);
             drop(_q_guard);
             let q_secs = q_started.elapsed().as_secs_f64();
@@ -31060,6 +31177,15 @@ mod tests {
 
         let auth_err = Error::new("Error", "HTTP 401 unauthorized API key");
         assert_eq!(classify_error_category(&auth_err), "Auth");
+        let cancel_wt_err = Error::new(
+            "Error",
+            "Run cancelled.\nWorktree: \\\\wsl.localhost\\Ubuntu\\repo\\.worktrees\\local-123",
+        )
+        .coded("ROSTER_CANCELLED");
+        assert_eq!(classify_error_category(&cancel_wt_err), "Cancelled");
+        let cancel_panel = format_failure_panel(&cancel_wt_err, Some("init repo"), false);
+        assert!(cancel_panel.contains("⊘ CANCELLED · Stopped by Operator"));
+        assert!(!cancel_panel.contains("✗ FAILED [Git]"));
         session.record_incident(&auth_err, "turn", "/tools");
         let inc_list = session.dispatch_line("/incidents").await?;
         assert!(
