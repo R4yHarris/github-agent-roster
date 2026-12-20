@@ -1402,6 +1402,7 @@ pub struct PendingClarification {
     pub answers: Vec<ClarificationAnswer>,
     pub selected: usize,
     pub in_review: bool,
+    pub awaiting_custom: bool,
     pub started_at: std::time::Instant,
 }
 
@@ -1749,6 +1750,7 @@ pub fn build_clarification_wizard(
         answers: Vec::new(),
         selected: 0,
         in_review: false,
+        awaiting_custom: false,
         started_at: std::time::Instant::now(),
     }
 }
@@ -1825,6 +1827,7 @@ pub fn build_agent_ask_user_clarification(
         answers: Vec::new(),
         selected: 0,
         in_review: false,
+        awaiting_custom: false,
         started_at: std::time::Instant::now(),
     }
 }
@@ -1957,6 +1960,21 @@ pub fn render_clarification_wizard(clar: &PendingClarification, color: bool) -> 
     let Some(q) = clar.current_question() else {
         return out;
     };
+    if clar.awaiting_custom {
+        out.push_str(&ansi_paint(
+            &format!(
+                "? Custom Answer ({step}/{total}) — Original ask preserved (no need to re-type)"
+            ),
+            "warn",
+            color,
+        ));
+        out.push('\n');
+        out.push_str(&format!("  Question: {}\n", q.prompt));
+        out.push_str(
+            "  Type your custom instructions and press Enter · `back` to return to options · Esc/cancel to abort\n",
+        );
+        return out;
+    }
     let mode_tag = if q.multi_select {
         "multi-select"
     } else {
@@ -2020,6 +2038,9 @@ pub fn render_clarification_wizard(clar: &PendingClarification, color: bool) -> 
 }
 
 pub fn clarification_popup_items(clar: &PendingClarification) -> Vec<PopupItem> {
+    if clar.awaiting_custom {
+        return Vec::new();
+    }
     if clar.in_review {
         return vec![
             PopupItem {
@@ -2246,7 +2267,23 @@ pub fn advance_clarification(
     }
     let mut next = clar.clone();
     if next.in_review {
-        if trimmed.is_empty() || matches!(lower.as_str(), "y" | "yes" | "run" | "confirm" | "ok") {
+        if trimmed.is_empty() {
+            if next.selected == 2 {
+                return Ok(ClarificationStep::Cancelled);
+            }
+            if next.selected == 1 {
+                next.in_review = false;
+                next.current_index = next.questions.len().saturating_sub(1);
+                next.selected = 0;
+                return Ok(ClarificationStep::Advanced(next));
+            }
+            let (summary, structured_ask) = finalize_clarification_answers(&next);
+            return Ok(ClarificationStep::Completed {
+                summary,
+                structured_ask,
+            });
+        }
+        if matches!(lower.as_str(), "y" | "yes" | "run" | "confirm" | "ok") {
             let (summary, structured_ask) = finalize_clarification_answers(&next);
             return Ok(ClarificationStep::Completed {
                 summary,
@@ -2273,6 +2310,11 @@ pub fn advance_clarification(
         ));
     }
     if matches!(lower.as_str(), "back" | "b" | "/clarify back") {
+        if next.awaiting_custom {
+            next.awaiting_custom = false;
+            next.selected = 0;
+            return Ok(ClarificationStep::Advanced(next));
+        }
         if next.current_index > 0 {
             next.current_index -= 1;
             next.selected = 0;
@@ -2354,10 +2396,34 @@ pub fn advance_clarification(
         }
     }
 
+    if next.awaiting_custom {
+        if trimmed.is_empty() {
+            return Ok(ClarificationStep::Advanced(next));
+        }
+        next.awaiting_custom = false;
+        let ans = build_answer_for_indices(&q, &[other_idx], trimmed, "answered");
+        next.answers.retain(|a| a.question_id != q.id);
+        next.answers.push(ans);
+        if next.questions.len() == 1 {
+            let (summary, structured_ask) = finalize_clarification_answers(&next);
+            return Ok(ClarificationStep::Completed {
+                summary,
+                structured_ask,
+            });
+        }
+        if next.current_index + 1 < next.questions.len() {
+            next.current_index += 1;
+            next.selected = 0;
+            return Ok(ClarificationStep::Advanced(next));
+        }
+        next.in_review = true;
+        next.selected = 0;
+        return Ok(ClarificationStep::Advanced(next));
+    }
+
     if chosen_indices.len() == 1 && chosen_indices[0] == other_idx && extra_note.is_empty() {
-        return Err(Error::type_error(
-            "Type your custom clarification instructions directly (original ask is preserved), or press Enter for option 1.",
-        ));
+        next.awaiting_custom = true;
+        return Ok(ClarificationStep::Advanced(next));
     }
 
     let ans = build_answer_for_indices(&q, &chosen_indices, &extra_note, status);
@@ -26516,6 +26582,14 @@ fn subcommand_popup_items(cmd: &str, fleet_items: &[(String, String)]) -> Vec<Po
                 "mode",
                 "Set ambiguity policy: smart | always | never | status",
             ),
+            make(
+                "timeout",
+                "Set clarification timeout in seconds or 'off' (Hermes style)",
+            ),
+            make(
+                "history",
+                "Show session clarification decision audit ledger",
+            ),
             make("cancel", "Cancel pending clarification without executing"),
         ],
         "/bg" | "/spawn" => vec![
@@ -28999,19 +29073,31 @@ pub async fn start_repl(
                 let state_pill = if session.pending_permission.is_some() {
                     "⚠ APPROVAL NEEDED [y/a/n]".to_owned()
                 } else if let Some(ref clar) = session.pending_clarification {
+                    let cd = if session.clarify_timeout_secs > 0 {
+                        let rem = session
+                            .clarify_timeout_secs
+                            .saturating_sub(clar.started_at.elapsed().as_secs());
+                        format!(" · {rem}s left")
+                    } else {
+                        String::new()
+                    };
                     if clar.in_review {
-                        "? CONFIRM [Enter=run · 1-N edit · back · Esc]".to_owned()
+                        format!("? CONFIRM [Enter=run · 1-N edit · back · Esc]{cd}")
+                    } else if clar.awaiting_custom {
+                        let step = clar.current_index + 1;
+                        let total = clar.questions.len().max(1);
+                        format!("? CUSTOM {step}/{total} [type answer · Enter · back · Esc]{cd}")
                     } else {
                         let step = clar.current_index + 1;
                         let total = clar.questions.len().max(1);
                         let is_multi = clar.current_question().is_some_and(|q| q.multi_select);
                         if is_multi {
                             format!(
-                                "? CLARIFY {step}/{total} [Space toggle · Enter next · defaults · Esc]"
+                                "? CLARIFY {step}/{total} [Space toggle · Enter next · defaults · Esc]{cd}"
                             )
                         } else {
                             format!(
-                                "? CLARIFY {step}/{total} [↑/↓ · 1-4 · Tab note · defaults · Esc]"
+                                "? CLARIFY {step}/{total} [↑/↓ · 1-4 · Tab note · defaults · Esc]{cd}"
                             )
                         }
                     }
@@ -29147,6 +29233,8 @@ pub async fn start_repl(
             } else if let Some(ref clar) = session.pending_clarification {
                 if clar.in_review {
                     "Confirm [Enter/1-N/cancel]> "
+                } else if clar.awaiting_custom {
+                    "Other [custom answer]> "
                 } else if clar.current_question().is_some_and(|q| q.multi_select) {
                     "Clarify [Space/1,2/custom]> "
                 } else {
@@ -33211,7 +33299,7 @@ mod tests {
         assert!(matches!(t_off, ShellAction::Continue(ref s) if s.contains("disabled")));
         assert_eq!(session.clarify_timeout_secs, 0);
 
-        session.pending_clarification = Some(agent_clar);
+        session.pending_clarification = Some(agent_clar.clone());
         let _ = session.dispatch_line("cancel").await?;
         let hist = session.dispatch_line("/clarify history").await?;
         assert!(
@@ -33219,6 +33307,30 @@ mod tests {
         );
         let hist_clr = session.dispatch_line("/clarify history clear").await?;
         assert!(matches!(hist_clr, ShellAction::Continue(ref s) if s.contains("Cleared 1")));
+
+        let other_step = match advance_clarification(&agent_clar, "3")? {
+            ClarificationStep::Advanced(n) => n,
+            _ => return Err(Error::new("Error", "expected smooth Other input mode")),
+        };
+        assert!(other_step.awaiting_custom);
+        let other_done = match advance_clarification(&other_step, "Use sqlx with TLS")? {
+            ClarificationStep::Completed { structured_ask, .. } => structured_ask,
+            _ => return Err(Error::new("Error", "expected custom completion")),
+        };
+        assert!(other_done.contains("Use sqlx with TLS"));
+
+        let mut rev_cancel = build_clarification_wizard("migrate rust", &root, "cp-rev");
+        rev_cancel.in_review = true;
+        rev_cancel.selected = 2;
+        assert!(matches!(
+            advance_clarification(&rev_cancel, "")?,
+            ClarificationStep::Cancelled
+        ));
+        rev_cancel.selected = 1;
+        assert!(matches!(
+            advance_clarification(&rev_cancel, "")?,
+            ClarificationStep::Advanced(n) if !n.in_review
+        ));
 
         let _ = fs::remove_dir_all(&root);
         Ok(())
