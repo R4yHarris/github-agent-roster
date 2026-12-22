@@ -915,11 +915,47 @@ pub fn commands() -> &'static [CommandPage] {
         CommandPage {
             name: "permissions",
             group: "Settings",
-            usage: "/permissions [status|prompt|auto]",
-            description: "Inspect or change the session permission gate mode (also cycle via Shift+Tab).",
+            usage: "/permissions [status|prompt|auto|sandbox MODE|allow RULE|deny RULE|test ACT TGT|explain ACT TGT|dirs|reset]",
+            description: "Inspect or configure permission gate, sandbox mode, allow/deny rules (deny > ask > allow), and directory grants.",
             example: "/permissions status",
             flags: &[],
-            aliases: &[],
+            aliases: &["permission"],
+        },
+        CommandPage {
+            name: "drives",
+            group: "Workspace",
+            usage: "/drives [--toolchains]",
+            description: "Read-only cross-platform explorer of Windows Dev Drives (ReFS) & WSL2 distros, macOS /Volumes & Homebrew, Linux mounts, and host/WSL toolchains.",
+            example: "/drives",
+            flags: &["--toolchains"],
+            aliases: &["mounts", "env", "hardware"],
+        },
+        CommandPage {
+            name: "directory",
+            group: "Workspace",
+            usage: "/directory [list|add PATH [--read-only|--write] [--persistent]|remove PATH]",
+            description: "Grant or revoke explicit scoped access to external drives, WSL2 paths, macOS volumes, or Linux directories.",
+            example: "/directory add D:\\oss --write",
+            flags: &["--read-only", "--write", "--persistent"],
+            aliases: &["add-dir", "dirs"],
+        },
+        CommandPage {
+            name: "fs",
+            group: "Workspace",
+            usage: "/fs <ls PATH | copy SRC DST [--all] [--yes] | mkdir PATH [--yes] | move SRC DST [--yes]>",
+            description: "Permission-gated cross-drive, WSL2, macOS, and Linux file operations with immutable deny protection and approval cards.",
+            example: "/fs ls D:\\oss",
+            flags: &["--all", "--yes"],
+            aliases: &["copy-repo", "files"],
+        },
+        CommandPage {
+            name: "exec",
+            group: "Workspace",
+            usage: "/exec <COMMAND> [--yes]",
+            description: "Permission-gated cross-platform host or WSL command execution with risk tiering, rule matching, and immutable safety denies.",
+            example: "/exec wsl which cargo",
+            flags: &["--yes"],
+            aliases: &["host"],
         },
         CommandPage {
             name: "chat",
@@ -6141,9 +6177,61 @@ pub fn validate_schedule_interval(raw: &str) -> Option<String> {
 }
 
 #[derive(Debug, Clone)]
+pub struct GrantedDirectory {
+    pub path: PathBuf,
+    pub access: String,
+    pub scope: String,
+}
+
+#[derive(Debug, Clone)]
 pub struct PendingPermission {
     pub description: String,
     pub command: String,
+    pub action: String,
+    pub target_path: Option<PathBuf>,
+    pub risk: String,
+    pub proposed_rule: String,
+}
+
+impl PendingPermission {
+    pub fn simple(description: String, command: String) -> Self {
+        Self {
+            description,
+            command,
+            action: "cmd:shell".to_owned(),
+            target_path: None,
+            risk: "WORKSPACE-ACTION".to_owned(),
+            proposed_rule: String::new(),
+        }
+    }
+}
+
+pub fn format_permission_approval_card(
+    perm: &PendingPermission,
+    cwd: &Path,
+    color: bool,
+) -> String {
+    let header = ansi_paint(
+        &format!("⚠ PERMISSION REQUEST [{}]", perm.risk),
+        "warn",
+        color,
+    );
+    let target_line = perm
+        .target_path
+        .as_ref()
+        .map(|p| format!("  Target:   {}\n", p.display()))
+        .unwrap_or_default();
+    let rule_line = if perm.proposed_rule.is_empty() {
+        String::new()
+    } else {
+        format!("  Rule [a]: {}\n", perm.proposed_rule)
+    };
+    format!(
+        "\n{header}\n  Action:   {}\n  Command:  {}\n  Cwd:      {}\n{target_line}{rule_line}  Approve?  [y] once · [s] allow session · [a] always allow · [n] deny (optional note after n):\n",
+        perm.description,
+        perm.command,
+        cwd.display()
+    )
 }
 
 pub struct ShellSession {
@@ -6211,6 +6299,8 @@ pub struct ShellSession {
     pub session_title: Option<String>,
     pub allow_rules: Vec<String>,
     pub deny_rules: Vec<String>,
+    pub granted_dirs: Vec<GrantedDirectory>,
+    pub sandbox_mode: String,
     pub incidents: Vec<IncidentRecord>,
     pub fleet_routes: std::collections::BTreeMap<String, String>,
     pub fleet_failures: std::collections::BTreeMap<String, usize>,
@@ -6446,6 +6536,8 @@ impl ShellSession {
             session_title: None,
             allow_rules: Vec::new(),
             deny_rules: Vec::new(),
+            granted_dirs: Vec::new(),
+            sandbox_mode: "workspace-write".to_owned(),
             incidents: Vec::new(),
             fleet_routes: std::collections::BTreeMap::new(),
             fleet_failures: std::collections::BTreeMap::new(),
@@ -6470,6 +6562,22 @@ impl ShellSession {
     }
 
     fn resolve_target_repo_root(&self, text: &str) -> PathBuf {
+        let is_roster_install = |p: &Path| -> bool {
+            let norm = p
+                .display()
+                .to_string()
+                .to_ascii_lowercase()
+                .replace('\\', "/");
+            let inst_norm = self
+                .installation
+                .display()
+                .to_string()
+                .to_ascii_lowercase()
+                .replace('\\', "/");
+            norm == inst_norm
+                || norm.ends_with("/.roster/installation")
+                || norm.contains("/.roster/installation/")
+        };
         for att in self.attachments.iter().rev() {
             let start_dir = if att.path.is_dir() {
                 Some(att.path.as_path())
@@ -6477,41 +6585,57 @@ impl ShellSession {
                 att.path.parent()
             };
             if let Some(dir) = start_dir {
-                if let Some(git_anc) = dir.ancestors().find(|a| a.join(".git").exists()) {
+                if let Some(git_anc) = dir.ancestors().find(|a| a.join(".git").exists())
+                    && !is_roster_install(git_anc)
+                {
                     return git_anc.to_path_buf();
                 }
             }
         }
+        let cur_candidate = self.active_repo_root.as_deref().unwrap_or(&self.cwd);
         if !text.trim().is_empty() {
-            let cur_candidate = self.active_repo_root.as_deref().unwrap_or(&self.cwd);
             if let Some(cur_name) = cur_candidate.file_name().and_then(|n| n.to_str())
                 && cur_name.len() >= 3
                 && text
                     .to_ascii_lowercase()
                     .contains(&cur_name.to_ascii_lowercase())
-                && cur_candidate.join(".git").exists()
+                && cur_candidate.is_dir()
             {
                 return cur_candidate.to_path_buf();
             }
             if let Some(cloned) = self.ensure_repo_cloned_in_workspace(text) {
                 return cloned;
             }
+            let lower_text = text.to_ascii_lowercase();
             let repos = discover_repositories(&self.cwd, &self.environment);
             let matched = match_target_repositories(text, &repos, &self.cwd);
-            if let Some(git_repo) = matched
-                .iter()
-                .find(|r| Path::new(&r.path).join(".git").exists())
-            {
+            if let Some(git_repo) = matched.iter().find(|r| {
+                let p = Path::new(&r.path);
+                if is_roster_install(p) {
+                    return false;
+                }
+                let exact_name = p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.len() >= 4 && lower_text.contains(&n.to_ascii_lowercase()));
+                exact_name && p.join(".git").exists()
+            }) {
                 return PathBuf::from(&git_repo.path);
             }
         }
         if let Some(ref active) = self.active_repo_root
             && active.is_dir()
+            && !is_roster_install(active)
         {
             return active.clone();
         }
+        if cur_candidate.is_dir() && !is_roster_install(cur_candidate) {
+            return cur_candidate.to_path_buf();
+        }
         if let Some(ref ask_f) = self.last_ask_file {
-            if let Some(anc) = ask_f.ancestors().find(|a| a.join(".git").exists()) {
+            if let Some(anc) = ask_f.ancestors().find(|a| a.join(".git").exists())
+                && !is_roster_install(anc)
+            {
                 return anc.to_path_buf();
             }
         }
@@ -6918,19 +7042,77 @@ impl ShellSession {
                     ))),
                     other => Ok(other),
                 };
-            } else if matches!(ans.as_str(), "a" | "always" | "all" | "2") {
+            } else if matches!(ans.as_str(), "s" | "session" | "2") {
+                if let Some(ref tp) = perm.target_path {
+                    let grant_root = if tp.is_dir() {
+                        tp.clone()
+                    } else {
+                        tp.parent()
+                            .map(Path::to_path_buf)
+                            .unwrap_or_else(|| tp.clone())
+                    };
+                    self.grant_directory_access(grant_root, "read-write", "session");
+                }
+                if !perm.proposed_rule.is_empty() && !self.allow_rules.contains(&perm.proposed_rule)
+                {
+                    self.allow_rules.push(perm.proposed_rule.clone());
+                }
+                let prev_mode = self.permission_mode.clone();
                 self.permission_mode = "auto".to_owned();
-                let act = Box::pin(self.dispatch_line(&perm.command)).await?;
+                let res = Box::pin(self.dispatch_line(&perm.command)).await;
+                self.permission_mode = prev_mode;
+                let act = res?;
                 return match act {
                     ShellAction::Continue(out) => Ok(ShellAction::Continue(format!(
-                        "Permission approved (session set to auto-approve): {}\n{out}",
+                        "Permission approved (session grant) for: {}\n{out}",
+                        perm.description
+                    ))),
+                    other => Ok(other),
+                };
+            } else if matches!(ans.as_str(), "a" | "always" | "all" | "3") {
+                if let Some(ref tp) = perm.target_path {
+                    let grant_root = if tp.is_dir() {
+                        tp.clone()
+                    } else {
+                        tp.parent()
+                            .map(Path::to_path_buf)
+                            .unwrap_or_else(|| tp.clone())
+                    };
+                    self.grant_directory_access(grant_root, "read-write", "persistent");
+                }
+                if !perm.proposed_rule.is_empty() {
+                    let norm = perm.proposed_rule.to_ascii_lowercase();
+                    self.deny_rules.retain(|r| r != &norm);
+                    if !self.allow_rules.contains(&norm) {
+                        self.allow_rules.push(norm);
+                    }
+                    self.save_ui_prefs();
+                } else {
+                    self.permission_mode = "auto".to_owned();
+                }
+                let prev_mode = self.permission_mode.clone();
+                self.permission_mode = "auto".to_owned();
+                let res = Box::pin(self.dispatch_line(&perm.command)).await;
+                self.permission_mode = prev_mode;
+                let act = res?;
+                return match act {
+                    ShellAction::Continue(out) => Ok(ShellAction::Continue(format!(
+                        "Permission approved (persisted rule/grant) for: {}\n{out}",
                         perm.description
                     ))),
                     other => Ok(other),
                 };
             }
+            let feedback = text
+                .strip_prefix("n ")
+                .or_else(|| text.strip_prefix("deny "))
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let fb_note = feedback
+                .map(|f| format!(" (operator feedback: {f})"))
+                .unwrap_or_default();
             return Ok(ShellAction::Continue(format!(
-                "Denied permission for: {}\n",
+                "Denied permission for: {}{fb_note}\n",
                 perm.description
             )));
         }
@@ -7126,6 +7308,10 @@ impl ShellSession {
                 self.pending_permission = Some(PendingPermission {
                     description: format!("Execute destructive shell command `!{effective_cmd}`"),
                     command: format!("!{effective_cmd} --yes"),
+                    action: "cmd:shell".to_owned(),
+                    target_path: Some(self.cwd.clone()),
+                    risk: "DESTRUCTIVE-SHELL".to_owned(),
+                    proposed_rule: String::new(),
                 });
                 return Ok(ShellAction::Continue(format!(
                     "⚠ [Permission Required] Execute destructive shell command `!{effective_cmd}` in {}.\n  Approve? [y] once · [a] always (session) · [n] deny:\n",
@@ -9744,6 +9930,30 @@ impl ShellSession {
             }
             "permissions" | "permission" => {
                 let out = self.handle_permissions_command(raw_args)?;
+                Ok(ShellAction::Continue(out))
+            }
+            "drives" | "mounts" | "env" | "hardware" => {
+                let out = self.handle_drives_command(raw_args)?;
+                Ok(ShellAction::Continue(out))
+            }
+            "directory" | "add-dir" | "dirs" => {
+                let out = self.handle_directory_command(raw_args)?;
+                Ok(ShellAction::Continue(out))
+            }
+            "fs" | "copy-repo" | "files" => {
+                let effective = if input_cmd == "copy-repo"
+                    && !raw_args.trim_start().starts_with("copy ")
+                    && !raw_args.trim().is_empty()
+                {
+                    format!("copy {}", raw_args.trim())
+                } else {
+                    raw_args.to_owned()
+                };
+                let out = self.handle_fs_command(&effective)?;
+                Ok(ShellAction::Continue(out))
+            }
+            "exec" | "host" => {
+                let out = self.handle_exec_command(raw_args)?;
                 Ok(ShellAction::Continue(out))
             }
             _ => {
@@ -13949,6 +14159,35 @@ impl ShellSession {
                 .filter_map(|v| v.as_string().and_then(|t| t.to_utf8().ok()))
                 .collect();
         }
+        if let Some(sm) = val
+            .get("sandbox_mode")
+            .and_then(Value::as_string)
+            .and_then(|s| s.to_utf8().ok())
+            && matches!(
+                sm.as_str(),
+                "read-only" | "workspace-write" | "host-approved"
+            )
+        {
+            self.sandbox_mode = sm;
+        }
+        if let Some(items) = val.get("granted_dirs").and_then(domain::items) {
+            self.granted_dirs.clear();
+            for item in items {
+                let p = item
+                    .get("path")
+                    .and_then(Value::as_string)
+                    .and_then(|t| t.to_utf8().ok())
+                    .unwrap_or_default();
+                let access = clean_display(item.get("access"), "read-write");
+                if !p.trim().is_empty() {
+                    self.granted_dirs.push(GrantedDirectory {
+                        path: PathBuf::from(p),
+                        access,
+                        scope: "persistent".to_owned(),
+                    });
+                }
+            }
+        }
         if let Some(cm) = val
             .get("clarify_mode")
             .and_then(Value::as_string)
@@ -14031,6 +14270,22 @@ impl ShellSession {
             (
                 "deny_rules",
                 Value::Array(self.deny_rules.iter().map(|s| Value::string(s)).collect()),
+            ),
+            ("sandbox_mode", Value::string(&self.sandbox_mode)),
+            (
+                "granted_dirs",
+                Value::Array(
+                    self.granted_dirs
+                        .iter()
+                        .filter(|g| g.scope == "persistent")
+                        .map(|g| {
+                            Value::object(vec![
+                                ("path", Value::string(&g.path.display().to_string())),
+                                ("access", Value::string(&g.access)),
+                            ])
+                        })
+                        .collect(),
+                ),
             ),
             ("fleet_routes", Value::Object(route_entries)),
             (
@@ -14745,10 +15000,7 @@ impl ShellSession {
                 "Run repository verification tests (`{cmd}`) in {}",
                 run_dir.display()
             );
-            self.pending_permission = Some(PendingPermission {
-                description: desc.clone(),
-                command: cmd,
-            });
+            self.pending_permission = Some(PendingPermission::simple(desc.clone(), cmd));
             return Ok(format!(
                 "⚠ [Permission Required] {desc}\n  Approve? [y] once · [a] always (session) · [n] deny:\n"
             ));
@@ -17259,10 +17511,10 @@ impl ShellSession {
                     .iter()
                     .any(|&t| t == "--yes" || t == "-y" || t == "--force");
                 if self.permission_mode == "prompt" && !has_yes {
-                    self.pending_permission = Some(PendingPermission {
-                        description: format!("Delete GitHub Project #{proj_num}"),
-                        command: format!("/board delete {proj_num} --yes"),
-                    });
+                    self.pending_permission = Some(PendingPermission::simple(
+                        format!("Delete GitHub Project #{proj_num}"),
+                        format!("/board delete {proj_num} --yes"),
+                    ));
                     return Ok(format!(
                         "[Permission Required] Permanently delete GitHub Project #{proj_num} (owner: {owner}). Approve? (y/n/always):\n"
                     ));
@@ -17418,9 +17670,793 @@ impl ShellSession {
         }
     }
 
+    fn classify_mount_kind(path: &Path) -> &'static str {
+        let s = path.display().to_string();
+        let low = s.to_ascii_lowercase();
+        if low.starts_with(r"\\wsl.localhost\")
+            || low.starts_with("//wsl.localhost/")
+            || low.starts_with(r"\\wsl$\")
+        {
+            "WSL2 UNC"
+        } else if s.starts_with(r"\\") || s.starts_with("//") {
+            "Network UNC (credential risk — verify trust)"
+        } else if cfg!(windows) && s.len() >= 2 && s.as_bytes()[1] == b':' {
+            "Windows Drive"
+        } else if low.starts_with("/volumes/") {
+            "macOS Volume"
+        } else if low.starts_with("/mnt/") || low.starts_with("/media/") {
+            "Linux Mount"
+        } else {
+            "Local Filesystem"
+        }
+    }
+
+    pub fn is_immutable_protected_target(action: &str, target: &str) -> Option<&'static str> {
+        let low = target.to_ascii_lowercase().replace('\\', "/");
+        if low.contains("agent-policy.yml") {
+            return Some("Protected human-owned policy file (`agent-policy.yml`)");
+        }
+        if low.contains(".github/workflows") {
+            return Some("Protected human-owned workflow directory (`.github/workflows`)");
+        }
+        if low.ends_with("/.env")
+            || low == ".env"
+            || low.contains("/.env.")
+            || low.ends_with(".pem")
+            || low.ends_with(".key")
+        {
+            return Some("Protected secret/credential surface (.env / private key)");
+        }
+        if action.starts_with("cmd")
+            && (low.contains("rm -rf /")
+                || low.contains("rm -rf /*")
+                || low.contains("format c:")
+                || low.contains("format d:")
+                || low.contains("del /s /q c:")
+                || low.contains("rd /s /q c:")
+                || low.contains("mkfs.")
+                || low.contains("dd if="))
+        {
+            return Some("Immutable destructive system/drive wipe command");
+        }
+        None
+    }
+
+    fn rule_matches_pattern(rule: &str, action: &str, target: &str) -> bool {
+        let r = rule.trim().to_ascii_lowercase();
+        let act = action.to_ascii_lowercase();
+        let tgt = target.to_ascii_lowercase().replace('\\', "/");
+        if r.is_empty() {
+            return false;
+        }
+        if r == act || r == "*" || r == format!("{act}:*") {
+            return true;
+        }
+        let combined = format!("{act}:{tgt}");
+        if let Some(prefix) = r.strip_suffix('*') {
+            let norm_p = prefix.replace('\\', "/");
+            if combined.starts_with(&norm_p) || tgt.starts_with(&norm_p) || act.starts_with(&norm_p)
+            {
+                return true;
+            }
+        }
+        combined == r || tgt == r.replace('\\', "/")
+    }
+
+    fn grant_directory_access(&mut self, path: PathBuf, access: &str, scope: &str) {
+        let norm = path
+            .display()
+            .to_string()
+            .to_ascii_lowercase()
+            .replace('\\', "/");
+        self.granted_dirs.retain(|g| {
+            g.path
+                .display()
+                .to_string()
+                .to_ascii_lowercase()
+                .replace('\\', "/")
+                != norm
+        });
+        self.granted_dirs.push(GrantedDirectory {
+            path,
+            access: access.to_owned(),
+            scope: scope.to_owned(),
+        });
+        if scope == "persistent" {
+            self.save_ui_prefs();
+        }
+    }
+
+    fn path_within_boundary(&self, target: &Path, require_write: bool) -> bool {
+        let norm = |p: &Path| {
+            p.display()
+                .to_string()
+                .to_ascii_lowercase()
+                .replace('\\', "/")
+                .trim_end_matches('/')
+                .to_owned()
+        };
+        let t = norm(target);
+        let cwd_n = norm(&self.cwd);
+        if t == cwd_n || t.starts_with(&format!("{cwd_n}/")) {
+            return !require_write || self.sandbox_mode != "read-only";
+        }
+        if let Some(ref active) = self.active_repo_root {
+            let a = norm(active);
+            if t == a || t.starts_with(&format!("{a}/")) {
+                return !require_write || self.sandbox_mode != "read-only";
+            }
+        }
+        for g in &self.granted_dirs {
+            let gp = norm(&g.path);
+            if (t == gp || t.starts_with(&format!("{gp}/")))
+                && (!require_write || g.access == "read-write")
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn evaluate_permission_decision(
+        &self,
+        action: &str,
+        target: &str,
+    ) -> (&'static str, String) {
+        if let Some(reason) = Self::is_immutable_protected_target(action, target) {
+            return ("deny", format!("immutable managed deny: {reason}"));
+        }
+        for rule in &self.deny_rules {
+            if Self::rule_matches_pattern(rule, action, target) {
+                return (
+                    "deny",
+                    format!("matched operator deny rule `{rule}` (deny > ask > allow)"),
+                );
+            }
+        }
+        if action.starts_with("fs:") && self.sandbox_mode == "read-only" && action != "fs:read" {
+            return ("deny", "blocked by sandbox_mode=read-only".to_owned());
+        }
+        for rule in &self.allow_rules {
+            if Self::rule_matches_pattern(rule, action, target) {
+                return ("allow", format!("matched operator allow rule `{rule}`"));
+            }
+        }
+        if action.starts_with("fs:") {
+            let req_write = action != "fs:read";
+            if self.path_within_boundary(Path::new(target), req_write) {
+                return (
+                    "allow",
+                    format!(
+                        "within active workspace or granted directory (sandbox:{})",
+                        self.sandbox_mode
+                    ),
+                );
+            }
+            return (
+                "ask",
+                format!(
+                    "path outside active workspace ({}) — requires approval or `/directory add`",
+                    Self::classify_mount_kind(Path::new(target))
+                ),
+            );
+        }
+        if self.sandbox_mode == "host-approved" && self.permission_mode == "auto" {
+            return (
+                "allow",
+                "sandbox_mode=host-approved with permission_mode=auto".to_owned(),
+            );
+        }
+        (
+            "ask",
+            format!(
+                "host command requires explicit approval or `/permissions allow {action}:*` (mode:{}, sandbox:{})",
+                self.permission_mode, self.sandbox_mode
+            ),
+        )
+    }
+
+    fn copy_directory_filtered(
+        src: &Path,
+        dst: &Path,
+        include_build_artifacts: bool,
+        files_copied: &mut usize,
+        dirs_created: &mut usize,
+    ) -> Result<(), Error> {
+        fs::create_dir_all(dst)
+            .map_err(|e| Error::new("Error", format!("mkdir {}: {e}", dst.display())))?;
+        *dirs_created += 1;
+        let rd = fs::read_dir(src)
+            .map_err(|e| Error::new("Error", format!("read_dir {}: {e}", src.display())))?;
+        for entry_res in rd {
+            let entry = entry_res
+                .map_err(|e| Error::new("Error", format!("dir entry {}: {e}", src.display())))?;
+            let name = entry.file_name();
+            let name_s = name.to_string_lossy();
+            if !include_build_artifacts
+                && matches!(
+                    name_s.as_ref(),
+                    "node_modules" | "target" | "bin" | "obj" | ".worktrees" | ".vs"
+                )
+            {
+                continue;
+            }
+            let src_path = entry.path();
+            let dst_path = dst.join(&name);
+            let meta = fs::symlink_metadata(&src_path)
+                .map_err(|e| Error::new("Error", format!("stat {}: {e}", src_path.display())))?;
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                Self::copy_directory_filtered(
+                    &src_path,
+                    &dst_path,
+                    include_build_artifacts,
+                    files_copied,
+                    dirs_created,
+                )?;
+            } else if meta.is_file() {
+                fs::copy(&src_path, &dst_path).map_err(|e| {
+                    Error::new(
+                        "Error",
+                        format!("copy {} -> {}: {e}", src_path.display(), dst_path.display()),
+                    )
+                })?;
+                *files_copied += 1;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn handle_drives_command(&self, _raw_args: &str) -> Result<String, Error> {
+        let os_name = std::env::consts::OS;
+        let arch = std::env::consts::ARCH;
+        let mut out = format!(
+            "══ Cross-Platform Host, Drives, Mounts & Toolchains ({os_name}/{arch}) ══\n  Active CWD:     {} ({})\n  Sandbox Mode:   {} · Permission Gate: {} · Granted Dirs: {}\n",
+            self.cwd.display(),
+            Self::classify_mount_kind(&self.cwd),
+            self.sandbox_mode,
+            self.permission_mode,
+            self.granted_dirs.len()
+        );
+        out.push_str("\n  Storage Drives / Volumes / Mounts (read-only discovery — never grants write access):\n");
+        let mut first_wsl_distro: Option<String> = None;
+        if cfg!(windows) {
+            let ps = StdCommand::new("powershell")
+                .stdin(std::process::Stdio::null())
+                .args([
+                    "-NoProfile",
+                    "-Command",
+                    "Get-Volume | Where-Object { $_.DriveLetter } | Sort-Object DriveLetter | ForEach-Object { \"{0}:\\ | {1} | {2:N1} GB free / {3:N1} GB | {4}\" -f $_.DriveLetter, $_.FileSystemType, ($_.SizeRemaining/1GB), ($_.Size/1GB), $_.FileSystemLabel }",
+                ])
+                .output();
+            if let Ok(o) = ps
+                && o.status.success()
+            {
+                let txt = String::from_utf8_lossy(&o.stdout);
+                for line in txt.lines().filter(|l| !l.trim().is_empty()) {
+                    let dev_tag = if line.contains("ReFS") && !line.contains("Dev Drive") {
+                        " [Dev Drive]"
+                    } else {
+                        ""
+                    };
+                    out.push_str(&format!("    • {line}{dev_tag}\n"));
+                }
+            } else {
+                for letter in b'C'..=b'Z' {
+                    let root = format!("{}:\\", letter as char);
+                    if Path::new(&root).is_dir() {
+                        out.push_str(&format!("    • {root}\n"));
+                    }
+                }
+            }
+            let wsl_out = StdCommand::new("wsl.exe")
+                .stdin(std::process::Stdio::null())
+                .args(["-l", "-q"])
+                .output();
+            if let Ok(o) = wsl_out
+                && o.status.success()
+            {
+                let raw = if o.stdout.len() >= 2 && o.stdout[1] == 0 {
+                    let u16s: Vec<u16> = o
+                        .stdout
+                        .chunks_exact(2)
+                        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                        .collect();
+                    String::from_utf16_lossy(&u16s)
+                } else {
+                    String::from_utf8_lossy(&o.stdout).into_owned()
+                };
+                let distros: Vec<String> = raw
+                    .lines()
+                    .map(|l| {
+                        l.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}' || c == '\0')
+                            .to_owned()
+                    })
+                    .filter(|l| !l.is_empty())
+                    .collect();
+                if !distros.is_empty() {
+                    first_wsl_distro = distros
+                        .iter()
+                        .find(|d| !d.to_ascii_lowercase().contains("docker"))
+                        .or_else(|| distros.first())
+                        .cloned();
+                    out.push_str("\n  WSL2 Distributions (UNC root):\n");
+                    for d in &distros {
+                        out.push_str(&format!("    • {d} -> \\\\wsl.localhost\\{d}\\home\n"));
+                    }
+                }
+            }
+        } else if cfg!(target_os = "macos") {
+            if let Ok(rd) = fs::read_dir("/Volumes") {
+                for e in rd.flatten() {
+                    out.push_str(&format!("    • {}\n", e.path().display()));
+                }
+            }
+            for dir in ["/opt/homebrew", "/usr/local", "/Applications/Xcode.app"] {
+                if Path::new(dir).exists() {
+                    out.push_str(&format!("    • macOS ecosystem: {dir}\n"));
+                }
+            }
+        } else {
+            for base in ["/mnt", "/media", "/srv", "/opt"] {
+                if let Ok(rd) = fs::read_dir(base) {
+                    let subs: Vec<String> = rd
+                        .flatten()
+                        .take(8)
+                        .map(|e| e.path().display().to_string())
+                        .collect();
+                    if !subs.is_empty() {
+                        out.push_str(&format!("    • {base}: {}\n", subs.join(", ")));
+                    }
+                }
+            }
+        }
+
+        out.push_str("\n  Detected Host Toolchains:\n");
+        for bin in [
+            "git", "cargo", "rustc", "dotnet", "node", "python3", "python",
+        ] {
+            let probe = if cfg!(windows) {
+                format!("{bin}.exe")
+            } else {
+                bin.to_owned()
+            };
+            if let Some(found) = which_executable(&probe).or_else(|| which_executable(bin)) {
+                out.push_str(&format!("    ✓ {:<8} -> {found}\n", bin));
+            }
+        }
+        if cfg!(windows)
+            && let Some(ref distro) = first_wsl_distro
+        {
+            let wsl_tc = StdCommand::new("wsl.exe")
+                .stdin(std::process::Stdio::null())
+                .args([
+                    "-d",
+                    distro,
+                    "-e",
+                    "sh",
+                    "-c",
+                    "PATH=\"$HOME/.cargo/bin:$PATH\"; which git cargo rustc dotnet node python3 2>/dev/null || true",
+                ])
+                .output();
+            if let Ok(o) = wsl_tc
+                && o.status.success()
+            {
+                let txt = String::from_utf8_lossy(&o.stdout);
+                let lines: Vec<&str> = txt.lines().filter(|l| !l.trim().is_empty()).collect();
+                if !lines.is_empty() {
+                    out.push_str(&format!("\n  Detected WSL2 Toolchains ({distro}):\n"));
+                    for l in lines {
+                        let name = l.rsplit('/').next().unwrap_or(l);
+                        out.push_str(&format!("    ✓ wsl:{:<8} -> {l}\n", name));
+                    }
+                }
+            }
+        }
+        out.push_str(
+            "\nActions: /directory add <PATH> [--read-only|--write] [--persistent] · /fs copy <SRC> <DST> · /exec <CMD>\n",
+        );
+        Ok(out)
+    }
+
+    pub fn handle_directory_command(&mut self, raw_args: &str) -> Result<String, Error> {
+        let trimmed = raw_args.trim();
+        if trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case("list")
+            || trimmed.eq_ignore_ascii_case("show")
+        {
+            let mut out = format!(
+                "Scoped Directory & Drive Grants (cwd: {} · sandbox: {}):\n",
+                self.cwd.display(),
+                self.sandbox_mode
+            );
+            if self.granted_dirs.is_empty() {
+                out.push_str("  (no external directories granted — use `/directory add <PATH> [--read-only|--write] [--persistent]`)\n");
+            } else {
+                for (i, g) in self.granted_dirs.iter().enumerate() {
+                    out.push_str(&format!(
+                        "  #{:<2} {:<10} [{:<10}] ({}) -> {}\n",
+                        i + 1,
+                        g.access,
+                        g.scope,
+                        Self::classify_mount_kind(&g.path),
+                        g.path.display()
+                    ));
+                }
+            }
+            return Ok(out);
+        }
+        if let Some(rest) = trimmed
+            .strip_prefix("remove ")
+            .or_else(|| trimmed.strip_prefix("rm "))
+            .or_else(|| trimmed.strip_prefix("revoke "))
+            .map(str::trim)
+        {
+            let target = rest.trim_matches('"').trim_matches('\'');
+            let norm = target.to_ascii_lowercase().replace('\\', "/");
+            let before = self.granted_dirs.len();
+            self.granted_dirs.retain(|g| {
+                g.path
+                    .display()
+                    .to_string()
+                    .to_ascii_lowercase()
+                    .replace('\\', "/")
+                    != norm
+            });
+            self.save_ui_prefs();
+            return Ok(if self.granted_dirs.len() < before {
+                format!("Revoked directory grant for `{target}`.\n")
+            } else {
+                format!("No directory grant found for `{target}`.\n")
+            });
+        }
+        let add_body = trimmed
+            .strip_prefix("add ")
+            .map(str::trim)
+            .unwrap_or(trimmed);
+        let mut access = "read-write";
+        let mut scope = "session";
+        let mut path_parts = Vec::new();
+        for tok in add_body.split_whitespace() {
+            match tok {
+                "--read-only" | "--ro" => access = "read-only",
+                "--write" | "--rw" => access = "read-write",
+                "--persistent" | "--always" | "--save" => scope = "persistent",
+                "--session" => scope = "session",
+                other => path_parts.push(other),
+            }
+        }
+        let raw_path = path_parts.join(" ");
+        let clean_path = raw_path.trim_matches('"').trim_matches('\'').trim();
+        if clean_path.is_empty() {
+            return Err(Error::type_error(
+                "Use /directory add <PATH> [--read-only|--write] [--persistent].",
+            ));
+        }
+        if let Some(reason) = Self::is_immutable_protected_target("fs:write", clean_path) {
+            return Err(Error::new(
+                "PermissionDenied",
+                format!("Refused directory grant for `{clean_path}`: {reason}"),
+            ));
+        }
+        let target = PathBuf::from(clean_path);
+        let mount = Self::classify_mount_kind(&target);
+        let exists = target.exists();
+        self.grant_directory_access(target.clone(), access, scope);
+        Ok(format!(
+            "✓ Granted {access} ({scope}) access -> {} [{} · exists:{exists}]\n",
+            target.display(),
+            mount
+        ))
+    }
+
+    pub fn handle_fs_command(&mut self, raw_args: &str) -> Result<String, Error> {
+        let trimmed = raw_args.trim();
+        let has_yes = trimmed.ends_with(" --yes");
+        let work = trimmed.strip_suffix(" --yes").unwrap_or(trimmed).trim();
+        let mut parts = work.splitn(2, char::is_whitespace);
+        let sub = parts.next().unwrap_or("").trim().to_ascii_lowercase();
+        let rest = parts.next().unwrap_or("").trim();
+        if sub.is_empty() || sub == "help" {
+            return Ok(
+                "Usage: /fs ls <PATH> | /fs mkdir <PATH> | /fs copy <SRC> <DST> [--all] | /fs move <SRC> <DST>\n"
+                    .to_owned(),
+            );
+        }
+        if sub == "ls" || sub == "list" {
+            let p_str = if rest.is_empty() {
+                self.cwd.display().to_string()
+            } else {
+                rest.trim_matches('"').trim_matches('\'').to_owned()
+            };
+            let p = PathBuf::from(&p_str);
+            let rd = fs::read_dir(&p)
+                .map_err(|e| Error::new("Error", format!("Cannot list {}: {e}", p.display())))?;
+            let mut entries: Vec<String> = rd
+                .flatten()
+                .take(60)
+                .map(|e| {
+                    let is_d = e.file_type().ok().is_some_and(|ft| ft.is_dir());
+                    let suffix = if is_d { "/" } else { "" };
+                    format!("{}{suffix}", e.file_name().to_string_lossy())
+                })
+                .collect();
+            entries.sort();
+            return Ok(format!(
+                "Directory listing for {} [{} · {} shown]:\n  {}\n",
+                p.display(),
+                Self::classify_mount_kind(&p),
+                entries.len(),
+                entries.join("\n  ")
+            ));
+        }
+        if sub == "mkdir" {
+            let p_str = rest.trim_matches('"').trim_matches('\'');
+            if p_str.is_empty() {
+                return Err(Error::type_error("Use /fs mkdir <PATH>."));
+            }
+            let (decision, reason) = self.evaluate_permission_decision("fs:mkdir", p_str);
+            if decision == "deny" {
+                return Err(Error::new("PermissionDenied", format!("Blocked: {reason}")));
+            }
+            if decision == "ask" && !has_yes {
+                let target_pb = PathBuf::from(p_str);
+                let proposed = format!(
+                    "fs:mkdir:{}*",
+                    target_pb
+                        .parent()
+                        .unwrap_or(&target_pb)
+                        .display()
+                        .to_string()
+                        .to_ascii_lowercase()
+                );
+                let perm = PendingPermission {
+                    description: format!("Create directory `{p_str}` ({reason})"),
+                    command: format!("/fs mkdir \"{p_str}\" --yes"),
+                    action: "fs:mkdir".to_owned(),
+                    target_path: Some(target_pb),
+                    risk: "CROSS-DRIVE-WRITE".to_owned(),
+                    proposed_rule: proposed,
+                };
+                let card = format_permission_approval_card(&perm, &self.cwd, self.color);
+                self.pending_permission = Some(perm);
+                return Ok(card);
+            }
+            fs::create_dir_all(p_str)
+                .map_err(|e| Error::new("Error", format!("mkdir {p_str} failed: {e}")))?;
+            return Ok(format!("✓ Created directory: {p_str}\n"));
+        }
+        if sub == "copy" || sub == "cp" || sub == "move" || sub == "mv" {
+            let include_all = rest.contains(" --all");
+            let clean_rest = rest.replace(" --all", "");
+            let mut args: Vec<String> = Vec::new();
+            let mut cur = String::new();
+            let mut quote: Option<char> = None;
+            for ch in clean_rest.chars() {
+                match quote {
+                    Some(q) if ch == q => {
+                        quote = None;
+                    }
+                    Some(_) => cur.push(ch),
+                    None if ch == '"' || ch == '\'' => {
+                        quote = Some(ch);
+                    }
+                    None if ch.is_whitespace() => {
+                        if !cur.is_empty() {
+                            args.push(std::mem::take(&mut cur));
+                        }
+                    }
+                    None => cur.push(ch),
+                }
+            }
+            if !cur.is_empty() {
+                args.push(cur);
+            }
+            if args.len() != 2 {
+                return Err(Error::type_error(
+                    "Use /fs copy <SRC> <DST> [--all] or /fs move <SRC> <DST>.",
+                ));
+            }
+            let src = PathBuf::from(&args[0]);
+            let dst = PathBuf::from(&args[1]);
+            let action = if sub == "move" || sub == "mv" {
+                "fs:move"
+            } else {
+                "fs:copy"
+            };
+            let dst_s = dst.display().to_string();
+            let (decision, reason) = self.evaluate_permission_decision(action, &dst_s);
+            if decision == "deny" {
+                return Err(Error::new("PermissionDenied", format!("Blocked: {reason}")));
+            }
+            if decision == "ask" && !has_yes {
+                let all_flag = if include_all { " --all" } else { "" };
+                let proposed = format!(
+                    "{action}:{}*",
+                    dst.parent()
+                        .unwrap_or(&dst)
+                        .display()
+                        .to_string()
+                        .to_ascii_lowercase()
+                );
+                let perm = PendingPermission {
+                    description: format!(
+                        "{} `{}` -> `{}` ({reason})",
+                        if action == "fs:move" { "Move" } else { "Copy" },
+                        src.display(),
+                        dst.display()
+                    ),
+                    command: format!(
+                        "/fs {} \"{}\" \"{}\"{all_flag} --yes",
+                        if action == "fs:move" { "move" } else { "copy" },
+                        src.display(),
+                        dst.display()
+                    ),
+                    action: action.to_owned(),
+                    target_path: Some(dst.clone()),
+                    risk: "CROSS-DRIVE-COPY".to_owned(),
+                    proposed_rule: proposed,
+                };
+                let card = format_permission_approval_card(&perm, &self.cwd, self.color);
+                self.pending_permission = Some(perm);
+                return Ok(card);
+            }
+            if !src.exists() {
+                return Err(Error::new(
+                    "Error",
+                    format!("Source path does not exist: {}", src.display()),
+                ));
+            }
+            if action == "fs:move" {
+                if let Some(parent) = dst.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                fs::rename(&src, &dst).map_err(|e| {
+                    Error::new(
+                        "Error",
+                        format!("Move {} -> {} failed: {e}", src.display(), dst.display()),
+                    )
+                })?;
+                return Ok(format!("✓ Moved {} -> {}\n", src.display(), dst.display()));
+            }
+            if src.is_file() {
+                if let Some(parent) = dst.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                let bytes = fs::copy(&src, &dst).map_err(|e| {
+                    Error::new(
+                        "Error",
+                        format!("Copy {} -> {} failed: {e}", src.display(), dst.display()),
+                    )
+                })?;
+                return Ok(format!(
+                    "✓ Copied file {} -> {} ({bytes} bytes)\n",
+                    src.display(),
+                    dst.display()
+                ));
+            }
+            let mut files_copied = 0_usize;
+            let mut dirs_created = 0_usize;
+            Self::copy_directory_filtered(
+                &src,
+                &dst,
+                include_all,
+                &mut files_copied,
+                &mut dirs_created,
+            )?;
+            return Ok(format!(
+                "✓ Copied directory {} -> {} ({files_copied} file(s), {dirs_created} dir(s){})\nNext: `/cd {}` to switch active workspace there.\n",
+                src.display(),
+                dst.display(),
+                if include_all {
+                    ", all artifacts"
+                } else {
+                    ", skipped bin/obj/target/node_modules/.worktrees"
+                },
+                dst.display()
+            ));
+        }
+        Err(Error::type_error(
+            "Use /fs <ls PATH | mkdir PATH | copy SRC DST [--all] | move SRC DST>.",
+        ))
+    }
+
+    pub fn handle_exec_command(&mut self, raw_args: &str) -> Result<String, Error> {
+        let trimmed = raw_args.trim();
+        if trimmed.is_empty() {
+            return Err(Error::type_error("Use /exec <COMMAND> [--yes]."));
+        }
+        let has_yes = trimmed.ends_with(" --yes");
+        let cmd_str = trimmed.strip_suffix(" --yes").unwrap_or(trimmed).trim();
+        let (decision, reason) = self.evaluate_permission_decision("cmd:host", cmd_str);
+        if decision == "deny" {
+            return Err(Error::new(
+                "PermissionDenied",
+                format!("Blocked host command `{cmd_str}`: {reason}"),
+            ));
+        }
+        let is_compound = cmd_str.contains("&&")
+            || cmd_str.contains("||")
+            || cmd_str.contains(';')
+            || cmd_str.contains('|')
+            || cmd_str.contains('`');
+        if decision == "ask" && !has_yes {
+            let first_exe = cmd_str
+                .split_whitespace()
+                .next()
+                .unwrap_or("cmd")
+                .to_ascii_lowercase();
+            let proposed_rule = if is_compound {
+                String::new()
+            } else {
+                format!("cmd:host:{first_exe}*")
+            };
+            let perm = PendingPermission {
+                description: format!("Execute host command `{cmd_str}` ({reason})"),
+                command: format!("/exec {cmd_str} --yes"),
+                action: "cmd:host".to_owned(),
+                target_path: Some(self.cwd.clone()),
+                risk: if is_compound {
+                    "COMPOUND-HOST-COMMAND".to_owned()
+                } else {
+                    "HOST-COMMAND".to_owned()
+                },
+                proposed_rule,
+            };
+            let card = format_permission_approval_card(&perm, &self.cwd, self.color);
+            self.pending_permission = Some(perm);
+            return Ok(card);
+        }
+        self.execute_bang_shell_command(cmd_str)
+    }
+
     pub fn handle_permissions_command(&mut self, raw_args: &str) -> Result<String, Error> {
         let trimmed = raw_args.trim();
         let lower = trimmed.to_lowercase();
+        if let Some(sb) = trimmed
+            .strip_prefix("sandbox ")
+            .or_else(|| trimmed.strip_prefix("SANDBOX "))
+            .map(str::trim)
+        {
+            let m = sb.to_ascii_lowercase();
+            if matches!(
+                m.as_str(),
+                "read-only" | "workspace-write" | "host-approved"
+            ) {
+                self.sandbox_mode = m.clone();
+                self.save_ui_prefs();
+                return Ok(format!(
+                    "Sandbox mode set to `{m}` (persisted in .roster/ui-prefs.json).\n"
+                ));
+            }
+            return Err(Error::type_error(
+                "Use /permissions sandbox <read-only|workspace-write|host-approved>.",
+            ));
+        }
+        if lower == "dirs" || lower == "directories" {
+            return self.handle_directory_command("list");
+        }
+        if let Some(rest) = trimmed
+            .strip_prefix("test ")
+            .or_else(|| trimmed.strip_prefix("explain "))
+            .map(str::trim)
+        {
+            let mut sp = rest.splitn(2, char::is_whitespace);
+            let act = sp.next().unwrap_or("").trim();
+            let tgt = sp.next().unwrap_or("").trim();
+            if act.is_empty() || tgt.is_empty() {
+                return Err(Error::type_error(
+                    "Use /permissions test <ACTION> <TARGET> (e.g. `/permissions test fs:copy D:\\oss\\app`).",
+                ));
+            }
+            let (decision, reason) = self.evaluate_permission_decision(act, tgt);
+            return Ok(format!(
+                "Permission Evaluation (precedence: deny > ask > allow):\n  Action:   {act}\n  Target:   {tgt}\n  Decision: {}\n  Reason:   {reason}\n",
+                decision.to_ascii_uppercase()
+            ));
+        }
         if let Some(tool) = trimmed
             .strip_prefix("allow ")
             .or_else(|| trimmed.strip_prefix("ALLOW "))
@@ -17452,11 +18488,15 @@ impl ShellSession {
             ));
         }
         if lower == "reset" {
-            let n = self.allow_rules.len() + self.deny_rules.len();
+            let n = self.allow_rules.len() + self.deny_rules.len() + self.granted_dirs.len();
             self.allow_rules.clear();
             self.deny_rules.clear();
+            self.granted_dirs.clear();
+            self.sandbox_mode = "workspace-write".to_owned();
             self.save_ui_prefs();
-            return Ok(format!("Reset {n} custom permission rule(s).\n"));
+            return Ok(format!(
+                "Reset {n} custom permission rule(s) & directory grant(s); sandbox -> workspace-write.\n"
+            ));
         }
         match lower.as_str() {
             "" | "status" => {
@@ -17471,8 +18511,10 @@ impl ShellSession {
                     self.deny_rules.join(", ")
                 };
                 Ok(format!(
-                    "Permission gate mode: {}\nAllow rules: {allows}\nDeny rules:  {denies} (deny always wins, even in auto mode)\nGuarded sensitive operations: board_delete, destructive_shell (!rm -rf / !git reset --hard / !git push --force), repo_settings\nUse `/permissions [status|prompt|auto|allow TOOL|deny TOOL|reset]`.\n",
-                    self.permission_mode
+                    "Permission Gate & Sandbox Policy (precedence: deny > ask > allow):\n  Gate Mode:    {}\n  Sandbox Mode: {} (read-only | workspace-write | host-approved)\n  Granted Dirs: {} (inspect: /directory list)\n  Allow Rules:  {allows}\n  Deny Rules:   {denies}\n  Immutable Denies: agent-policy.yml, .github/workflows, .env, *.pem/*.key, destructive root/drive wipes\nUse `/permissions [status|prompt|auto|sandbox MODE|allow RULE|deny RULE|test ACT TGT|dirs|reset]`.\n",
+                    self.permission_mode,
+                    self.sandbox_mode,
+                    self.granted_dirs.len()
                 ))
             }
             "prompt" | "ask" | "interactive" => {
@@ -17485,12 +18527,12 @@ impl ShellSession {
             "auto" | "autonomous" => {
                 self.permission_mode = "auto".to_owned();
                 Ok(
-                    "Permission gate mode: auto (sensitive actions execute without interactive prompt; deny rules remain enforced).\n"
+                    "Permission gate mode: auto (workspace actions auto-approve; external drives, host commands & deny rules remain enforced).\n"
                         .to_owned(),
                 )
             }
             _ => Err(Error::type_error(
-                "Use /permissions [status|prompt|auto|allow TOOL|deny TOOL|reset].",
+                "Use /permissions [status|prompt|auto|sandbox MODE|allow RULE|deny RULE|test ACT TGT|dirs|reset].",
             )),
         }
     }
@@ -21346,6 +22388,64 @@ impl ShellSession {
                     Err(e) => Value::object(vec![("error", Value::string(&e.to_string()))]).json(),
                 }
             }
+            "discover_host_environment" => match self.handle_drives_command("") {
+                Ok(out) => Value::object(vec![
+                    ("os", Value::string(std::env::consts::OS)),
+                    ("arch", Value::string(std::env::consts::ARCH)),
+                    ("report", Value::string(&out)),
+                ])
+                .json(),
+                Err(e) => Value::object(vec![("error", Value::string(&e.message))]).json(),
+            },
+            "host_fs_action" => {
+                let op = str_arg("operation").to_ascii_lowercase();
+                let src = str_arg("source");
+                let dst = str_arg("destination");
+                let cmd_arg = str_arg("command");
+                let all_flag = args.get("all").is_some_and(domain::truthy);
+                let result = match op.as_str() {
+                    "ls" | "list" => self.handle_fs_command(&format!("ls \"{src}\"")),
+                    "mkdir" => {
+                        let target = if dst.is_empty() { &src } else { &dst };
+                        self.handle_fs_command(&format!("mkdir \"{target}\""))
+                    }
+                    "copy" | "cp" => {
+                        let extra = if all_flag { " --all" } else { "" };
+                        self.handle_fs_command(&format!("copy \"{src}\" \"{dst}\"{extra}"))
+                    }
+                    "move" | "mv" => self.handle_fs_command(&format!("move \"{src}\" \"{dst}\"")),
+                    "exec" | "command" => {
+                        let c = if cmd_arg.is_empty() { &src } else { &cmd_arg };
+                        self.handle_exec_command(c)
+                    }
+                    _ => Err(Error::type_error(
+                        "Use operation: ls | mkdir | copy | move | exec",
+                    )),
+                };
+                match result {
+                    Ok(out) => {
+                        if self.pending_permission.is_some() {
+                            command_outputs.push(out.clone());
+                            Value::object(vec![
+                                ("status", Value::string("approval_required")),
+                                ("prompt", Value::string(&out)),
+                            ])
+                            .json()
+                        } else {
+                            Value::object(vec![
+                                ("status", Value::string("ok")),
+                                ("output", Value::string(&out)),
+                            ])
+                            .json()
+                        }
+                    }
+                    Err(e) => Value::object(vec![
+                        ("status", Value::string("denied_or_error")),
+                        ("error", Value::string(&e.message)),
+                    ])
+                    .json(),
+                }
+            }
             "run_roster_command" => {
                 let cmd = str_arg("command");
                 if !cmd.starts_with('/') {
@@ -22705,10 +23805,8 @@ impl ShellSession {
                     root.display()
                 )
             };
-            self.pending_permission = Some(PendingPermission {
-                description: desc.clone(),
-                command: "/run".to_owned(),
-            });
+            self.pending_permission =
+                Some(PendingPermission::simple(desc.clone(), "/run".to_owned()));
             return Ok(format!(
                 "⚠ [Permission Required] {desc}\n  Approve? [y] once · [a] always (session) · [n] deny:\n"
             ));
@@ -28102,6 +29200,8 @@ You have direct access to native workspace, file-delivery, verification, and Git
 - `edit_file`: surgically replace an exact unique `old_str` with `new_str` in an existing non-protected file.\n\
 - `search_text`: search across files in a repository or directory for a pattern.\n\
 - `git_inspect`: run read-only Git inspections (`status`, `log`, `branches`, `worktrees`, `ls_files`, `deep_audit`) on any repository.\n\
+- `discover_host_environment`: read-only cross-platform probe of Windows Dev Drives (ReFS) & WSL2 distros, macOS `/Volumes` & Homebrew, Linux mounts, and installed toolchains on host and inside WSL2.\n\
+- `host_fs_action`: permission-gated host/cross-drive filesystem and command tool (`ls`, `mkdir`, `copy`, `move`, `exec`); prompts the operator for approval (`[y/s/a/n]`) whenever targeting outside `cwd` and ungranted directories, and enforces immutable denies.\n\
 - `run_check`: run `node_build` (`node src/cli.mjs` or `node build.mjs`), `node_test` (`node --test`), `git_status`, `git_init` (local-only `git init -b main` + initial commit, no remote), `git_commit` (local-only `git add -A && git commit`, no remote push), `git_worktree_add` (local-only `.worktrees/<name>` + branch), or `git_commit_push` in a repository and inspect exit code and output.\n\
 - `manage_project_board`: inspect a GitHub Project v2 Kanban board (`list`), batch-create issue cards (`plan_board` with `cards`), create a single GitHub issue card on the board (`create_card`), move a card between `Todo`/`Ready`, `In Progress`, and `Done` (`move_card`, which also closes the GitHub issue when moving to `Done`), or run all pending board cards through 3-seat delivery (`run_board`).\n\
 - `write_report`: write a Markdown report or file to disk when the user asks to generate, save, or place a report/file.\n\
@@ -28482,6 +29582,35 @@ pub fn nlp_agent_tool_definitions() -> Value {
                 ("new_str", str_prop("Replacement text")),
             ],
             &["path", "old_str", "new_str"],
+        ),
+        make_tool(
+            "discover_host_environment",
+            "Read-only cross-platform discovery of OS storage drives/Dev Drives/WSL2 distros/macOS Volumes/Linux mounts and host + WSL2 toolchains (cargo, rustc, dotnet, node, python, git).",
+            vec![],
+            &[],
+        ),
+        make_tool(
+            "host_fs_action",
+            "Permission-gated cross-drive, WSL2, macOS, and Linux file or host command action (ls, mkdir, copy, move, exec). Requests operator approval [y/s/a/n] for external drives or host commands; immutable denies always win.",
+            vec![
+                (
+                    "operation",
+                    str_prop("One of: 'ls', 'mkdir', 'copy', 'move', 'exec'"),
+                ),
+                (
+                    "source",
+                    str_prop("Source path (or target path for ls/mkdir)"),
+                ),
+                (
+                    "destination",
+                    str_prop("Destination path for copy/move/mkdir"),
+                ),
+                (
+                    "command",
+                    str_prop("Host or WSL command string for operation='exec'"),
+                ),
+            ],
+            &["operation"],
         ),
         make_tool(
             "run_check",
@@ -29345,20 +30474,66 @@ fn subcommand_popup_items(cmd: &str, fleet_items: &[(String, String)]) -> Vec<Po
         "/permissions" => vec![
             make(
                 "status",
-                "Show active permission gate mode and allow/deny rules",
+                "Show permission gate, sandbox mode, granted dirs & rules",
+            ),
+            make(
+                "sandbox",
+                "Set sandbox boundary: read-only | workspace-write | host-approved",
+            ),
+            make("dirs", "List granted external directories & drives"),
+            make(
+                "test",
+                "Evaluate rule precedence: /permissions test <ACT> <TGT>",
             ),
             make("prompt", "Ask before sensitive or mutating actions"),
             make(
                 "auto",
-                "Auto-approve workspace actions (deny rules stay enforced)",
+                "Auto-approve workspace actions (deny & external gates stay enforced)",
             ),
-            make("allow", "Add persistent allow rule for <TOOL>"),
+            make(
+                "allow",
+                "Add persistent allow rule (e.g. fs:copy:d:\\oss\\*)",
+            ),
             make(
                 "deny",
-                "Add persistent deny rule for <TOOL> (never bypassed)",
+                "Add persistent deny rule (deny > ask > allow, never bypassed)",
             ),
-            make("reset", "Clear all custom allow/deny permission rules"),
+            make(
+                "reset",
+                "Clear all custom rules, directory grants & sandbox",
+            ),
         ],
+        "/directory" | "/add-dir" | "/dirs" => vec![
+            make("list", "List all scoped external directory & drive grants"),
+            make(
+                "add",
+                "Grant external path: /directory add <PATH> [--read-only|--write] [--persistent]",
+            ),
+            make(
+                "remove",
+                "Revoke external directory grant: /directory remove <PATH>",
+            ),
+        ],
+        "/drives" | "/mounts" | "/env" | "/hardware" => vec![make(
+            "--toolchains",
+            "List drives/Dev Drives/WSL2/Volumes/mounts & host + WSL toolchains",
+        )],
+        "/fs" | "/copy-repo" | "/files" => vec![
+            make("ls", "List any directory across drives, WSL2, or volumes"),
+            make(
+                "copy",
+                "Permission-gated cross-drive repo/dir copy: /fs copy <SRC> <DST> [--all]",
+            ),
+            make(
+                "mkdir",
+                "Permission-gated directory creation: /fs mkdir <PATH>",
+            ),
+            make("move", "Permission-gated path move: /fs move <SRC> <DST>"),
+        ],
+        "/exec" | "/host" => vec![make(
+            "wsl",
+            "Run permission-gated command on host or inside WSL2 (e.g. /exec wsl which cargo)",
+        )],
         "/decompose" => vec![make(
             "--llm",
             "Auto-decompose a free-form Epic prompt into a DAG",
@@ -36659,6 +37834,117 @@ mod tests {
         assert_eq!(reloaded_presets.clarify_presets[0].name, "rust-migration");
 
         let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn wave49_cross_platform_permissions_drives_and_host_fs_ops() -> Result<(), Error> {
+        let root = std::env::temp_dir().join(format!("roster-w49-{}", std::process::id()));
+        let ext = std::env::temp_dir().join(format!("roster-w49-ext-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&ext);
+        let ws = root.join("Barberlytics");
+        let fake_install = root.join(".roster").join("installation");
+        fs::create_dir_all(ws.join("src")).map_err(|e| Error::new("Error", e.to_string()))?;
+        fs::create_dir_all(ws.join("target")).map_err(|e| Error::new("Error", e.to_string()))?;
+        fs::create_dir_all(fake_install.join(".git"))
+            .map_err(|e| Error::new("Error", e.to_string()))?;
+        fs::write(
+            ws.join("src").join("lib.rs"),
+            "pub fn ok() -> bool { true }\n",
+        )
+        .map_err(|e| Error::new("Error", e.to_string()))?;
+        fs::write(ws.join("target").join("junk.bin"), "ignored")
+            .map_err(|e| Error::new("Error", e.to_string()))?;
+
+        let env = Value::object(vec![("HOME", Value::string(&root.display().to_string()))]);
+        let mut session = ShellSession::new(&ws, &fake_install, &env, false)?;
+        session.color = false;
+
+        let resolved = session.resolve_target_repo_root(
+            "Lets continue, you have permissions to git init, and to install or find Rust in wsl",
+        );
+        assert_eq!(resolved, ws);
+
+        let drives_out = session.dispatch_line("/drives").await?;
+        assert!(
+            matches!(drives_out, ShellAction::Continue(ref s) if s.contains("Cross-Platform Host, Drives, Mounts & Toolchains") && s.contains("Detected Host Toolchains"))
+        );
+
+        let t_imm = session
+            .dispatch_line("/permissions test fs:write agent-policy.yml")
+            .await?;
+        assert!(
+            matches!(t_imm, ShellAction::Continue(ref s) if s.contains("Decision: DENY") && s.contains("immutable"))
+        );
+        let t_wf = session
+            .dispatch_line("/permissions test fs:write .github/workflows/ci.yml")
+            .await?;
+        assert!(matches!(t_wf, ShellAction::Continue(ref s) if s.contains("Decision: DENY")));
+        let t_wipe = session
+            .dispatch_line("/permissions test cmd:host rm -rf /")
+            .await?;
+        assert!(matches!(t_wipe, ShellAction::Continue(ref s) if s.contains("Decision: DENY")));
+
+        let dst = ext.join("Barberlytics-copy");
+        let ask_cp = session
+            .dispatch_line(&format!(
+                "/fs copy \"{}\" \"{}\"",
+                ws.display(),
+                dst.display()
+            ))
+            .await?;
+        assert!(
+            matches!(ask_cp, ShellAction::Continue(ref s) if s.contains("PERMISSION REQUEST [CROSS-DRIVE-COPY]") && s.contains("[y] once"))
+        );
+        assert!(session.pending_permission.is_some());
+
+        let approved_cp = session.dispatch_line("s").await?;
+        assert!(
+            matches!(approved_cp, ShellAction::Continue(ref s) if s.contains("Permission approved (session grant)") && s.contains("Copied directory"))
+        );
+        assert!(dst.join("src").join("lib.rs").is_file());
+        assert!(!dst.join("target").join("junk.bin").exists());
+
+        let dir_add = session
+            .dispatch_line(&format!(
+                "/directory add \"{}\" --write --persistent",
+                ext.display()
+            ))
+            .await?;
+        assert!(
+            matches!(dir_add, ShellAction::Continue(ref s) if s.contains("Granted read-write (persistent)"))
+        );
+        let dir_ls = session.dispatch_line("/directory list").await?;
+        assert!(matches!(dir_ls, ShellAction::Continue(ref s) if s.contains("persistent")));
+
+        let sb_ro = session
+            .dispatch_line("/permissions sandbox read-only")
+            .await?;
+        assert!(matches!(sb_ro, ShellAction::Continue(ref s) if s.contains("`read-only`")));
+        let t_ro = session
+            .dispatch_line(&format!("/permissions test fs:copy {}", dst.display()))
+            .await?;
+        assert!(matches!(t_ro, ShellAction::Continue(ref s) if s.contains("Decision: DENY")));
+        let _ = session
+            .dispatch_line("/permissions sandbox workspace-write")
+            .await?;
+
+        let exec_ask = session.dispatch_line("/exec git --version").await?;
+        assert!(
+            matches!(exec_ask, ShellAction::Continue(ref s) if s.contains("PERMISSION REQUEST [HOST-COMMAND]"))
+        );
+        let exec_deny = session.dispatch_line("n not right now").await?;
+        assert!(
+            matches!(exec_deny, ShellAction::Continue(ref s) if s.contains("Denied permission") && s.contains("not right now"))
+        );
+
+        let reloaded = ShellSession::new(&ws, &fake_install, &env, false)?;
+        assert_eq!(reloaded.granted_dirs.len(), 1);
+        assert_eq!(reloaded.granted_dirs[0].scope, "persistent");
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&ext);
         Ok(())
     }
 }
