@@ -136,6 +136,7 @@ fn bench_git_env() -> BTreeMap<String, String> {
     }
     env.insert("GIT_CONFIG_NOSYSTEM".to_owned(), "1".to_owned());
     env.insert("GIT_TERMINAL_PROMPT".to_owned(), "0".to_owned());
+    env.insert("GIT_OPTIONAL_LOCKS".to_owned(), "0".to_owned());
     env
 }
 
@@ -971,7 +972,17 @@ pub fn read_diff_status(cwd: &Path, untracked: bool) -> Result<String, Error> {
         .current_dir(cwd)
         .env_clear()
         .envs(&env)
-        .args(["status", "--short", "--porcelain=v1", mode])
+        .args([
+            "--no-optional-locks",
+            "-c",
+            "safe.directory=*",
+            "-c",
+            "core.filemode=false",
+            "status",
+            "--short",
+            "--porcelain=v1",
+            mode,
+        ])
         .output()
         .map_err(|error| Error::new("Error", error.to_string()))?;
     if !output.status.success() {

@@ -1732,12 +1732,17 @@ fn reject_git_execution_config(bytes: &[u8]) -> Result<(), Error> {
 
 fn require_index_seal(indexes: &IndexSeal) -> Result<(), Error> {
     indexes.require_current().map_err(|cause| {
-        Error::new(
-            "StaleRepository",
-            "Original worktree Git index changed or cannot be verified; no stale preparation is accepted",
-        )
-        .coded("ROSTER_STALE_SOURCE")
-        .caused_by(cause)
+        let detail = cause.message.trim();
+        let message = if detail.is_empty() {
+            "Original worktree Git index changed or cannot be verified; no stale preparation is accepted".to_owned()
+        } else {
+            format!(
+                "Original worktree Git index changed or cannot be verified; no stale preparation is accepted ({detail})"
+            )
+        };
+        Error::new("StaleRepository", message)
+            .coded("ROSTER_STALE_SOURCE")
+            .caused_by(cause)
     })
 }
 

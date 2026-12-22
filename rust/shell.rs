@@ -5365,6 +5365,7 @@ fn run_banner_git(cwd: &Path, args: &[&str]) -> Result<String, Error> {
         .stdin(std::process::Stdio::null())
         .env_clear();
     let cwd_str = cwd.to_string_lossy();
+    cmd.arg("--no-optional-locks");
     if cfg!(windows)
         && (cwd_str.starts_with(r"\\")
             || cwd_str.starts_with("//")
@@ -5372,6 +5373,7 @@ fn run_banner_git(cwd: &Path, args: &[&str]) -> Result<String, Error> {
     {
         cmd.args(["-c", "safe.directory=*", "-c", "core.filemode=false"]);
     }
+    cmd.env("GIT_OPTIONAL_LOCKS", "0");
     cmd.args(args);
     if let Some(git_dir) = wsl_worktree_git_dir(cwd) {
         cmd.env("GIT_DIR", git_dir).env("GIT_WORK_TREE", cwd);
@@ -20673,8 +20675,147 @@ impl ShellSession {
                     .unwrap_or_else(|| "node".to_owned());
                 let out_res = match cmd_kind.as_str() {
                     "git_status" | "status" => StdCommand::new("git")
-                        .args(["-C", &target_dir.display().to_string(), "status", "-sb"])
+                        .args([
+                            "--no-optional-locks",
+                            "-c",
+                            "safe.directory=*",
+                            "-c",
+                            "core.filemode=false",
+                            "-C",
+                            &target_dir.display().to_string(),
+                            "status",
+                            "-sb",
+                        ])
                         .output(),
+                    "git_init" | "init" => {
+                        if target_dir.join("rust").join("shell.rs").is_file() {
+                            return Value::object(vec![(
+                                "error",
+                                Value::string("Refusing git_init inside Roster source repository"),
+                            )])
+                            .json();
+                        }
+                        match ensure_git_repo_initialized(&target_dir) {
+                            Ok(did) => {
+                                let st = StdCommand::new("git")
+                                    .args([
+                                        "--no-optional-locks",
+                                        "-c",
+                                        "safe.directory=*",
+                                        "-c",
+                                        "core.filemode=false",
+                                        "-C",
+                                        &target_dir.display().to_string(),
+                                        "status",
+                                        "-sb",
+                                    ])
+                                    .output();
+                                let detail = st
+                                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+                                    .unwrap_or_default();
+                                return Value::object(vec![
+                                    ("exit_code", Value::Number(0.0)),
+                                    ("initialized", Value::Boolean(did)),
+                                    (
+                                        "stdout",
+                                        Value::string(&format!(
+                                            "Local-only Git repository ready at {} (no remote configured).\n{detail}",
+                                            target_dir.display()
+                                        )),
+                                    ),
+                                ])
+                                .json();
+                            }
+                            Err(err) => {
+                                return Value::object(vec![
+                                    ("exit_code", Value::Number(1.0)),
+                                    ("error", Value::string(&err.message)),
+                                ])
+                                .json();
+                            }
+                        }
+                    }
+                    "git_worktree_add" | "worktree_add" => {
+                        if target_dir.join("rust").join("shell.rs").is_file() {
+                            return Value::object(vec![(
+                                "error",
+                                Value::string(
+                                    "Refusing git_worktree_add inside Roster source repository",
+                                ),
+                            )])
+                            .json();
+                        }
+                        if let Err(err) = ensure_git_repo_initialized(&target_dir) {
+                            return Value::object(vec![
+                                ("exit_code", Value::Number(1.0)),
+                                ("error", Value::string(&err.message)),
+                            ])
+                            .json();
+                        }
+                        let raw_name = str_arg("name");
+                        let slug_src = if raw_name.is_empty() {
+                            "rust-migration"
+                        } else {
+                            raw_name.as_str()
+                        };
+                        let slug: String = slug_src
+                            .chars()
+                            .map(|c| {
+                                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                                    c.to_ascii_lowercase()
+                                } else {
+                                    '-'
+                                }
+                            })
+                            .collect();
+                        let slug = slug.trim_matches('-');
+                        let slug = if slug.is_empty() {
+                            "worktree-slice"
+                        } else {
+                            slug
+                        };
+                        let wt_dir = target_dir.join(".worktrees").join(slug);
+                        let branch = format!("feat/{slug}");
+                        let _ = fs::create_dir_all(target_dir.join(".worktrees"));
+                        let target_s = target_dir.display().to_string();
+                        let wt_s = wt_dir.display().to_string();
+                        let branch_exists = StdCommand::new("git")
+                            .args([
+                                "--no-optional-locks",
+                                "-c",
+                                "safe.directory=*",
+                                "-c",
+                                "core.filemode=false",
+                                "-C",
+                                &target_s,
+                                "rev-parse",
+                                "--verify",
+                                "--quiet",
+                                &branch,
+                            ])
+                            .output()
+                            .is_ok_and(|o| o.status.success());
+                        let mut wt_args = vec![
+                            "--no-optional-locks",
+                            "-c",
+                            "safe.directory=*",
+                            "-c",
+                            "core.filemode=false",
+                            "-C",
+                            &target_s,
+                            "worktree",
+                            "add",
+                        ];
+                        if !branch_exists {
+                            wt_args.push("-b");
+                            wt_args.push(&branch);
+                            wt_args.push(&wt_s);
+                        } else {
+                            wt_args.push(&wt_s);
+                            wt_args.push(&branch);
+                        }
+                        StdCommand::new("git").args(&wt_args).output()
+                    }
                     "node_build" | "build" => {
                         let script = if target_dir.join("src").join("cli.mjs").is_file() {
                             "src/cli.mjs"
@@ -22069,10 +22210,18 @@ impl ShellSession {
             }
         }
 
+        let wants_local_git_bootstrap = {
+            let l = cleaned.to_ascii_lowercase();
+            l.contains("git init")
+                || l.contains("init the git")
+                || l.contains("initialize git")
+                || l.contains("initialize the git")
+                || l.contains("worktree")
+        };
         if !confirm_after_plan
             && self.live_output
             && self.has_configured_endpoint()
-            && has_git
+            && (has_git || wants_local_git_bootstrap)
             && ask_kind == "slice"
         {
             let asks_rel = self
@@ -26965,14 +27114,19 @@ pub fn run_self_update(
         ));
     }
 
-    let built_bin = install_dir
-        .join("target")
-        .join("release")
-        .join(if cfg!(windows) {
-            "roster.exe"
-        } else {
-            "roster"
-        });
+    let target_root = config::environment_value(environment, "CARGO_TARGET_DIR")
+        .ok()
+        .flatten()
+        .and_then(|t| t.to_utf8().ok())
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from))
+        .unwrap_or_else(|| install_dir.join("target"));
+    let built_bin = target_root.join("release").join(if cfg!(windows) {
+        "roster.exe"
+    } else {
+        "roster"
+    });
     if !built_bin.is_file() {
         return Err(Error::new(
             "Error",
@@ -27741,7 +27895,7 @@ You have direct access to native workspace, file-delivery, verification, and Git
 - `edit_file`: surgically replace an exact unique `old_str` with `new_str` in an existing non-protected file.\n\
 - `search_text`: search across files in a repository or directory for a pattern.\n\
 - `git_inspect`: run read-only Git inspections (`status`, `log`, `branches`, `worktrees`, `ls_files`, `deep_audit`) on any repository.\n\
-- `run_check`: run `node_build` (`node src/cli.mjs` or `node build.mjs`), `node_test` (`node --test`), `git_status`, or `git_commit_push` in a repository and inspect exit code and output.\n\
+- `run_check`: run `node_build` (`node src/cli.mjs` or `node build.mjs`), `node_test` (`node --test`), `git_status`, `git_init` (local-only `git init -b main` + initial commit, no remote), `git_worktree_add` (local-only `.worktrees/<name>` + branch), or `git_commit_push` in a repository and inspect exit code and output.\n\
 - `manage_project_board`: inspect a GitHub Project v2 Kanban board (`list`), batch-create issue cards (`plan_board` with `cards`), create a single GitHub issue card on the board (`create_card`), move a card between `Todo`/`Ready`, `In Progress`, and `Done` (`move_card`, which also closes the GitHub issue when moving to `Done`), or run all pending board cards through 3-seat delivery (`run_board`).\n\
 - `write_report`: write a Markdown report or file to disk when the user asks to generate, save, or place a report/file.\n\
 - `run_roster_command`: run an internal Roster slash command (`/board [N]`, `/fleet list`, `/fleet use <id>`, `/route status`, `/compact`, `/doctor`, `/doctor openshell`, `/status`, `/usage`, `/issues`, `/stats`, `/update --check`).\n\
@@ -28124,12 +28278,18 @@ pub fn nlp_agent_tool_definitions() -> Value {
         ),
         make_tool(
             "run_check",
-            "Run node_build (node src/cli.mjs), node_test (node --test), git_status, or git_commit_push in a repository and return exit code and output.",
+            "Run node_build, node_test, git_status, git_init (local-only), git_worktree_add (local-only), or git_commit_push in a repository and return exit code and output.",
             vec![
                 ("repo", str_prop("Repository path or '.'")),
                 (
                     "command",
-                    str_prop("One of: 'node_build', 'node_test', 'git_status', 'git_commit_push'"),
+                    str_prop(
+                        "One of: 'node_build', 'node_test', 'git_status', 'git_init', 'git_worktree_add', 'git_commit_push'",
+                    ),
+                ),
+                (
+                    "name",
+                    str_prop("Optional worktree/branch slug for git_worktree_add"),
                 ),
             ],
             &["command"],
@@ -31096,21 +31256,28 @@ impl LiveRunInputGuard {
                                 &format!("  ● {}", msg.trim()),
                                 cols.saturating_sub(2).max(20),
                             );
+                            let prev_tray = dock.prev_tray_rows;
+                            let prev_dims = (dock.last_cols, dock.last_rows);
                             push_dock_activity_line(dock, one_line.clone());
                             paint_pinned_thinking_dock_locked(dock, None);
-                            let (_, rows) = terminal_dimensions();
-                            let max_r = rows.saturating_sub(4 + dock.prev_tray_rows).max(1);
-                            let seq = if dock.output_row <= max_r {
-                                let r = dock.output_row.max(1);
-                                dock.output_row += 1;
-                                format!("\x1b[?25l\x1b[1;{max_r}r\x1b[{r};1H\x1b[2K{one_line}")
-                            } else {
-                                format!(
-                                    "\x1b[?25l\x1b[1;{max_r}r\x1b[{max_r};1H\r\n\x1b[{max_r};1H\x1b[2K{one_line}"
-                                )
-                            };
-                            let mut out = std::io::stdout();
-                            let _ = out.write_all(seq.as_bytes()).and_then(|()| out.flush());
+                            let reflowed = cfg!(not(unix))
+                                && (dock.prev_tray_rows != prev_tray
+                                    || (dock.last_cols, dock.last_rows) != prev_dims);
+                            if !reflowed {
+                                let (_, rows) = terminal_dimensions();
+                                let max_r = rows.saturating_sub(4 + dock.prev_tray_rows).max(1);
+                                let seq = if dock.output_row <= max_r {
+                                    let r = dock.output_row.max(1);
+                                    dock.output_row += 1;
+                                    format!("\x1b[?25l\x1b[1;{max_r}r\x1b[{r};1H\x1b[2K{one_line}")
+                                } else {
+                                    format!(
+                                        "\x1b[?25l\x1b[1;{max_r}r\x1b[{max_r};1H\r\n\x1b[{max_r};1H\x1b[2K{one_line}"
+                                    )
+                                };
+                                let mut out = std::io::stdout();
+                                let _ = out.write_all(seq.as_bytes()).and_then(|()| out.flush());
+                            }
                         }
                         paint_pinned_thinking_dock_locked(dock, None);
                     } else if let Some(ref msg) = routed {

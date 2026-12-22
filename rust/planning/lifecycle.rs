@@ -992,7 +992,18 @@ pub async fn tracked_files(
     signal: Option<&CancellationToken>,
 ) -> Result<Vec<String>, Error> {
     let mut command = tokio::process::Command::new("git");
-    command.args(["ls-files", "-z"]).current_dir(worktree);
+    command
+        .args([
+            "--no-optional-locks",
+            "-c",
+            "safe.directory=*",
+            "-c",
+            "core.filemode=false",
+            "ls-files",
+            "-z",
+        ])
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .current_dir(worktree);
     let result = process::execute(
         &mut command,
         process::Limits {
