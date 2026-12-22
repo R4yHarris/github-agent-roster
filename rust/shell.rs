@@ -1346,9 +1346,23 @@ pub struct BackgroundAgentEntry {
     pub finished_at: Option<std::time::Instant>,
     pub output_lines: Vec<String>,
     pub tool_calls: usize,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub attempt: usize,
+    pub parent_attempt_id: Option<usize>,
+    pub delivered_messages: Vec<String>,
     pub steering_inbox: crate::seats::coder::SteeringInbox,
     pub cancel: crate::cancel::CancellationSource,
     pub depends_on: Option<usize>,
+}
+
+#[derive(Clone, Debug)]
+pub struct DistributeRunRecord {
+    pub id: usize,
+    pub timestamp: String,
+    pub strategy: String,
+    pub prompt_preview: String,
+    pub agent_ids: Vec<usize>,
 }
 
 #[derive(Clone, Debug)]
@@ -2474,6 +2488,10 @@ pub struct IncidentRecord {
     pub prompt: String,
     pub recovery_hint: String,
     pub retried: bool,
+    pub model: String,
+    pub profile_id: Option<String>,
+    pub duration_s: f64,
+    pub recovered: bool,
 }
 
 pub type BackgroundAgentRegistry = std::sync::Arc<std::sync::Mutex<Vec<BackgroundAgentEntry>>>;
@@ -2622,23 +2640,74 @@ pub fn is_substantive_engineering_ask(text: &str) -> bool {
     .is_ok_and(|re| re.is_match(trimmed))
 }
 
-pub fn strip_queue_priority_tag(item: &str) -> &str {
+pub fn format_osc_progress(state: u8, percent: Option<u8>) -> String {
+    match percent {
+        Some(pct) => format!("\x1b]9;4;{state};{}\x07", pct.min(100)),
+        None => format!("\x1b]9;4;{state};0\x07"),
+    }
+}
+
+pub fn format_osc_window_title(title: &str) -> String {
+    let clean: String = title
+        .chars()
+        .filter(|&c| !c.is_control())
+        .take(96)
+        .collect();
+    format!("\x1b]0;{clean}\x07")
+}
+
+pub fn queue_policy_is_always(item: &str) -> bool {
     let trimmed = item.trim();
-    trimmed
-        .strip_prefix("[HIGH] ")
-        .or_else(|| trimmed.strip_prefix("[LOW] "))
-        .or_else(|| trimmed.strip_prefix("[NORMAL] "))
-        .unwrap_or(trimmed)
+    trimmed.contains("[ALWAYS]")
+}
+
+pub fn strip_queue_priority_tag(item: &str) -> &str {
+    let mut s = item.trim();
+    loop {
+        if let Some(rest) = s
+            .strip_prefix("[HIGH] ")
+            .or_else(|| s.strip_prefix("[LOW] "))
+            .or_else(|| s.strip_prefix("[NORMAL] "))
+            .or_else(|| s.strip_prefix("[ALWAYS] "))
+            .or_else(|| s.strip_prefix("[ON-SUCCESS] "))
+        {
+            s = rest.trim_start();
+            continue;
+        }
+        break;
+    }
+    s
 }
 
 pub fn queue_priority_rank(item: &str) -> u8 {
     let trimmed = item.trim();
-    if trimmed.starts_with("[HIGH] ") {
+    if trimmed.contains("[HIGH]") {
         0
-    } else if trimmed.starts_with("[LOW] ") {
+    } else if trimmed.contains("[LOW]") {
         2
     } else {
         1
+    }
+}
+
+pub fn format_queue_preview_pill(queue: &[String], paused: bool) -> Option<String> {
+    let first = queue.first()?;
+    let body = strip_queue_priority_tag(first);
+    let mut preview: String = body.chars().take(26).collect();
+    if body.chars().count() > 26 {
+        preview.push('…');
+    }
+    let tag = if first.contains("[HIGH]") {
+        "!"
+    } else if queue_policy_is_always(first) {
+        "∞"
+    } else {
+        ""
+    };
+    if paused {
+        Some(format!("⏸ Q:{} PAUSED · {tag}{preview}", queue.len()))
+    } else {
+        Some(format!("Q:{} · {tag}{preview}", queue.len()))
     }
 }
 
@@ -2705,7 +2774,7 @@ pub fn format_failure_panel(err: &Error, prompt: Option<&str>, color: bool) -> S
         out.push_str(&format!("  → {hint}\n"));
     }
     out.push_str(
-        "  Recovery: /retry · /retry --model <M> · /retry --with \"<hint>\" · /why · /incidents · /doctor\n",
+        "  Recovery: /retry · /retry --failover · /retry --model <M> · /retry --with \"<hint>\" · /why · /incidents · /doctor\n",
     );
     out
 }
@@ -3151,6 +3220,7 @@ struct LiveActivityIndicator {
     session_started: std::time::Instant,
     state: std::sync::Arc<std::sync::Mutex<String>>,
     last_event_at: std::sync::Arc<std::sync::Mutex<std::time::Instant>>,
+    tool_count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     prev_len: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
@@ -3169,11 +3239,13 @@ impl LiveActivityIndicator {
         let turn_started = std::time::Instant::now();
         let state = std::sync::Arc::new(std::sync::Mutex::new(initial_state.to_owned()));
         let last_event_at = std::sync::Arc::new(std::sync::Mutex::new(turn_started));
+        let tool_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let prev_len = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let handle = if live_output && verbosity != Verbosity::Quiet {
             let st_c = std::sync::Arc::clone(&state);
             let ev_c = std::sync::Arc::clone(&last_event_at);
+            let tc_c = std::sync::Arc::clone(&tool_count);
             let prev_c = std::sync::Arc::clone(&prev_len);
             let stop_c = std::sync::Arc::clone(&stop);
             let model_c = model.clone();
@@ -3183,13 +3255,24 @@ impl LiveActivityIndicator {
                 if color {
                     let _guard = stdout_draw_lock().lock();
                     let mut out = std::io::stdout();
-                    let _ = out.write_all(b"\x1b[?25l").and_then(|()| out.flush());
+                    let osc = format!(
+                        "\x1b[?25l{}{}",
+                        format_osc_progress(3, None),
+                        format_osc_window_title(&format!("● Roster · {model_c}"))
+                    );
+                    let _ = out.write_all(osc.as_bytes()).and_then(|()| out.flush());
                 }
                 while !stop_c.load(std::sync::atomic::Ordering::Relaxed) {
                     let frame = FRAMES[tick % FRAMES.len()];
                     let cur_state = match st_c.lock() {
                         Ok(g) => g.clone(),
                         Err(p) => p.into_inner().clone(),
+                    };
+                    let tools_n = tc_c.load(std::sync::atomic::Ordering::Relaxed);
+                    let display_state = if tools_n > 0 {
+                        format!("{cur_state} · {tools_n} tools")
+                    } else {
+                        cur_state
                     };
                     let idle_secs = match ev_c.lock() {
                         Ok(g) => g.elapsed().as_secs(),
@@ -3200,7 +3283,7 @@ impl LiveActivityIndicator {
                     let cols = terminal_columns();
                     let (rendered, vis_len) = format_spinner_line_with_idle(
                         frame,
-                        &cur_state,
+                        &display_state,
                         (&turn_s, &sess_s),
                         &model_c,
                         cols,
@@ -3243,6 +3326,7 @@ impl LiveActivityIndicator {
             session_started,
             state,
             last_event_at,
+            tool_count,
             prev_len,
             stop,
             handle,
@@ -3264,6 +3348,10 @@ impl LiveActivityIndicator {
         match self.last_event_at.lock() {
             Ok(mut g) => *g = std::time::Instant::now(),
             Err(p) => *p.into_inner() = std::time::Instant::now(),
+        }
+        if tag.eq_ignore_ascii_case("tool") || tag.to_ascii_lowercase().contains("tool") {
+            self.tool_count
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         if !self.live_output || self.verbosity < min_level {
             return;
@@ -3337,6 +3425,12 @@ impl LiveActivityIndicator {
                 Ok(g) => g.is_some(),
                 Err(p) => p.into_inner().is_some(),
             };
+            if self.color {
+                let mut out = std::io::stdout();
+                let _ = out
+                    .write_all(format_osc_progress(0, None).as_bytes())
+                    .and_then(|()| out.flush());
+            }
             if is_docked {
                 return;
             }
@@ -5872,6 +5966,11 @@ pub struct ShellSession {
     pub incidents: Vec<IncidentRecord>,
     pub fleet_routes: std::collections::BTreeMap<String, String>,
     pub fleet_failures: std::collections::BTreeMap<String, usize>,
+    pub fleet_failover: Vec<String>,
+    pub fleet_auto_failover: bool,
+    pub agent_concurrency_limit: usize,
+    pub fleet_slot_overrides: std::collections::BTreeMap<String, usize>,
+    pub distribute_runs: Vec<DistributeRunRecord>,
     pub clarify_mode: String,
     pub clarify_timeout_secs: u64,
     pub clarify_history: Vec<ClarificationRecord>,
@@ -6100,6 +6199,11 @@ impl ShellSession {
             incidents: Vec::new(),
             fleet_routes: std::collections::BTreeMap::new(),
             fleet_failures: std::collections::BTreeMap::new(),
+            fleet_failover: Vec::new(),
+            fleet_auto_failover: false,
+            agent_concurrency_limit: 6,
+            fleet_slot_overrides: std::collections::BTreeMap::new(),
+            distribute_runs: Vec::new(),
             clarify_mode: "smart".to_owned(),
             clarify_timeout_secs: 0,
             clarify_history: Vec::new(),
@@ -6521,6 +6625,10 @@ impl ShellSession {
     }
 
     pub async fn dispatch_line(&mut self, line: &str) -> Result<ShellAction, Error> {
+        Box::pin(self.dispatch_line_inner(line)).await
+    }
+
+    async fn dispatch_line_inner(&mut self, line: &str) -> Result<ShellAction, Error> {
         if let Some(secret_name) = self.pending_secret.take() {
             let value = line.strip_suffix('\r').unwrap_or(line);
             let vault = crate::vault::FileVault::from_environment(&self.environment)?;
@@ -7348,7 +7456,72 @@ impl ShellSession {
                         ),
                     ]);
                     let mut out = format_session_status(&state_val, Some(&self.environment))?;
-                    out.push_str(&format!("Verbosity: {}\n", self.verbosity.as_str()));
+                    out.push_str(&format!(
+                        "Verbosity: {} | State: {} | Session: {}\n",
+                        self.verbosity.as_str(),
+                        self.last_turn_state,
+                        format_elapsed_compact(self.session_started_at.elapsed().as_secs_f64())
+                    ));
+                    let (ag_run, ag_q, ag_wait, ag_done, ag_fail) = match self.bg_agents.lock() {
+                        Ok(g) => (
+                            g.iter().filter(|a| a.status == "running").count(),
+                            g.iter().filter(|a| a.status == "queued").count(),
+                            g.iter().filter(|a| a.status == "waiting").count(),
+                            g.iter().filter(|a| a.status == "done").count(),
+                            g.iter().filter(|a| a.status == "failed").count(),
+                        ),
+                        Err(p) => {
+                            let g = p.into_inner();
+                            (
+                                g.iter().filter(|a| a.status == "running").count(),
+                                g.iter().filter(|a| a.status == "queued").count(),
+                                g.iter().filter(|a| a.status == "waiting").count(),
+                                g.iter().filter(|a| a.status == "done").count(),
+                                g.iter().filter(|a| a.status == "failed").count(),
+                            )
+                        }
+                    };
+                    let open_inc = self.incidents.iter().filter(|i| !i.recovered).count();
+                    let failover_desc = if self.fleet_failover.is_empty() {
+                        "none".to_owned()
+                    } else {
+                        format!(
+                            "{} (auto:{})",
+                            self.fleet_failover.join(" -> "),
+                            if self.fleet_auto_failover {
+                                "on"
+                            } else {
+                                "off"
+                            }
+                        )
+                    };
+                    out.push_str(&format!(
+                        "Agents: {ag_run}/{} running · {ag_q} queued · {ag_wait} waiting · {ag_done} done · {ag_fail} failed | Incidents: {open_inc} open / {} total\n",
+                        self.agent_concurrency_limit,
+                        self.incidents.len()
+                    ));
+                    out.push_str(&format!("Failover chain: {failover_desc}\n"));
+                    if !self.turn_history.is_empty() {
+                        let total_ms: u64 = self.turn_history.iter().map(|t| t.duration_ms).sum();
+                        let avg_s = (total_ms as f64 / self.turn_history.len() as f64) / 1000.0;
+                        let tok_str = if self.session_prompt_tokens > 0
+                            || self.session_completion_tokens > 0
+                        {
+                            format!(
+                                "{} in / {} out",
+                                format_context_compact(self.session_prompt_tokens),
+                                format_context_compact(self.session_completion_tokens)
+                            )
+                        } else {
+                            "unknown".to_owned()
+                        };
+                        out.push_str(&format!(
+                            "Turns: {} (avg {}) · Tool calls: {} · Measured tokens: {tok_str}\n",
+                            self.turn_history.len(),
+                            format_elapsed_compact(avg_s),
+                            self.session_tool_calls
+                        ));
+                    }
                     let steer_count = match self.steering_inbox.lock() {
                         Ok(guard) => guard.len(),
                         Err(poisoned) => poisoned.into_inner().len(),
@@ -7821,6 +7994,46 @@ impl ShellSession {
                         self.handle_fleet_route_command(rest)?,
                     ));
                 }
+                if sub == "failover" {
+                    let rest = raw_args
+                        .trim()
+                        .strip_prefix("failover")
+                        .unwrap_or("")
+                        .trim();
+                    return Ok(ShellAction::Continue(
+                        self.handle_fleet_failover_command(rest)?,
+                    ));
+                }
+                if sub == "reset" {
+                    let rest = raw_args.trim().strip_prefix("reset").unwrap_or("").trim();
+                    return Ok(ShellAction::Continue(
+                        self.handle_fleet_reset_command(rest)?,
+                    ));
+                }
+                if sub == "explain" {
+                    let rest = raw_args.trim().strip_prefix("explain").unwrap_or("").trim();
+                    return Ok(ShellAction::Continue(
+                        self.handle_fleet_explain_command(rest)?,
+                    ));
+                }
+                if sub == "budget" || sub == "quota" {
+                    let rest = raw_args.trim().strip_prefix(sub).unwrap_or("").trim();
+                    return Ok(ShellAction::Continue(
+                        self.handle_fleet_budget_command(rest)?,
+                    ));
+                }
+                if sub == "compare" || sub == "scorecard" {
+                    let rest = raw_args.trim().strip_prefix(sub).unwrap_or("").trim();
+                    return Ok(ShellAction::Continue(
+                        self.handle_fleet_compare_command(rest)?,
+                    ));
+                }
+                if sub == "judge" || sub == "synthesize" {
+                    let rest = raw_args.trim().strip_prefix(sub).unwrap_or("").trim();
+                    return Ok(ShellAction::Continue(
+                        self.handle_fleet_judge_command(rest)?,
+                    ));
+                }
                 if sub == "balance" {
                     return Ok(ShellAction::Continue(self.handle_fleet_balance_command()?));
                 }
@@ -8270,264 +8483,7 @@ impl ShellSession {
                 }
                 Ok(ShellAction::Continue(out))
             }
-            "queue" => {
-                if raw_args.is_empty() || raw_args == "list" {
-                    if self.ask_queue.is_empty() {
-                        return Ok(ShellAction::Continue("No Asks queued.\n".to_owned()));
-                    }
-                    let mut out = if self.queue_paused {
-                        String::from("[Queue paused — use /queue resume or /queue run]\n")
-                    } else {
-                        String::new()
-                    };
-                    for (idx, ask) in self.ask_queue.iter().enumerate() {
-                        out.push_str(&format!("{}. {ask}\n", idx + 1));
-                    }
-                    return Ok(ShellAction::Continue(out));
-                }
-                if raw_args == "clear" {
-                    self.ask_queue.clear();
-                    let _ = self.save_queue();
-                    return Ok(ShellAction::Continue("Ask queue cleared.\n".to_owned()));
-                }
-                if raw_args == "pop" {
-                    return Ok(ShellAction::Continue(match self.ask_queue.pop() {
-                        Some(removed) => {
-                            let _ = self.save_queue();
-                            format!("Removed last queued Ask: {removed}\n")
-                        }
-                        None => "No Asks queued.\n".to_owned(),
-                    }));
-                }
-                if raw_args == "pause" {
-                    self.queue_paused = true;
-                    return Ok(ShellAction::Continue(format!(
-                        "Ask queue paused ({} pending). Use /queue resume or /queue run.\n",
-                        self.ask_queue.len()
-                    )));
-                }
-                if raw_args == "resume" {
-                    self.queue_paused = false;
-                    return Ok(ShellAction::Continue(format!(
-                        "Ask queue resumed ({} pending).\n",
-                        self.ask_queue.len()
-                    )));
-                }
-                if raw_args == "step" {
-                    if self.ask_queue.is_empty() {
-                        return Ok(ShellAction::Continue("No Asks queued.\n".to_owned()));
-                    }
-                    let next = self.ask_queue.remove(0);
-                    let _ = self.save_queue();
-                    self.queue_paused = true;
-                    let clean_ask = strip_queue_priority_tag(&next);
-                    let out = self.run_ask_text(clean_ask).await?;
-                    return Ok(ShellAction::Continue(format!(
-                        "[Queue step] Executed 1 Ask ({} remaining, queue kept paused): {next}\n{out}",
-                        self.ask_queue.len()
-                    )));
-                }
-                if raw_args == "run" {
-                    if self.ask_queue.is_empty() {
-                        return Ok(ShellAction::Continue("No Asks queued.\n".to_owned()));
-                    }
-                    let next = self.ask_queue.remove(0);
-                    let _ = self.save_queue();
-                    let clean_ask = strip_queue_priority_tag(&next);
-                    let out = self.run_ask_text(clean_ask).await?;
-                    return Ok(ShellAction::Continue(format!(
-                        "Starting queued Ask: {next}\n{out}"
-                    )));
-                }
-                if raw_args == "run-all" || raw_args.starts_with("run-all ") {
-                    if self.ask_queue.is_empty() {
-                        return Ok(ShellAction::Continue("No Asks queued.\n".to_owned()));
-                    }
-                    let max_par = raw_args
-                        .split_whitespace()
-                        .skip_while(|t| *t != "--parallel")
-                        .nth(1)
-                        .and_then(|n| n.parse::<usize>().ok())
-                        .unwrap_or(4)
-                        .clamp(1, 8);
-                    let count = self.ask_queue.len().min(max_par);
-                    let batch: Vec<String> = self.ask_queue.drain(0..count).collect();
-                    let _ = self.save_queue();
-                    let mut out = format!(
-                        "⚡ Launching {} queued Ask(s) in parallel (cap {max_par}, {} still queued):\n",
-                        batch.len(),
-                        self.ask_queue.len()
-                    );
-                    for (i, item) in batch.iter().enumerate() {
-                        let clean_ask = strip_queue_priority_tag(item);
-                        let spawned =
-                            self.spawn_bg_agent_with_options(clean_ask, None, "worker")?;
-                        let first = spawned.lines().next().unwrap_or(&spawned);
-                        out.push_str(&format!("  [{}/{}] {first}\n", i + 1, batch.len()));
-                    }
-                    out.push_str("Monitor live: /agents top · Wait all: /agents wait all\n");
-                    return Ok(ShellAction::Continue(out));
-                }
-                if let Some(prio_args) = raw_args.strip_prefix("priority ").map(str::trim) {
-                    let mut sp = prio_args.split_whitespace();
-                    let idx_opt = sp
-                        .next()
-                        .and_then(|s| s.trim_start_matches('#').parse::<usize>().ok());
-                    let tier_opt = sp.next().map(str::to_ascii_lowercase);
-                    if let (Some(idx), Some(tier)) = (idx_opt, tier_opt)
-                        && idx >= 1
-                        && idx <= self.ask_queue.len()
-                        && matches!(tier.as_str(), "high" | "normal" | "low")
-                    {
-                        let base = strip_queue_priority_tag(&self.ask_queue[idx - 1]).to_owned();
-                        let tagged = match tier.as_str() {
-                            "high" => format!("[HIGH] {base}"),
-                            "low" => format!("[LOW] {base}"),
-                            _ => base,
-                        };
-                        self.ask_queue[idx - 1] = tagged.clone();
-                        sort_ask_queue_by_priority(&mut self.ask_queue);
-                        let _ = self.save_queue();
-                        return Ok(ShellAction::Continue(format!(
-                            "Set queued Ask #{idx} priority -> {tier}: {tagged}\n"
-                        )));
-                    }
-                    return Err(Error::type_error(
-                        "Use /queue priority <N> <high|normal|low>.",
-                    ));
-                }
-                if let Some(num_str) = raw_args
-                    .strip_prefix("promote ")
-                    .or_else(|| raw_args.strip_prefix("next "))
-                    .map(str::trim)
-                {
-                    if let Ok(idx) = num_str.trim_start_matches('#').parse::<usize>()
-                        && idx >= 1
-                        && idx <= self.ask_queue.len()
-                    {
-                        let item = self.ask_queue.remove(idx - 1);
-                        self.ask_queue.insert(0, item.clone());
-                        let _ = self.save_queue();
-                        return Ok(ShellAction::Continue(format!(
-                            "Promoted queued Ask {idx} -> 1: {item}\n"
-                        )));
-                    }
-                    return Err(Error::type_error(
-                        "Use /queue promote <N> with a valid queue position. Use /queue list.",
-                    ));
-                }
-                if let Some(move_args) = raw_args.strip_prefix("move ").map(str::trim) {
-                    let mut nums = move_args.split_whitespace();
-                    let from_idx = nums
-                        .next()
-                        .and_then(|s| s.trim_start_matches('#').parse::<usize>().ok());
-                    let to_idx = nums
-                        .next()
-                        .and_then(|s| s.trim_start_matches('#').parse::<usize>().ok());
-                    if let (Some(f), Some(t)) = (from_idx, to_idx)
-                        && f >= 1
-                        && f <= self.ask_queue.len()
-                        && t >= 1
-                        && t <= self.ask_queue.len()
-                    {
-                        let item = self.ask_queue.remove(f - 1);
-                        self.ask_queue.insert(t - 1, item.clone());
-                        let _ = self.save_queue();
-                        return Ok(ShellAction::Continue(format!(
-                            "Moved queued Ask {f} -> {t}: {item}\n"
-                        )));
-                    }
-                    return Err(Error::type_error("Use /queue move <FROM> <TO>."));
-                }
-                if let Some(edit_args) = raw_args.strip_prefix("edit ").map(str::trim) {
-                    if let Some((num_str, replacement)) = edit_args.split_once(char::is_whitespace)
-                        && let Ok(idx) = num_str.trim().parse::<usize>()
-                        && idx >= 1
-                        && idx <= self.ask_queue.len()
-                        && !replacement.trim().is_empty()
-                    {
-                        let updated = replacement.trim().to_owned();
-                        self.ask_queue[idx - 1] = updated.clone();
-                        let _ = self.save_queue();
-                        return Ok(ShellAction::Continue(format!(
-                            "Updated queued Ask #{idx}: {updated}\n"
-                        )));
-                    }
-                    return Err(Error::type_error(
-                        "Use /queue edit N <NEW_ASK> with a valid queue position. Use /queue list.",
-                    ));
-                }
-                if let Some(num_str) = raw_args.strip_prefix("next ").map(str::trim) {
-                    if let Ok(idx) = num_str.parse::<usize>()
-                        && idx >= 1
-                        && idx <= self.ask_queue.len()
-                    {
-                        let item = self.ask_queue.remove(idx - 1);
-                        self.ask_queue.insert(0, item.clone());
-                        let _ = self.save_queue();
-                        return Ok(ShellAction::Continue(format!(
-                            "Promoted queued Ask {idx} -> 1: {item}\n"
-                        )));
-                    }
-                    return Err(Error::type_error(
-                        "Use /queue next N with a valid queue position. Use /queue list.",
-                    ));
-                }
-                if let Some(move_args) = raw_args.strip_prefix("move ").map(str::trim) {
-                    let parts: Vec<&str> = move_args.split_whitespace().collect();
-                    if parts.len() == 2
-                        && let (Ok(from), Ok(to)) =
-                            (parts[0].parse::<usize>(), parts[1].parse::<usize>())
-                        && from >= 1
-                        && to >= 1
-                        && from <= self.ask_queue.len()
-                        && to <= self.ask_queue.len()
-                    {
-                        let item = self.ask_queue.remove(from - 1);
-                        self.ask_queue.insert(to - 1, item.clone());
-                        let _ = self.save_queue();
-                        return Ok(ShellAction::Continue(format!(
-                            "Moved queued Ask {from} -> {to}: {item}\n"
-                        )));
-                    }
-                    return Err(Error::type_error(
-                        "Use /queue move FROM TO with valid queue positions. Use /queue list.",
-                    ));
-                }
-                if let Some(num_str) = raw_args.strip_prefix("drop ").map(str::trim) {
-                    if let Ok(idx) = num_str.parse::<usize>() {
-                        if (1..=16).contains(&idx) {
-                            if idx > self.ask_queue.len() {
-                                return Err(Error::type_error(
-                                    "No queued Ask at that number. Use /queue list.",
-                                ));
-                            }
-                            let removed = self.ask_queue.remove(idx - 1);
-                            let _ = self.save_queue();
-                            return Ok(ShellAction::Continue(format!(
-                                "Dropped {idx}. {removed}\n"
-                            )));
-                        }
-                    }
-                }
-                if raw_args.len() > 4096 || self.redact_text(raw_args)? != raw_args {
-                    return Err(Error::type_error(
-                        "Queued Ask is empty, longer than 4096 characters, or contains secret material.",
-                    ));
-                }
-                if self.ask_queue.len() >= 16 {
-                    return Err(Error::type_error(
-                        "Ask queue is full (16). Use /queue drop N or /queue clear.",
-                    ));
-                }
-                self.ask_queue.push(raw_args.to_owned());
-                let _ = self.save_queue();
-                let preview: String = raw_args.chars().take(120).collect();
-                Ok(ShellAction::Continue(format!(
-                    "Queued Ask {}: {preview}\n",
-                    self.ask_queue.len()
-                )))
-            }
+            "queue" => Box::pin(self.handle_queue_command(raw_args)).await,
             "clarify" => {
                 let root = self.current_root();
                 let api_key_env = self.api_key_env();
@@ -9631,132 +9587,7 @@ impl ShellSession {
             }
             "run" | "review" | "retry" => {
                 if command == "retry" {
-                    let mut rest = raw_args.trim();
-                    let mut incident_id: Option<usize> = None;
-                    let mut model_override: Option<String> = None;
-                    let mut hint_override: Option<String> = None;
-                    while !rest.is_empty() {
-                        if let Some(after) = rest.strip_prefix("--model ") {
-                            let mut sp = after.trim_start().splitn(2, char::is_whitespace);
-                            let val = sp.next().unwrap_or("").trim();
-                            if val.is_empty() {
-                                return Err(Error::type_error(
-                                    "Use /retry [#N] [--model MODEL_OR_PROFILE] [--with HINT].",
-                                ));
-                            }
-                            model_override = Some(val.to_owned());
-                            rest = sp.next().unwrap_or("").trim();
-                            continue;
-                        }
-                        if let Some(after) = rest.strip_prefix("--with ") {
-                            let hint_val = after.trim().trim_matches('"').trim_matches('\'');
-                            if hint_val.is_empty() {
-                                return Err(Error::type_error(
-                                    "Use /retry [--model M] --with \"<HINT>\".",
-                                ));
-                            }
-                            hint_override = Some(hint_val.to_owned());
-                            break;
-                        }
-                        let mut sp = rest.splitn(2, char::is_whitespace);
-                        let tok = sp.next().unwrap_or("").trim();
-                        if let Ok(id) = tok.trim_start_matches('#').parse::<usize>()
-                            && incident_id.is_none()
-                        {
-                            incident_id = Some(id);
-                            rest = sp.next().unwrap_or("").trim();
-                            continue;
-                        }
-                        return Err(Error::type_error(
-                            "Use /retry [#N] [--model MODEL_OR_PROFILE] [--with \"<HINT>\"].",
-                        ));
-                    }
-                    let target_prompt = if let Some(inc_id) = incident_id {
-                        let inc = self
-                            .incidents
-                            .iter_mut()
-                            .find(|i| i.id == inc_id)
-                            .ok_or_else(|| {
-                                Error::new("Error", format!("Incident #{inc_id} not found."))
-                            })?;
-                        inc.retried = true;
-                        Some(inc.prompt.clone())
-                    } else if let Some(failed) = self.last_failed_prompt.clone() {
-                        if let Some(last_inc) = self.incidents.last_mut() {
-                            last_inc.retried = true;
-                        }
-                        self.last_failed_prompt = None;
-                        Some(failed)
-                    } else {
-                        None
-                    };
-                    let prev_cfg = self.config.clone();
-                    let prev_prof = self.fleet_profile_id.clone();
-                    let mut switched_note = String::new();
-                    if let Some(ref target_m) = model_override {
-                        let root = self.current_root();
-                        let loaded = crate::fleet::load_with_env(
-                            &root,
-                            Some(&self.installation),
-                            Some(&self.environment),
-                        )
-                        .ok();
-                        if let Some(ref fl) = loaded
-                            && let Ok(prof) =
-                                crate::fleet::get_profile(fl, &Value::string(target_m))
-                            && let Ok(next_cfg) =
-                                crate::fleet::with_profile(&self.config, prof.as_value())
-                        {
-                            self.config = next_cfg;
-                            self.fleet_profile_id = Some(target_m.clone());
-                            self.sync_model_display();
-                            switched_note = format!("[Retry profile override: {target_m}]\n");
-                        } else {
-                            let mut llm = self
-                                .config
-                                .get("llm")
-                                .cloned()
-                                .unwrap_or_else(|| Value::object(Vec::new()));
-                            let _ = domain::put(&mut llm, "model", Value::string(target_m));
-                            let _ = domain::put(&mut self.config, "llm", llm);
-                            self.sync_model_display();
-                            switched_note = format!("[Retry model override: {target_m}]\n");
-                        }
-                    }
-                    let res = if let Some(mut prompt) = target_prompt {
-                        if let Some(ref hint) = hint_override
-                            && !prompt.trim_start().starts_with('/')
-                            && !prompt.trim_start().starts_with('!')
-                        {
-                            prompt = format!("{prompt}\n\nAdditional recovery guidance: {hint}");
-                        }
-                        Box::pin(self.dispatch_line(&prompt)).await
-                    } else if self.last_ask_file.is_some() {
-                        self.execute_local_ask_delivery()
-                            .await
-                            .map(ShellAction::Continue)
-                    } else if let Some(mut ask_text) = self.last_ask_text.clone() {
-                        if let Some(ref hint) = hint_override {
-                            ask_text =
-                                format!("{ask_text}\n\nAdditional recovery guidance: {hint}");
-                        }
-                        self.run_ask_text(&ask_text)
-                            .await
-                            .map(ShellAction::Continue)
-                    } else {
-                        Err(Error::new("Error", "No previous command to retry."))
-                    };
-                    if model_override.is_some() {
-                        self.config = prev_cfg;
-                        self.fleet_profile_id = prev_prof;
-                        self.sync_model_display();
-                    }
-                    return match res? {
-                        ShellAction::Continue(out) => {
-                            Ok(ShellAction::Continue(format!("{switched_note}{out}")))
-                        }
-                        other => Ok(other),
-                    };
+                    return Box::pin(self.handle_retry_command(raw_args)).await;
                 }
                 if command == "review" {
                     let out = self.handle_review_command(raw_args)?;
@@ -10682,6 +10513,28 @@ impl ShellSession {
         depends_on: Option<usize>,
         repo_override: Option<PathBuf>,
     ) -> Result<String, Error> {
+        self.spawn_bg_agent_attempt(
+            bg_prompt,
+            profile_override,
+            role,
+            depends_on,
+            repo_override,
+            1,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_bg_agent_attempt(
+        &mut self,
+        bg_prompt: &str,
+        profile_override: Option<&str>,
+        role: &str,
+        depends_on: Option<usize>,
+        repo_override: Option<PathBuf>,
+        attempt: usize,
+        parent_attempt_id: Option<usize>,
+    ) -> Result<String, Error> {
         let bg_prompt = bg_prompt.trim();
         if bg_prompt.is_empty() {
             return Err(Error::type_error(
@@ -10712,29 +10565,41 @@ impl ShellSession {
         let bg_pins = self.pinned_files.clone();
         let bg_deny = self.deny_rules.clone();
         let bg_allow = self.allow_rules.clone();
+        let concurrency_cap = self.agent_concurrency_limit.clamp(1, 16);
         let bg_steering: crate::seats::coder::SteeringInbox =
             std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
         let bg_cancel = crate::cancel::CancellationSource::default();
         let registry = std::sync::Arc::clone(&self.bg_agents);
         let role_owned = role.to_owned();
-        let initial_status = if depends_on.is_some() {
-            "waiting".to_owned()
-        } else {
-            "running".to_owned()
-        };
-        let agent_id = {
+        let (agent_id, initial_status) = {
             let mut guard = match registry.lock() {
                 Ok(g) => g,
                 Err(p) => p.into_inner(),
+            };
+            let running_now = guard.iter().filter(|e| e.status == "running").count();
+            let init_st = if depends_on.is_some() {
+                "waiting".to_owned()
+            } else if running_now >= concurrency_cap {
+                "queued".to_owned()
+            } else {
+                "running".to_owned()
             };
             let next_id = guard.iter().map(|e| e.id).max().unwrap_or(0) + 1;
             let dep_note = depends_on
                 .map(|d| format!(" after=#{d}"))
                 .unwrap_or_default();
+            let attempt_note = if attempt > 1 {
+                format!(
+                    " attempt=#{attempt} (retry of #{})",
+                    parent_attempt_id.unwrap_or(0)
+                )
+            } else {
+                String::new()
+            };
             guard.push(BackgroundAgentEntry {
                 id: next_id,
                 prompt: bg_prompt.to_owned(),
-                status: initial_status,
+                status: init_st.clone(),
                 role: role_owned.clone(),
                 profile_id: bg_fleet.clone(),
                 model: bg_model.clone(),
@@ -10742,16 +10607,21 @@ impl ShellSession {
                 started_at: std::time::Instant::now(),
                 finished_at: None,
                 output_lines: vec![format!(
-                    "[started] role={role_owned} profile={} model={bg_model}{dep_note} workspace={}",
+                    "[started] role={role_owned} profile={} model={bg_model}{dep_note}{attempt_note} state={init_st} workspace={}",
                     bg_fleet.as_deref().unwrap_or("default"),
                     bg_cwd.display()
                 )],
                 tool_calls: 0,
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                attempt,
+                parent_attempt_id,
+                delivered_messages: Vec::new(),
                 steering_inbox: std::sync::Arc::clone(&bg_steering),
                 cancel: bg_cancel.clone(),
                 depends_on,
             });
-            next_id
+            (next_id, init_st)
         };
         ACTIVE_BG_AGENT_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let prompt_owned = bg_prompt.to_owned();
@@ -10759,6 +10629,7 @@ impl ShellSession {
         let registry_bg = std::sync::Arc::clone(&registry);
         let bg_steering_task = std::sync::Arc::clone(&bg_steering);
         let profile_label = bg_fleet.clone().unwrap_or_else(|| "default".to_owned());
+        let needs_slot_wait = initial_status == "queued" || depends_on.is_some();
         std::thread::spawn(move || {
             let mut effective_prompt = prompt_owned;
             if let Some(dep_id) = depends_on {
@@ -10821,9 +10692,8 @@ impl ShellSession {
                         Err(p) => p.into_inner(),
                     };
                     if let Some(entry) = guard.iter_mut().find(|e| e.id == agent_id) {
-                        entry.status = "running".to_owned();
                         entry.output_lines.push(format!(
-                            "[unblocked] Dependency #{dep_id} completed; starting execution."
+                            "[unblocked] Dependency #{dep_id} completed; requesting execution slot."
                         ));
                     }
                 }
@@ -10834,6 +10704,56 @@ impl ShellSession {
                     effective_prompt = format!(
                         "Upstream sub-agent #{dep_id} output:\n{dep_output}\n\nNext stage task:\n{effective_prompt}"
                     );
+                }
+            }
+            if needs_slot_wait {
+                loop {
+                    if bg_cancel.token().reason().ok().flatten().is_some() {
+                        ACTIVE_BG_AGENT_COUNT.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                        let mut guard = match registry_bg.lock() {
+                            Ok(g) => g,
+                            Err(p) => p.into_inner(),
+                        };
+                        if let Some(entry) = guard.iter_mut().find(|e| e.id == agent_id) {
+                            entry.finished_at = Some(std::time::Instant::now());
+                            entry.status = "cancelled".to_owned();
+                            entry.output_lines.push(
+                                "[cancelled] Cancelled while waiting for agent slot.".to_owned(),
+                            );
+                        }
+                        return;
+                    }
+                    let acquired = {
+                        let mut guard = match registry_bg.lock() {
+                            Ok(g) => g,
+                            Err(p) => p.into_inner(),
+                        };
+                        let running_others = guard
+                            .iter()
+                            .filter(|e| e.id != agent_id && e.status == "running")
+                            .count();
+                        if running_others < concurrency_cap {
+                            if let Some(entry) = guard.iter_mut().find(|e| e.id == agent_id) {
+                                entry.status = "running".to_owned();
+                                entry.output_lines.push(format!(
+                                    "[acquired] Slot {}/{concurrency_cap}; starting execution.",
+                                    running_others + 1
+                                ));
+                            }
+                            true
+                        } else {
+                            if let Some(entry) = guard.iter_mut().find(|e| e.id == agent_id)
+                                && entry.status != "queued"
+                            {
+                                entry.status = "queued".to_owned();
+                            }
+                            false
+                        }
+                    };
+                    if acquired {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(60));
                 }
             }
             let rt = tokio::runtime::Builder::new_current_thread()
@@ -10860,13 +10780,20 @@ impl ShellSession {
                                 }
                                 r = child.dispatch_line(&effective_prompt) => r,
                             };
-                            (res, child.session_tool_calls)
+                            (
+                                res,
+                                child.session_tool_calls,
+                                child.session_prompt_tokens,
+                                child.session_completion_tokens,
+                            )
                         }
-                        Err(e) => (Err(e), 0),
+                        Err(e) => (Err(e), 0, 0, 0),
                     }
                 }),
                 Err(e) => (
                     Err(Error::new("Error", format!("Background runtime error: {e}"))),
+                    0,
+                    0,
                     0,
                 ),
             };
@@ -10878,6 +10805,8 @@ impl ShellSession {
             if let Some(entry) = guard.iter_mut().find(|e| e.id == agent_id) {
                 entry.finished_at = Some(std::time::Instant::now());
                 entry.tool_calls = outcome.1;
+                entry.prompt_tokens = outcome.2;
+                entry.completion_tokens = outcome.3;
                 match outcome.0 {
                     Ok(ShellAction::Continue(text)) => {
                         entry.status = "done".to_owned();
@@ -10903,13 +10832,576 @@ impl ShellSession {
         let dep_banner = depends_on
             .map(|d| format!(" · waits for #{d}"))
             .unwrap_or_default();
+        let state_banner = if initial_status == "queued" {
+            format!("queued — cap {concurrency_cap}")
+        } else {
+            format!("{active_total}/{concurrency_cap} active")
+        };
+        let attempt_banner = if attempt > 1 {
+            format!(" · attempt #{attempt}")
+        } else {
+            String::new()
+        };
         self.record_event(format!(
-            "bg: spawned #{agent_id} [{role_owned}@{profile_label}{dep_banner}] ({active_total} active)"
+            "bg: spawned #{agent_id} [{role_owned}@{profile_label}{dep_banner}{attempt_banner}] ({state_banner})"
         ));
         Ok(format!(
-            "⚡ Spawned sub-agent #{agent_id} [{role_owned} · {profile_label} · {bg_model}{dep_banner}] ({active_total} running) in {}\n  Prompt: {bg_prompt}\n  Dashboard: /agents top · Tree: /agents tree · Logs: /agents logs {agent_id} · Cancel: /agents kill {agent_id}\n",
+            "⚡ Spawned sub-agent #{agent_id} [{role_owned} · {profile_label} · {bg_model}{dep_banner}{attempt_banner}] ({state_banner}) in {}\n  Prompt: {bg_prompt}\n  Dashboard: /agents top · Tree: /agents tree · Logs: /agents logs {agent_id} · Limit: /agents limit · Cancel: /agents kill {agent_id}\n",
             bg_cwd.display()
         ))
+    }
+
+    async fn handle_queue_command(&mut self, raw_args: &str) -> Result<ShellAction, Error> {
+        if raw_args.is_empty() || raw_args == "list" {
+            if self.ask_queue.is_empty() {
+                return Ok(ShellAction::Continue("No Asks queued.\n".to_owned()));
+            }
+            let mut out = if self.queue_paused {
+                String::from("[Queue paused — use /queue resume or /queue run]\n")
+            } else {
+                String::new()
+            };
+            for (idx, ask) in self.ask_queue.iter().enumerate() {
+                out.push_str(&format!("{}. {ask}\n", idx + 1));
+            }
+            return Ok(ShellAction::Continue(out));
+        }
+        if raw_args == "clear" {
+            self.ask_queue.clear();
+            let _ = self.save_queue();
+            return Ok(ShellAction::Continue("Ask queue cleared.\n".to_owned()));
+        }
+        if raw_args == "pop" {
+            return Ok(ShellAction::Continue(match self.ask_queue.pop() {
+                Some(removed) => {
+                    let _ = self.save_queue();
+                    format!("Removed last queued Ask: {removed}\n")
+                }
+                None => "No Asks queued.\n".to_owned(),
+            }));
+        }
+        if raw_args == "pause" {
+            self.queue_paused = true;
+            return Ok(ShellAction::Continue(format!(
+                "Ask queue paused ({} pending). Use /queue resume or /queue run.\n",
+                self.ask_queue.len()
+            )));
+        }
+        if raw_args == "resume" {
+            self.queue_paused = false;
+            return Ok(ShellAction::Continue(format!(
+                "Ask queue resumed ({} pending).\n",
+                self.ask_queue.len()
+            )));
+        }
+        if raw_args == "step" {
+            if self.ask_queue.is_empty() {
+                return Ok(ShellAction::Continue("No Asks queued.\n".to_owned()));
+            }
+            let next = self.ask_queue.remove(0);
+            let _ = self.save_queue();
+            self.queue_paused = true;
+            let clean_ask = strip_queue_priority_tag(&next);
+            let out = self.run_ask_text(clean_ask).await?;
+            return Ok(ShellAction::Continue(format!(
+                "[Queue step] Executed 1 Ask ({} remaining, queue kept paused): {next}\n{out}",
+                self.ask_queue.len()
+            )));
+        }
+        if raw_args == "run" {
+            if self.ask_queue.is_empty() {
+                return Ok(ShellAction::Continue("No Asks queued.\n".to_owned()));
+            }
+            let next = self.ask_queue.remove(0);
+            let _ = self.save_queue();
+            let clean_ask = strip_queue_priority_tag(&next);
+            let out = self.run_ask_text(clean_ask).await?;
+            return Ok(ShellAction::Continue(format!(
+                "Starting queued Ask: {next}\n{out}"
+            )));
+        }
+        if raw_args == "run-all" || raw_args.starts_with("run-all ") {
+            if self.ask_queue.is_empty() {
+                return Ok(ShellAction::Continue("No Asks queued.\n".to_owned()));
+            }
+            let max_par = raw_args
+                .split_whitespace()
+                .skip_while(|t| *t != "--parallel")
+                .nth(1)
+                .and_then(|n| n.parse::<usize>().ok())
+                .unwrap_or(4)
+                .clamp(1, 8);
+            let count = self.ask_queue.len().min(max_par);
+            let batch: Vec<String> = self.ask_queue.drain(0..count).collect();
+            let _ = self.save_queue();
+            let mut out = format!(
+                "⚡ Launching {} queued Ask(s) in parallel (cap {max_par}, {} still queued):\n",
+                batch.len(),
+                self.ask_queue.len()
+            );
+            for (i, item) in batch.iter().enumerate() {
+                let clean_ask = strip_queue_priority_tag(item);
+                let spawned = self.spawn_bg_agent_with_options(clean_ask, None, "worker")?;
+                let first = spawned.lines().next().unwrap_or(&spawned);
+                out.push_str(&format!("  [{}/{}] {first}\n", i + 1, batch.len()));
+            }
+            out.push_str("Monitor live: /agents top · Wait all: /agents wait all\n");
+            return Ok(ShellAction::Continue(out));
+        }
+        if let Some(prio_args) = raw_args.strip_prefix("priority ").map(str::trim) {
+            let mut sp = prio_args.split_whitespace();
+            let idx_opt = sp
+                .next()
+                .and_then(|s| s.trim_start_matches('#').parse::<usize>().ok());
+            let tier_opt = sp.next().map(str::to_ascii_lowercase);
+            if let (Some(idx), Some(tier)) = (idx_opt, tier_opt)
+                && idx >= 1
+                && idx <= self.ask_queue.len()
+                && matches!(tier.as_str(), "high" | "normal" | "low")
+            {
+                let base = strip_queue_priority_tag(&self.ask_queue[idx - 1]).to_owned();
+                let tagged = match tier.as_str() {
+                    "high" => format!("[HIGH] {base}"),
+                    "low" => format!("[LOW] {base}"),
+                    _ => base,
+                };
+                self.ask_queue[idx - 1] = tagged.clone();
+                sort_ask_queue_by_priority(&mut self.ask_queue);
+                let _ = self.save_queue();
+                return Ok(ShellAction::Continue(format!(
+                    "Set queued Ask #{idx} priority -> {tier}: {tagged}\n"
+                )));
+            }
+            return Err(Error::type_error(
+                "Use /queue priority <N> <high|normal|low>.",
+            ));
+        }
+        if let Some(num_str) = raw_args
+            .strip_prefix("promote ")
+            .or_else(|| raw_args.strip_prefix("next "))
+            .map(str::trim)
+        {
+            if let Ok(idx) = num_str.trim_start_matches('#').parse::<usize>()
+                && idx >= 1
+                && idx <= self.ask_queue.len()
+            {
+                let item = self.ask_queue.remove(idx - 1);
+                self.ask_queue.insert(0, item.clone());
+                let _ = self.save_queue();
+                return Ok(ShellAction::Continue(format!(
+                    "Promoted queued Ask {idx} -> 1: {item}\n"
+                )));
+            }
+            return Err(Error::type_error(
+                "Use /queue promote <N> with a valid queue position. Use /queue list.",
+            ));
+        }
+        if let Some(move_args) = raw_args.strip_prefix("move ").map(str::trim) {
+            let mut nums = move_args.split_whitespace();
+            let from_idx = nums
+                .next()
+                .and_then(|s| s.trim_start_matches('#').parse::<usize>().ok());
+            let to_idx = nums
+                .next()
+                .and_then(|s| s.trim_start_matches('#').parse::<usize>().ok());
+            if let (Some(f), Some(t)) = (from_idx, to_idx)
+                && f >= 1
+                && f <= self.ask_queue.len()
+                && t >= 1
+                && t <= self.ask_queue.len()
+            {
+                let item = self.ask_queue.remove(f - 1);
+                self.ask_queue.insert(t - 1, item.clone());
+                let _ = self.save_queue();
+                return Ok(ShellAction::Continue(format!(
+                    "Moved queued Ask {f} -> {t}: {item}\n"
+                )));
+            }
+            return Err(Error::type_error("Use /queue move <FROM> <TO>."));
+        }
+        if let Some(edit_args) = raw_args.strip_prefix("edit ").map(str::trim) {
+            if let Some((num_str, replacement)) = edit_args.split_once(char::is_whitespace)
+                && let Ok(idx) = num_str.trim().parse::<usize>()
+                && idx >= 1
+                && idx <= self.ask_queue.len()
+                && !replacement.trim().is_empty()
+            {
+                let updated = replacement.trim().to_owned();
+                self.ask_queue[idx - 1] = updated.clone();
+                let _ = self.save_queue();
+                return Ok(ShellAction::Continue(format!(
+                    "Updated queued Ask #{idx}: {updated}\n"
+                )));
+            }
+            return Err(Error::type_error(
+                "Use /queue edit N <NEW_ASK> with a valid queue position. Use /queue list.",
+            ));
+        }
+        if let Some(pol_args) = raw_args.strip_prefix("policy ").map(str::trim) {
+            let mut sp = pol_args.split_whitespace();
+            let idx_opt = sp
+                .next()
+                .and_then(|s| s.trim_start_matches('#').parse::<usize>().ok());
+            let mode_opt = sp.next().map(str::to_ascii_lowercase);
+            if let (Some(idx), Some(mode)) = (idx_opt, mode_opt)
+                && idx >= 1
+                && idx <= self.ask_queue.len()
+                && matches!(mode.as_str(), "always" | "on-success")
+            {
+                let existing = &self.ask_queue[idx - 1];
+                let prio_prefix = if existing.contains("[HIGH]") {
+                    "[HIGH] "
+                } else if existing.contains("[LOW]") {
+                    "[LOW] "
+                } else {
+                    ""
+                };
+                let base = strip_queue_priority_tag(existing).to_owned();
+                let updated = if mode == "always" {
+                    format!("{prio_prefix}[ALWAYS] {base}")
+                } else {
+                    format!("{prio_prefix}{base}")
+                };
+                self.ask_queue[idx - 1] = updated.clone();
+                let _ = self.save_queue();
+                return Ok(ShellAction::Continue(format!(
+                    "Set queued Ask #{idx} policy -> {mode}: {updated}\n"
+                )));
+            }
+            return Err(Error::type_error(
+                "Use /queue policy <N> <on-success|always>.",
+            ));
+        }
+        if let Some(swap_args) = raw_args.strip_prefix("swap ").map(str::trim) {
+            let mut sp = swap_args.split_whitespace();
+            let a = sp
+                .next()
+                .and_then(|s| s.trim_start_matches('#').parse::<usize>().ok());
+            let b = sp
+                .next()
+                .and_then(|s| s.trim_start_matches('#').parse::<usize>().ok());
+            if let (Some(ia), Some(ib)) = (a, b)
+                && ia >= 1
+                && ib >= 1
+                && ia <= self.ask_queue.len()
+                && ib <= self.ask_queue.len()
+            {
+                self.ask_queue.swap(ia - 1, ib - 1);
+                let _ = self.save_queue();
+                return Ok(ShellAction::Continue(format!(
+                    "Swapped queued Asks #{ia} <-> #{ib}.\n"
+                )));
+            }
+            return Err(Error::type_error("Use /queue swap <A> <B>."));
+        }
+        if let Some(dup_arg) = raw_args.strip_prefix("dup ").map(str::trim) {
+            if let Ok(idx) = dup_arg.trim_start_matches('#').parse::<usize>()
+                && idx >= 1
+                && idx <= self.ask_queue.len()
+            {
+                if self.ask_queue.len() >= 16 {
+                    return Err(Error::type_error(
+                        "Ask queue is full (16). Drop an item before duplicating.",
+                    ));
+                }
+                let cloned = self.ask_queue[idx - 1].clone();
+                self.ask_queue.push(cloned.clone());
+                let _ = self.save_queue();
+                return Ok(ShellAction::Continue(format!(
+                    "Duplicated queued Ask #{idx} -> #{}: {cloned}\n",
+                    self.ask_queue.len()
+                )));
+            }
+            return Err(Error::type_error("Use /queue dup <N>."));
+        }
+        if raw_args == "export" || raw_args.starts_with("export ") {
+            let custom = raw_args.strip_prefix("export").unwrap_or("").trim();
+            let target = if custom.is_empty() {
+                self.session_storage_root().join("queue-export.json")
+            } else {
+                self.cwd.join(custom)
+            };
+            if let Some(parent) = target.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let items: Vec<Value> = self
+                .ask_queue
+                .iter()
+                .enumerate()
+                .map(|(i, raw)| {
+                    let prio = if raw.contains("[HIGH]") {
+                        "high"
+                    } else if raw.contains("[LOW]") {
+                        "low"
+                    } else {
+                        "normal"
+                    };
+                    let policy = if queue_policy_is_always(raw) {
+                        "always"
+                    } else {
+                        "on-success"
+                    };
+                    Value::object(vec![
+                        ("index", Value::Number((i + 1) as f64)),
+                        ("priority", Value::string(prio)),
+                        ("policy", Value::string(policy)),
+                        ("raw", Value::string(raw)),
+                        ("ask", Value::string(strip_queue_priority_tag(raw))),
+                    ])
+                })
+                .collect();
+            let manifest = Value::object(vec![
+                ("version", Value::Number(1.0)),
+                ("paused", Value::Boolean(self.queue_paused)),
+                ("items", Value::Array(items)),
+            ]);
+            fs::write(&target, manifest.pretty().as_bytes())
+                .map_err(|e| Error::new("Error", format!("Queue export failed: {e}")))?;
+            return Ok(ShellAction::Continue(format!(
+                "Exported {} queued Ask(s) -> {} (review before importing).\n",
+                self.ask_queue.len(),
+                target.display()
+            )));
+        }
+        if let Some(imp_arg) = raw_args.strip_prefix("import ").map(str::trim) {
+            if imp_arg.is_empty() {
+                return Err(Error::type_error("Use /queue import <FILE>."));
+            }
+            let src = self.cwd.join(imp_arg);
+            let raw = fs::read_to_string(&src).map_err(|e| {
+                Error::new("Error", format!("Failed reading {}: {e}", src.display()))
+            })?;
+            let parsed = crate::json::parse(&Text::from(raw.as_str()))
+                .map_err(|_| Error::type_error("Invalid queue manifest JSON."))?;
+            let entries = parsed
+                .get("items")
+                .and_then(domain::items)
+                .ok_or_else(|| Error::type_error("Queue manifest missing `items` array."))?;
+            let mut added = 0_usize;
+            for item in entries {
+                if self.ask_queue.len() >= 16 {
+                    break;
+                }
+                let text = item
+                    .get("raw")
+                    .or_else(|| item.get("ask"))
+                    .and_then(Value::as_string)
+                    .and_then(|t| t.to_utf8().ok())
+                    .unwrap_or_default();
+                let t = text.trim();
+                if !t.is_empty()
+                    && t.len() <= 4096
+                    && self.redact_text(t).ok().as_deref() == Some(t)
+                {
+                    self.ask_queue.push(t.to_owned());
+                    added += 1;
+                }
+            }
+            self.queue_paused = true;
+            let _ = self.save_queue();
+            return Ok(ShellAction::Continue(format!(
+                "Imported {added} Ask(s) from {} (queue PAUSED for review — run /queue list then /queue resume or /queue step).\n",
+                src.display()
+            )));
+        }
+        if let Some(num_str) = raw_args.strip_prefix("drop ").map(str::trim)
+            && let Ok(idx) = num_str.parse::<usize>()
+            && (1..=16).contains(&idx)
+        {
+            if idx > self.ask_queue.len() {
+                return Err(Error::type_error(
+                    "No queued Ask at that number. Use /queue list.",
+                ));
+            }
+            let removed = self.ask_queue.remove(idx - 1);
+            let _ = self.save_queue();
+            return Ok(ShellAction::Continue(format!("Dropped {idx}. {removed}\n")));
+        }
+        let add_text = raw_args
+            .strip_prefix("add ")
+            .map(str::trim)
+            .unwrap_or(raw_args);
+        if add_text.is_empty() || add_text.len() > 4096 || self.redact_text(add_text)? != add_text {
+            return Err(Error::type_error(
+                "Queued Ask is empty, longer than 4096 characters, or contains secret material.",
+            ));
+        }
+        if self.ask_queue.len() >= 16 {
+            return Err(Error::type_error(
+                "Ask queue is full (16). Use /queue drop N or /queue clear.",
+            ));
+        }
+        self.ask_queue.push(add_text.to_owned());
+        let _ = self.save_queue();
+        let preview: String = add_text.chars().take(120).collect();
+        Ok(ShellAction::Continue(format!(
+            "Queued Ask {}: {preview}\n",
+            self.ask_queue.len()
+        )))
+    }
+
+    async fn handle_retry_command(&mut self, raw_args: &str) -> Result<ShellAction, Error> {
+        let mut rest = raw_args.trim();
+        let mut incident_id: Option<usize> = None;
+        let mut model_override: Option<String> = None;
+        let mut hint_override: Option<String> = None;
+        let mut want_failover = self.fleet_auto_failover;
+        while !rest.is_empty() {
+            if rest == "--failover" || rest.starts_with("--failover ") {
+                want_failover = true;
+                rest = rest.strip_prefix("--failover").unwrap_or("").trim();
+                continue;
+            }
+            if rest == "--no-failover" || rest.starts_with("--no-failover ") {
+                want_failover = false;
+                rest = rest.strip_prefix("--no-failover").unwrap_or("").trim();
+                continue;
+            }
+            if let Some(after) = rest.strip_prefix("--model ") {
+                let mut sp = after.trim_start().splitn(2, char::is_whitespace);
+                let val = sp.next().unwrap_or("").trim();
+                if val.is_empty() {
+                    return Err(Error::type_error(
+                        "Use /retry [#N] [--failover] [--model MODEL_OR_PROFILE] [--with HINT].",
+                    ));
+                }
+                model_override = Some(val.to_owned());
+                rest = sp.next().unwrap_or("").trim();
+                continue;
+            }
+            if let Some(after) = rest.strip_prefix("--with ") {
+                let hint_val = after.trim().trim_matches('"').trim_matches('\'');
+                if hint_val.is_empty() {
+                    return Err(Error::type_error(
+                        "Use /retry [--failover] [--model M] --with \"<HINT>\".",
+                    ));
+                }
+                hint_override = Some(hint_val.to_owned());
+                break;
+            }
+            let mut sp = rest.splitn(2, char::is_whitespace);
+            let tok = sp.next().unwrap_or("").trim();
+            if let Ok(id) = tok.trim_start_matches('#').parse::<usize>()
+                && incident_id.is_none()
+            {
+                incident_id = Some(id);
+                rest = sp.next().unwrap_or("").trim();
+                continue;
+            }
+            return Err(Error::type_error(
+                "Use /retry [#N] [--failover] [--model MODEL_OR_PROFILE] [--with \"<HINT>\"].",
+            ));
+        }
+        let mut retried_incident_id: Option<usize> = None;
+        let target_prompt = if let Some(inc_id) = incident_id {
+            let inc = self
+                .incidents
+                .iter_mut()
+                .find(|i| i.id == inc_id)
+                .ok_or_else(|| Error::new("Error", format!("Incident #{inc_id} not found.")))?;
+            inc.retried = true;
+            retried_incident_id = Some(inc.id);
+            Some(inc.prompt.clone())
+        } else if let Some(failed) = self.last_failed_prompt.clone() {
+            if let Some(last_inc) = self.incidents.last_mut() {
+                last_inc.retried = true;
+                retried_incident_id = Some(last_inc.id);
+            }
+            self.last_failed_prompt = None;
+            Some(failed)
+        } else {
+            None
+        };
+        if model_override.is_none()
+            && want_failover
+            && let Some(backup_prof) = self.pick_healthy_failover_profile()
+        {
+            model_override = Some(backup_prof);
+        }
+        let prev_cfg = self.config.clone();
+        let prev_prof = self.fleet_profile_id.clone();
+        let mut switched_note = String::new();
+        if let Some(ref target_m) = model_override {
+            let root = self.current_root();
+            let loaded = crate::fleet::load_with_env(
+                &root,
+                Some(&self.installation),
+                Some(&self.environment),
+            )
+            .ok();
+            if let Some(ref fl) = loaded
+                && let Ok(prof) = crate::fleet::get_profile(fl, &Value::string(target_m))
+                && let Ok(next_cfg) = crate::fleet::with_profile(&self.config, prof.as_value())
+            {
+                let new_model = clean_display(prof.as_value().get("model"), target_m);
+                let from_label = prev_prof.as_deref().unwrap_or("default");
+                self.config = next_cfg;
+                self.fleet_profile_id = Some(target_m.clone());
+                self.sync_model_display();
+                switched_note = if want_failover {
+                    format!("[Guarded Failover: {from_label} -> {target_m} ({new_model})]\n")
+                } else {
+                    format!("[Retry profile override: {target_m} ({new_model})]\n")
+                };
+            } else {
+                let mut llm = self
+                    .config
+                    .get("llm")
+                    .cloned()
+                    .unwrap_or_else(|| Value::object(Vec::new()));
+                let _ = domain::put(&mut llm, "model", Value::string(target_m));
+                let _ = domain::put(&mut self.config, "llm", llm);
+                self.sync_model_display();
+                switched_note = format!("[Retry model override: {target_m}]\n");
+            }
+        }
+        let res = if let Some(mut prompt) = target_prompt {
+            if let Some(ref hint) = hint_override
+                && !prompt.trim_start().starts_with('/')
+                && !prompt.trim_start().starts_with('!')
+            {
+                prompt = format!("{prompt}\n\nAdditional recovery guidance: {hint}");
+            }
+            Box::pin(self.dispatch_line(&prompt)).await
+        } else if self.last_ask_file.is_some() {
+            self.execute_local_ask_delivery()
+                .await
+                .map(ShellAction::Continue)
+        } else if let Some(mut ask_text) = self.last_ask_text.clone() {
+            if let Some(ref hint) = hint_override {
+                ask_text = format!("{ask_text}\n\nAdditional recovery guidance: {hint}");
+            }
+            self.run_ask_text(&ask_text)
+                .await
+                .map(ShellAction::Continue)
+        } else {
+            Err(Error::new("Error", "No previous command to retry."))
+        };
+        let retry_ok = matches!(
+            &res,
+            Ok(ShellAction::Continue(out)) if !output_indicates_failure_or_unverified(out)
+        );
+        if retry_ok {
+            if let Some(rid) = retried_incident_id
+                && let Some(inc) = self.incidents.iter_mut().find(|i| i.id == rid)
+            {
+                inc.recovered = true;
+            }
+            if let Some(ref active_p) = self.fleet_profile_id {
+                self.fleet_failures.insert(active_p.clone(), 0);
+            }
+        }
+        if model_override.is_some() {
+            self.config = prev_cfg;
+            self.fleet_profile_id = prev_prof;
+            self.sync_model_display();
+        }
+        match res? {
+            ShellAction::Continue(out) => {
+                Ok(ShellAction::Continue(format!("{switched_note}{out}")))
+            }
+            other => Ok(other),
+        }
     }
 
     fn handle_fleet_status_command(&self) -> Result<String, Error> {
@@ -10937,9 +11429,10 @@ impl ShellSession {
             let ctx = domain::safe_integer(pv.get("context_max"))
                 .map(format_context_compact)
                 .unwrap_or_else(|| "-".to_owned());
-            let conc = domain::safe_integer(pv.get("concurrency"))
+            let declared_conc = domain::safe_integer(pv.get("concurrency"))
                 .unwrap_or(1)
                 .max(1) as usize;
+            let conc = self.effective_profile_slots(&id, declared_conc);
             let active_on = bg_entries
                 .iter()
                 .filter(|e| e.status == "running" && e.profile_id.as_deref() == Some(id.as_str()))
@@ -11008,9 +11501,10 @@ impl ShellSession {
             let pv = prof.as_value();
             let id = clean_display(pv.get("id"), "-");
             let model = clean_display(pv.get("model"), "-");
-            let conc = domain::safe_integer(pv.get("concurrency"))
+            let declared_conc = domain::safe_integer(pv.get("concurrency"))
                 .unwrap_or(1)
                 .max(1) as usize;
+            let conc = self.effective_profile_slots(&id, declared_conc);
             let active_on = bg_entries
                 .iter()
                 .filter(|e| e.status == "running" && e.profile_id.as_deref() == Some(id.as_str()))
@@ -11140,8 +11634,625 @@ impl ShellSession {
                 .collect();
             out.push_str(&format!("  Routes:    {}\n", pairs.join(" · ")));
         }
+        if !self.fleet_failover.is_empty() {
+            out.push_str(&format!(
+                "  Failover:  {} (auto:{})\n",
+                self.fleet_failover.join(" -> "),
+                if self.fleet_auto_failover {
+                    "on"
+                } else {
+                    "off"
+                }
+            ));
+        }
         out.push('\n');
         out.push_str(&health);
+        Ok(out)
+    }
+
+    fn effective_profile_slots(&self, profile_id: &str, declared_concurrency: usize) -> usize {
+        self.fleet_slot_overrides
+            .get(profile_id)
+            .copied()
+            .unwrap_or(declared_concurrency)
+            .clamp(1, 16)
+    }
+
+    fn pick_healthy_failover_profile(&self) -> Option<String> {
+        let root = self.current_root();
+        let loaded =
+            crate::fleet::load_with_env(&root, Some(&self.installation), Some(&self.environment))
+                .ok()?;
+        let benchmarks = self.load_fleet_benchmarks();
+        let current = self.fleet_profile_id.as_deref();
+        let is_healthy = |pid: &str| -> bool {
+            if Some(pid) == current {
+                return false;
+            }
+            if self.fleet_failures.get(pid).copied().unwrap_or(0) >= 3 {
+                return false;
+            }
+            if benchmarks
+                .get(pid)
+                .is_some_and(|b| b.status.eq_ignore_ascii_case("DOWN"))
+            {
+                return false;
+            }
+            crate::fleet::get_profile(&loaded, &Value::string(pid)).is_ok()
+        };
+        for cand in &self.fleet_failover {
+            if is_healthy(cand) {
+                return Some(cand.clone());
+            }
+        }
+        for prof in loaded.profiles() {
+            let pid = clean_display(prof.as_value().get("id"), "");
+            if !pid.is_empty() && is_healthy(&pid) {
+                return Some(pid);
+            }
+        }
+        None
+    }
+
+    fn handle_fleet_failover_command(&mut self, raw_args: &str) -> Result<String, Error> {
+        let trimmed = raw_args.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("show") {
+            let root = self.current_root();
+            let loaded = crate::fleet::load_with_env(
+                &root,
+                Some(&self.installation),
+                Some(&self.environment),
+            )
+            .ok();
+            let benchmarks = self.load_fleet_benchmarks();
+            let cur = self.fleet_profile_id.as_deref().unwrap_or("default");
+            let mut out = format!(
+                "Fleet Failover Policy (primary: {cur} · auto on /retry: {})\n",
+                if self.fleet_auto_failover {
+                    "ON"
+                } else {
+                    "OFF (explicit --failover)"
+                }
+            );
+            if self.fleet_failover.is_empty() {
+                out.push_str(
+                    "  Ordered chain: (none — falls back to next healthy profile on explicit `/retry --failover`)\n",
+                );
+            } else {
+                for (i, pid) in self.fleet_failover.iter().enumerate() {
+                    let fails = self.fleet_failures.get(pid).copied().unwrap_or(0);
+                    let down = benchmarks
+                        .get(pid)
+                        .is_some_and(|b| b.status.eq_ignore_ascii_case("DOWN"));
+                    let exists = loaded.as_ref().is_some_and(|fl| {
+                        crate::fleet::get_profile(fl, &Value::string(pid)).is_ok()
+                    });
+                    let health = if !exists {
+                        "✗ MISSING"
+                    } else if down || fails >= 3 {
+                        "✗ OPEN (tripped)"
+                    } else if fails > 0 {
+                        "⚠ HALF-OPEN"
+                    } else {
+                        "✓ READY"
+                    };
+                    out.push_str(&format!(
+                        "  Backup #{}: {:<22} │ {health} (fails:{fails})\n",
+                        i + 1,
+                        pid
+                    ));
+                }
+            }
+            if let Some(next) = self.pick_healthy_failover_profile() {
+                out.push_str(&format!("  Next healthy failover target: {next}\n"));
+            }
+            out.push_str(
+                "Commands: /fleet failover <P1,P2,...> · /fleet failover auto on|off · /fleet failover off · /retry --failover\n",
+            );
+            return Ok(out);
+        }
+        if trimmed.eq_ignore_ascii_case("off") || trimmed.eq_ignore_ascii_case("clear") {
+            self.fleet_failover.clear();
+            self.fleet_auto_failover = false;
+            self.save_ui_prefs();
+            return Ok("Cleared fleet failover chain and disabled auto-failover.\n".to_owned());
+        }
+        if trimmed.eq_ignore_ascii_case("auto on") {
+            self.fleet_auto_failover = true;
+            self.save_ui_prefs();
+            return Ok(
+                "Enabled guarded auto-failover on /retry (model switch is always announced explicitly; persisted).\n"
+                    .to_owned(),
+            );
+        }
+        if trimmed.eq_ignore_ascii_case("auto off") {
+            self.fleet_auto_failover = false;
+            self.save_ui_prefs();
+            return Ok(
+                "Disabled auto-failover on /retry (use explicit /retry --failover).\n".to_owned(),
+            );
+        }
+        let chain: Vec<String> = trimmed
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
+        if chain.is_empty() {
+            return Err(Error::type_error(
+                "Use /fleet failover <P1,P2,...> | show | auto on|off | off.",
+            ));
+        }
+        self.fleet_failover = chain.clone();
+        self.save_ui_prefs();
+        Ok(format!(
+            "Configured ordered fleet failover chain: {} (persisted in .roster/ui-prefs.json).\n",
+            chain.join(" -> ")
+        ))
+    }
+
+    fn handle_fleet_reset_command(&mut self, raw_args: &str) -> Result<String, Error> {
+        let trimmed = raw_args.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("all") {
+            let n = self.fleet_failures.len();
+            self.fleet_failures.clear();
+            return Ok(format!(
+                "Reset circuit-breaker counters for all fleet profiles ({n} cleared -> CLOSED).\n"
+            ));
+        }
+        let prev = self.fleet_failures.remove(trimmed).unwrap_or(0);
+        Ok(format!(
+            "Reset circuit-breaker for profile `{trimmed}` (previous failures: {prev} -> 0, breaker CLOSED).\n"
+        ))
+    }
+
+    fn handle_fleet_explain_command(&self, raw_args: &str) -> Result<String, Error> {
+        let ask = raw_args.trim();
+        if ask.is_empty() {
+            return Err(Error::type_error("Use /fleet explain <ASK>."));
+        }
+        let lower = ask.to_ascii_lowercase();
+        let task_class = if lower.contains("review") || lower.contains("audit") {
+            "review"
+        } else if lower.contains("plan") || lower.contains("architect") || lower.contains("design")
+        {
+            "plan"
+        } else if lower.contains("test") || lower.contains("spec") {
+            "test"
+        } else if lower.contains("doc") || lower.contains("readme") {
+            "docs"
+        } else if lower.contains("research") || lower.contains("compare") {
+            "research"
+        } else {
+            "code"
+        };
+        let root = self.current_root();
+        let loaded =
+            crate::fleet::load_with_env(&root, Some(&self.installation), Some(&self.environment))?;
+        let benchmarks = self.load_fleet_benchmarks();
+        let bg_entries: Vec<BackgroundAgentEntry> = match self.bg_agents.lock() {
+            Ok(g) => g.clone(),
+            Err(p) => p.into_inner().clone(),
+        };
+        let sticky = self.fleet_routes.get(task_class).cloned();
+        let mut out = format!(
+            "Fleet Routing Explanation for Ask (`{}`)\n  Detected class: {task_class} · Sticky route: {}\n  Policy: local hardware first · breaker-tripped profiles excluded · measured tok/s & slots ranked\n\n  Candidate Evaluation:\n",
+            ask.chars().take(72).collect::<String>(),
+            sticky.as_deref().unwrap_or("(none)")
+        );
+        let mut best: Option<(String, f64, String)> = None;
+        for prof in loaded.profiles() {
+            let pv = prof.as_value();
+            let id = clean_display(pv.get("id"), "-");
+            let model = clean_display(pv.get("model"), "-");
+            let base = clean_display(pv.get("base_url"), "");
+            let is_local = base.contains("127.0.0.1")
+                || base.contains("localhost")
+                || base.contains("192.168.")
+                || base.contains("10.");
+            let declared_conc = domain::safe_integer(pv.get("concurrency"))
+                .unwrap_or(1)
+                .max(1) as usize;
+            let cap = self.effective_profile_slots(&id, declared_conc);
+            let busy = bg_entries
+                .iter()
+                .filter(|e| e.status == "running" && e.profile_id.as_deref() == Some(id.as_str()))
+                .count();
+            let fails = self.fleet_failures.get(&id).copied().unwrap_or(0);
+            let bench = benchmarks.get(&id);
+            let down = bench.is_some_and(|b| b.status.eq_ignore_ascii_case("DOWN"));
+            let tps = bench.map_or(0.0, |b| b.tok_per_sec);
+            let ttft = bench.map_or(0, |b| b.latency_ms);
+            let eligible = !down && fails < 3;
+            let mut score = if eligible { 10.0 } else { -100.0 };
+            if is_local {
+                score += 25.0;
+            }
+            if sticky.as_deref() == Some(id.as_str()) {
+                score += 50.0;
+            }
+            if busy < cap {
+                score += 10.0;
+            }
+            score += (tps / 10.0).min(20.0);
+            let locality = if is_local { "local" } else { "cloud" };
+            let reason = if !eligible {
+                "EXCLUDED (breaker OPEN / DOWN)"
+            } else if sticky.as_deref() == Some(id.as_str()) {
+                "PINNED sticky route"
+            } else if is_local {
+                "eligible (local-first bonus)"
+            } else {
+                "eligible (cloud backup)"
+            };
+            let tps_s = if tps > 0.1 {
+                format!("{tps:.1} tok/s")
+            } else {
+                "unmeasured".to_owned()
+            };
+            let ttft_s = if ttft > 0 {
+                format!("{ttft}ms")
+            } else {
+                "unmeasured".to_owned()
+            };
+            out.push_str(&format!(
+                "    {:<20} │ {:<5} │ score {:>5.1} │ slots {busy}/{cap} │ ttft {:<10} │ {:<10} │ {reason}\n",
+                id, locality, score, ttft_s, tps_s
+            ));
+            if eligible && best.as_ref().is_none_or(|b| score > b.1) {
+                best = Some((id, score, model));
+            }
+        }
+        match best {
+            Some((winner, score, model)) => {
+                out.push_str(&format!(
+                    "\n  Recommended target: `{winner}` ({model}, score {score:.1})\n"
+                ));
+            }
+            None => {
+                out.push_str(
+                    "\n  Recommended target: NONE — all fleet profiles degraded/OPEN. Run /fleet reset all or /fleet probe.\n",
+                );
+            }
+        }
+        Ok(out)
+    }
+
+    fn handle_fleet_budget_command(&mut self, raw_args: &str) -> Result<String, Error> {
+        let trimmed = raw_args.trim();
+        if trimmed.eq_ignore_ascii_case("reset") {
+            let n = self.fleet_slot_overrides.len();
+            self.fleet_slot_overrides.clear();
+            self.save_ui_prefs();
+            return Ok(format!(
+                "Cleared {n} per-profile fleet slot quota override(s).\n"
+            ));
+        }
+        if let Some(rest) = trimmed.strip_prefix("set ").map(str::trim) {
+            let mut sp = rest.split_whitespace();
+            let pid = sp
+                .next()
+                .ok_or_else(|| Error::type_error("Use /fleet budget set <PROFILE_ID> <1-16>."))?;
+            let slots = sp
+                .next()
+                .and_then(|n| n.parse::<usize>().ok())
+                .filter(|&v| (1..=16).contains(&v))
+                .ok_or_else(|| Error::type_error("Use /fleet budget set <PROFILE_ID> <1-16>."))?;
+            self.fleet_slot_overrides.insert(pid.to_owned(), slots);
+            self.save_ui_prefs();
+            return Ok(format!(
+                "Set fleet concurrency quota for `{pid}` -> {slots} slot(s) (persisted).\n"
+            ));
+        }
+        let root = self.current_root();
+        let loaded =
+            crate::fleet::load_with_env(&root, Some(&self.installation), Some(&self.environment))?;
+        let bg_entries: Vec<BackgroundAgentEntry> = match self.bg_agents.lock() {
+            Ok(g) => g.clone(),
+            Err(p) => p.into_inner().clone(),
+        };
+        let bg_in: u64 = bg_entries.iter().map(|e| e.prompt_tokens).sum();
+        let bg_out: u64 = bg_entries.iter().map(|e| e.completion_tokens).sum();
+        let mut out = format!(
+            "Fleet Concurrency Quotas & Measured Token Accounting (tree cap: {}):\n  Foreground measured tokens: {} in / {} out · Sub-agents: {} in / {} out\n\n",
+            self.agent_concurrency_limit,
+            if self.session_prompt_tokens > 0 {
+                format_context_compact(self.session_prompt_tokens)
+            } else {
+                "-".to_owned()
+            },
+            if self.session_completion_tokens > 0 {
+                format_context_compact(self.session_completion_tokens)
+            } else {
+                "-".to_owned()
+            },
+            if bg_in > 0 {
+                format_context_compact(bg_in)
+            } else {
+                "-".to_owned()
+            },
+            if bg_out > 0 {
+                format_context_compact(bg_out)
+            } else {
+                "-".to_owned()
+            }
+        );
+        for prof in loaded.profiles() {
+            let pv = prof.as_value();
+            let id = clean_display(pv.get("id"), "-");
+            let base = clean_display(pv.get("base_url"), "");
+            let tier = if base.contains("127.0.0.1")
+                || base.contains("localhost")
+                || base.contains("192.168.")
+                || base.contains("10.")
+            {
+                "local-gpu ($0)"
+            } else {
+                "cloud-metered"
+            };
+            let declared = domain::safe_integer(pv.get("concurrency"))
+                .unwrap_or(1)
+                .max(1) as usize;
+            let effective = self.effective_profile_slots(&id, declared);
+            let reserved = bg_entries
+                .iter()
+                .filter(|e| e.status == "running" && e.profile_id.as_deref() == Some(id.as_str()))
+                .count();
+            let queued = bg_entries
+                .iter()
+                .filter(|e| e.status == "queued" && e.profile_id.as_deref() == Some(id.as_str()))
+                .count();
+            let ov_tag = if self.fleet_slot_overrides.contains_key(&id) {
+                " [override]"
+            } else {
+                ""
+            };
+            out.push_str(&format!(
+                "  {:<20} │ {:<14} │ active {reserved}/{effective}{ov_tag} │ queued {queued}\n",
+                id, tier
+            ));
+        }
+        out.push_str(
+            "\nCommands: /fleet budget set <PROFILE> <1-16> · /fleet budget reset · /agents limit <1-16>\n",
+        );
+        Ok(out)
+    }
+
+    fn record_distribute_run(
+        &mut self,
+        strategy: &str,
+        prompt: &str,
+        agent_ids: Vec<usize>,
+    ) -> usize {
+        let next_id = self.distribute_runs.iter().map(|r| r.id).max().unwrap_or(0) + 1;
+        let ts = format_elapsed_compact(self.session_started_at.elapsed().as_secs_f64());
+        let preview: String = prompt.trim().chars().take(68).collect();
+        self.distribute_runs.push(DistributeRunRecord {
+            id: next_id,
+            timestamp: format!("+{ts}"),
+            strategy: strategy.to_owned(),
+            prompt_preview: preview,
+            agent_ids,
+        });
+        if self.distribute_runs.len() > 32 {
+            let drain = self.distribute_runs.len() - 32;
+            self.distribute_runs.drain(0..drain);
+        }
+        next_id
+    }
+
+    fn select_distribute_run(&self, raw_args: &str) -> Result<DistributeRunRecord, Error> {
+        let trimmed = raw_args.trim();
+        if self.distribute_runs.is_empty() {
+            return Err(Error::new(
+                "Error",
+                "No /distribute runs recorded yet. Run `/distribute --strategy consensus <ASK>` first.",
+            ));
+        }
+        if trimmed.is_empty() {
+            return self
+                .distribute_runs
+                .last()
+                .cloned()
+                .ok_or_else(|| Error::new("Error", "No /distribute runs recorded."));
+        }
+        let target_id = trimmed
+            .trim_start_matches('#')
+            .parse::<usize>()
+            .map_err(|_| {
+                Error::type_error("Use /fleet compare [RUN_ID] or /fleet judge [RUN_ID].")
+            })?;
+        self.distribute_runs
+            .iter()
+            .find(|r| r.id == target_id)
+            .cloned()
+            .ok_or_else(|| Error::new("Error", format!("Distribute run #{target_id} not found.")))
+    }
+
+    fn handle_fleet_compare_command(&self, raw_args: &str) -> Result<String, Error> {
+        let run = self.select_distribute_run(raw_args)?;
+        let entries: Vec<BackgroundAgentEntry> = match self.bg_agents.lock() {
+            Ok(g) => g
+                .iter()
+                .filter(|e| run.agent_ids.contains(&e.id))
+                .cloned()
+                .collect(),
+            Err(p) => p
+                .into_inner()
+                .iter()
+                .filter(|e| run.agent_ids.contains(&e.id))
+                .cloned()
+                .collect(),
+        };
+        let word_sets: Vec<std::collections::BTreeSet<String>> = entries
+            .iter()
+            .map(|e| {
+                e.output_lines
+                    .iter()
+                    .skip(1)
+                    .flat_map(|l| l.split_whitespace())
+                    .map(|w| {
+                        w.trim_matches(|c: char| !c.is_alphanumeric())
+                            .to_ascii_lowercase()
+                    })
+                    .filter(|w| w.len() >= 4)
+                    .collect()
+            })
+            .collect();
+        let mut out = format!(
+            "══ Fleet Parallel Scorecard — Run #{} [{}] at {} ══\n  Task: {}\n\n  Agent │ Profile          │ Model                │ Status  │ Time  │ Tools │ Tok   │ Lines │ Overlap\n",
+            run.id, run.strategy, run.timestamp, run.prompt_preview
+        );
+        for (idx, e) in entries.iter().enumerate() {
+            let elapsed = e
+                .finished_at
+                .map(|f| f.duration_since(e.started_at))
+                .unwrap_or_else(|| e.started_at.elapsed())
+                .as_secs_f64();
+            let prof = e.profile_id.as_deref().unwrap_or("default");
+            let tok = if e.prompt_tokens > 0 || e.completion_tokens > 0 {
+                format!(
+                    "{}/{}",
+                    format_context_compact(e.prompt_tokens),
+                    format_context_compact(e.completion_tokens)
+                )
+            } else {
+                "-".to_owned()
+            };
+            let overlap_pct = if entries.len() > 1 && !word_sets[idx].is_empty() {
+                let mut sum_j = 0.0_f64;
+                let mut peers = 0_usize;
+                for (j, other) in word_sets.iter().enumerate() {
+                    if j == idx || other.is_empty() {
+                        continue;
+                    }
+                    let inter = word_sets[idx].intersection(other).count() as f64;
+                    let uni = word_sets[idx].union(other).count().max(1) as f64;
+                    sum_j += (inter / uni) * 100.0;
+                    peers += 1;
+                }
+                if peers > 0 {
+                    format!("{:.0}%", sum_j / peers as f64)
+                } else {
+                    "-".to_owned()
+                }
+            } else {
+                "-".to_owned()
+            };
+            let lines_n = e.output_lines.len().saturating_sub(1);
+            out.push_str(&format!(
+                "  #{:<4} │ {:<16} │ {:<20} │ {:<7} │ {:<5} │ {:<5} │ {:<5} │ {:<5} │ {overlap_pct}\n",
+                e.id,
+                prof.chars().take(16).collect::<String>(),
+                e.model.chars().take(20).collect::<String>(),
+                e.status,
+                format_elapsed_compact(elapsed),
+                e.tool_calls,
+                tok,
+                lines_n
+            ));
+        }
+        out.push_str(&format!(
+            "\nAdvisory synthesis: /fleet judge #{} · Inspect agent: /agents <ID>\n",
+            run.id
+        ));
+        Ok(out)
+    }
+
+    fn handle_fleet_judge_command(&self, raw_args: &str) -> Result<String, Error> {
+        let run = self.select_distribute_run(raw_args)?;
+        let entries: Vec<BackgroundAgentEntry> = match self.bg_agents.lock() {
+            Ok(g) => g
+                .iter()
+                .filter(|e| run.agent_ids.contains(&e.id))
+                .cloned()
+                .collect(),
+            Err(p) => p
+                .into_inner()
+                .iter()
+                .filter(|e| run.agent_ids.contains(&e.id))
+                .cloned()
+                .collect(),
+        };
+        let mut line_counts: std::collections::BTreeMap<String, Vec<usize>> =
+            std::collections::BTreeMap::new();
+        for e in &entries {
+            let mut seen = std::collections::BTreeSet::new();
+            for raw_l in e.output_lines.iter().skip(1) {
+                let norm = raw_l.trim().to_owned();
+                if norm.len() >= 6 && seen.insert(norm.clone()) {
+                    line_counts.entry(norm).or_default().push(e.id);
+                }
+            }
+        }
+        let ok_entries: Vec<&BackgroundAgentEntry> =
+            entries.iter().filter(|e| e.status == "done").collect();
+        let fastest = ok_entries.iter().min_by(|a, b| {
+            let da = a
+                .finished_at
+                .map(|f| f.duration_since(a.started_at))
+                .unwrap_or_else(|| a.started_at.elapsed());
+            let db = b
+                .finished_at
+                .map(|f| f.duration_since(b.started_at))
+                .unwrap_or_else(|| b.started_at.elapsed());
+            da.cmp(&db)
+        });
+        let consensus: Vec<(&String, &Vec<usize>)> = line_counts
+            .iter()
+            .filter(|(_, ids)| ids.len() >= 2)
+            .take(6)
+            .collect();
+        let divergent: Vec<(&String, &Vec<usize>)> = line_counts
+            .iter()
+            .filter(|(_, ids)| ids.len() == 1)
+            .take(6)
+            .collect();
+        let mut out = format!(
+            "⚖ Advisory Fleet Judge Synthesis — Run #{} [{}] (advisory only — verify before applying)\n  Candidates: {} total · {} succeeded · {} other\n",
+            run.id,
+            run.strategy,
+            entries.len(),
+            ok_entries.len(),
+            entries.len().saturating_sub(ok_entries.len())
+        );
+        if let Some(f) = fastest {
+            let dur = f
+                .finished_at
+                .map(|fin| fin.duration_since(f.started_at))
+                .unwrap_or_else(|| f.started_at.elapsed())
+                .as_secs_f64();
+            out.push_str(&format!(
+                "  Fastest completed: Agent #{} ({}) in {}\n",
+                f.id,
+                f.model,
+                format_elapsed_compact(dur)
+            ));
+        }
+        out.push_str("\n  Consensus Points (agreed by >= 2 candidates):\n");
+        if consensus.is_empty() {
+            out.push_str("    (no identical multi-candidate lines — inspect side-by-side via /fleet compare)\n");
+        } else {
+            for (line, ids) in consensus {
+                let who: Vec<String> = ids.iter().map(|i| format!("#{i}")).collect();
+                let prev: String = line.chars().take(84).collect();
+                out.push_str(&format!("    ✓ [{}] {prev}\n", who.join(", ")));
+            }
+        }
+        out.push_str("\n  Unique / Divergent Findings (single-candidate evidence):\n");
+        if divergent.is_empty() {
+            out.push_str("    (none — all candidate lines matched identically)\n");
+        } else {
+            for (line, ids) in divergent {
+                let who = ids.first().copied().unwrap_or(0);
+                let prev: String = line.chars().take(84).collect();
+                out.push_str(&format!("    • [#{who}] {prev}\n"));
+            }
+        }
+        out.push_str(&format!(
+            "\nScorecard: /fleet compare #{} · Note: consensus is advisory, not proof of correctness.\n",
+            run.id
+        ));
         Ok(out)
     }
 
@@ -11256,6 +12367,7 @@ impl ShellSession {
         if strategy == "pipeline" {
             let mut out = format!("⛓ Launching {}-stage pipeline across fleet:\n", tasks.len());
             let mut prev_id: Option<usize> = None;
+            let mut pipe_ids = Vec::new();
             for (idx, ask) in tasks.iter().enumerate() {
                 let target_prof = slot_pool[idx % slot_pool.len()].as_deref();
                 let spawned = self.spawn_bg_agent_full(
@@ -11272,6 +12384,9 @@ impl ShellSession {
                     };
                     g.last().map(|e| e.id)
                 };
+                if let Some(cid) = created_id {
+                    pipe_ids.push(cid);
+                }
                 prev_id = created_id;
                 let first_line = spawned.lines().next().unwrap_or(&spawned);
                 out.push_str(&format!(
@@ -11280,7 +12395,10 @@ impl ShellSession {
                     tasks.len()
                 ));
             }
-            out.push_str("Monitor pipeline: /agents top · Wait: /agents wait all\n");
+            let run_id = self.record_distribute_run("pipeline", &tasks.join(" ; "), pipe_ids);
+            out.push_str(&format!(
+                "Run #{run_id} recorded · Monitor: /agents top · Scorecard: /fleet compare #{run_id} · Wait: /agents wait all\n"
+            ));
             return Ok(out);
         }
         if strategy == "race" || strategy == "consensus" {
@@ -11319,6 +12437,7 @@ impl ShellSession {
             }
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
             if strategy == "race" {
+                let run_id = self.record_distribute_run("race", ask, ids.clone());
                 let mut winner: Option<BackgroundAgentEntry> = None;
                 loop {
                     {
@@ -11364,7 +12483,7 @@ impl ShellSession {
                             .collect::<Vec<_>>()
                             .join("\n");
                         format!(
-                            "🏁 Race Winner: sub-agent #{} [{}] in {} (cancelled slower racers)\n{}\n",
+                            "🏁 Race Winner: sub-agent #{} [{}] in {} (Run #{run_id}, cancelled slower racers)\n{}\nScorecard: /fleet compare #{run_id}\n",
                             w.id,
                             w.model,
                             format_elapsed_compact(elapsed),
@@ -11372,11 +12491,12 @@ impl ShellSession {
                         )
                     }
                     None => format!(
-                        "◐ PARTIAL Race timed out or all racers failed (agents: {:?}). Inspect with /agents top.\n",
+                        "◐ PARTIAL Race Run #{run_id} timed out or all racers failed (agents: {:?}). Inspect with /fleet compare #{run_id}.\n",
                         ids
                     ),
                 });
             }
+            let run_id = self.record_distribute_run("consensus", ask, ids.clone());
             loop {
                 let done_all = {
                     let g = match self.bg_agents.lock() {
@@ -11403,12 +12523,12 @@ impl ShellSession {
             let fail_n = snapshots.len().saturating_sub(ok_n);
             let mut out = if fail_n > 0 && ok_n > 0 {
                 format!(
-                    "◐ PARTIAL Consensus Comparison ({ok_n}/{} advisers completed):\n",
+                    "◐ PARTIAL Consensus Comparison (Run #{run_id}, {ok_n}/{} advisers completed):\n",
                     snapshots.len()
                 )
             } else {
                 format!(
-                    "⚖ Consensus Comparison ({ok_n}/{} advisers completed):\n",
+                    "⚖ Consensus Comparison (Run #{run_id}, {ok_n}/{} advisers completed):\n",
                     snapshots.len()
                 )
             };
@@ -11426,6 +12546,9 @@ impl ShellSession {
                     e.id, e.model, e.status, snippet
                 ));
             }
+            out.push_str(&format!(
+                "Scorecard: /fleet compare #{run_id} · Advisory judge: /fleet judge #{run_id}\n"
+            ));
             return Ok(out);
         }
         if strategy == "map-reduce" {
@@ -11434,6 +12557,7 @@ impl ShellSession {
                 tasks.len()
             );
             let mut last_map_id: Option<usize> = None;
+            let mut mr_ids = Vec::new();
             for (idx, ask) in tasks.iter().enumerate() {
                 let target_prof = slot_pool[idx % slot_pool.len()].as_deref();
                 let spawned = self.spawn_bg_agent_with_options(ask, target_prof, "mapper")?;
@@ -11448,6 +12572,9 @@ impl ShellSession {
                     Err(p) => p.into_inner(),
                 };
                 last_map_id = g.last().map(|e| e.id);
+                if let Some(mid) = last_map_id {
+                    mr_ids.push(mid);
+                }
             }
             let reducer_prompt = format!(
                 "Synthesize the results from the {} parallel map workers into one unified concise summary.",
@@ -11460,9 +12587,21 @@ impl ShellSession {
                 last_map_id,
                 None,
             )?;
+            {
+                let g = match self.bg_agents.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                if let Some(rid) = g.last().map(|e| e.id) {
+                    mr_ids.push(rid);
+                }
+            }
+            let run_id = self.record_distribute_run("map-reduce", &tasks.join(" ; "), mr_ids);
             let red_line = red.lines().next().unwrap_or(&red);
             out.push_str(&format!("  [reduce]  {red_line}\n"));
-            out.push_str("Monitor live: /agents top · Summary: /agents summary\n");
+            out.push_str(&format!(
+                "Run #{run_id} recorded · Monitor: /agents top · Scorecard: /fleet compare #{run_id}\n"
+            ));
             return Ok(out);
         }
         let mut out = format!(
@@ -11470,15 +12609,24 @@ impl ShellSession {
             tasks.len(),
             slot_pool.len()
         );
+        let mut fan_ids = Vec::new();
         for (idx, ask) in tasks.iter().enumerate() {
             let target_prof = slot_pool[idx % slot_pool.len()].as_deref();
             let spawned = self.spawn_bg_agent_with_options(ask, target_prof, "worker")?;
             let first_line = spawned.lines().next().unwrap_or(&spawned);
             out.push_str(&format!("  [{}/{}] {first_line}\n", idx + 1, tasks.len()));
+            let g = match self.bg_agents.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            if let Some(fid) = g.last().map(|e| e.id) {
+                fan_ids.push(fid);
+            }
         }
-        out.push_str(
-            "Track live progress: /agents top · Tree: /agents tree · Summary: /agents summary · Wait all: /agents wait all\n",
-        );
+        let run_id = self.record_distribute_run(&strategy, &tasks.join(" ; "), fan_ids);
+        out.push_str(&format!(
+            "Run #{run_id} recorded · Track: /agents top · Scorecard: /fleet compare #{run_id} · Judge: /fleet judge #{run_id} · Wait all: /agents wait all\n"
+        ));
         Ok(out)
     }
 
@@ -11525,6 +12673,10 @@ impl ShellSession {
             prompt: prompt.trim().to_owned(),
             recovery_hint,
             retried: false,
+            model: self.active_model_label(),
+            profile_id: self.fleet_profile_id.clone(),
+            duration_s: self.last_turn_duration_s.unwrap_or(0.0),
+            recovered: false,
         });
         if self.incidents.len() > 64 {
             let drain = self.incidents.len() - 64;
@@ -11544,13 +12696,23 @@ impl ShellSession {
         {
             if let Some(inc) = self.incidents.iter().find(|i| i.id == inc_id) {
                 let synthetic = Error::new("Error", &inc.message);
+                let prof = inc.profile_id.as_deref().unwrap_or("default");
+                let status_str = if inc.recovered {
+                    "recovered"
+                } else if inc.retried {
+                    "retried"
+                } else {
+                    "open"
+                };
                 return format!(
-                    "Incident #{} [{}] at {} (phase: {}, retried: {})\n{}",
+                    "Incident #{} [{}] at {} (phase: {}, model: {}@{}, dur: {}, state: {status_str})\n{}",
                     inc.id,
                     inc.category,
                     inc.timestamp,
                     inc.phase,
-                    inc.retried,
+                    inc.model,
+                    prof,
+                    format_elapsed_compact(inc.duration_s),
                     format_failure_panel(&synthetic, Some(&inc.prompt), self.color)
                 );
             }
@@ -11573,6 +12735,95 @@ impl ShellSession {
             self.last_error = None;
             return format!("Cleared {n} recorded incident(s).\n");
         }
+        if trimmed.eq_ignore_ascii_case("stats") {
+            if self.incidents.is_empty() {
+                return "Incident Analytics: 0 incidents recorded. All operations healthy.\n"
+                    .to_owned();
+            }
+            let total = self.incidents.len();
+            let recovered = self.incidents.iter().filter(|i| i.recovered).count();
+            let retried = self.incidents.iter().filter(|i| i.retried).count();
+            let open = total.saturating_sub(recovered);
+            let mut by_cat: std::collections::BTreeMap<&str, usize> =
+                std::collections::BTreeMap::new();
+            let mut by_prof: std::collections::BTreeMap<String, usize> =
+                std::collections::BTreeMap::new();
+            for inc in &self.incidents {
+                *by_cat.entry(inc.category).or_insert(0) += 1;
+                let pk = inc.profile_id.clone().unwrap_or_else(|| inc.model.clone());
+                *by_prof.entry(pk).or_insert(0) += 1;
+            }
+            let mut out = format!(
+                "Incident Analytics — {total} total · {open} open · {retried} retried · {recovered} recovered\n  By Category:\n"
+            );
+            for (cat, cnt) in by_cat {
+                out.push_str(&format!("    {:<12} {cnt}\n", cat));
+            }
+            out.push_str("  By Profile/Model:\n");
+            for (pk, cnt) in by_prof {
+                let breaker = self.fleet_failures.get(&pk).copied().unwrap_or(0);
+                out.push_str(&format!(
+                    "    {:<24} {cnt} incident(s) (breaker fails: {breaker})\n",
+                    pk
+                ));
+            }
+            out.push_str("Actions: /retry --failover · /fleet reset all · /incidents export\n");
+            return out;
+        }
+        if trimmed.eq_ignore_ascii_case("export") || trimmed.starts_with("export ") {
+            let custom = trimmed.strip_prefix("export").unwrap_or("").trim();
+            let target_path = if custom.is_empty() {
+                self.session_storage_root().join("incidents-export.json")
+            } else {
+                self.cwd.join(custom)
+            };
+            if let Some(parent) = target_path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let arr: Vec<Value> = self
+                .incidents
+                .iter()
+                .map(|inc| {
+                    let red_msg = self
+                        .redact_text(&inc.message)
+                        .unwrap_or_else(|_| inc.message.clone());
+                    let red_prompt = self
+                        .redact_text(&inc.prompt)
+                        .unwrap_or_else(|_| inc.prompt.clone());
+                    Value::object(vec![
+                        ("id", Value::Number(inc.id as f64)),
+                        ("timestamp", Value::string(&inc.timestamp)),
+                        ("category", Value::string(inc.category)),
+                        ("phase", Value::string(&inc.phase)),
+                        ("model", Value::string(&inc.model)),
+                        (
+                            "profile",
+                            inc.profile_id
+                                .as_deref()
+                                .map(Value::string)
+                                .unwrap_or(Value::Null),
+                        ),
+                        ("duration_s", Value::Number(inc.duration_s)),
+                        ("retried", Value::Boolean(inc.retried)),
+                        ("recovered", Value::Boolean(inc.recovered)),
+                        ("message", Value::string(&red_msg)),
+                        ("prompt", Value::string(&red_prompt)),
+                    ])
+                })
+                .collect();
+            let payload = Value::object(vec![
+                ("count", Value::Number(self.incidents.len() as f64)),
+                ("incidents", Value::Array(arr)),
+            ]);
+            return match fs::write(&target_path, payload.pretty().as_bytes()) {
+                Ok(()) => format!(
+                    "Exported {} redacted incident(s) -> {}\n",
+                    self.incidents.len(),
+                    target_path.display()
+                ),
+                Err(e) => format!("Failed to export incidents: {e}\n"),
+            };
+        }
         if !trimmed.is_empty()
             && !trimmed.eq_ignore_ascii_case("list")
             && let Ok(id) = trimmed.trim_start_matches('#').parse::<usize>()
@@ -11587,16 +12838,22 @@ impl ShellSession {
             self.incidents.len()
         );
         for inc in &self.incidents {
-            let retried_tag = if inc.retried { " [retried]" } else { "" };
-            let msg_preview: String = inc.message.chars().take(74).collect();
+            let state_tag = if inc.recovered {
+                " [recovered]"
+            } else if inc.retried {
+                " [retried]"
+            } else {
+                ""
+            };
+            let msg_preview: String = inc.message.chars().take(70).collect();
             let ask_preview: String = inc.prompt.chars().take(48).collect();
             out.push_str(&format!(
-                "  #{:<2} {:<6} [{:<10}] {:<8} │ {msg_preview}{retried_tag}\n      Ask: {ask_preview}  ·  Recovery: /retry #{} · /why #{}\n",
-                inc.id, inc.timestamp, inc.category, inc.phase, inc.id, inc.id
+                "  #{:<2} {:<6} [{:<10}] {:<8} │ {msg_preview}{state_tag}\n      Model: {} · Ask: {ask_preview}  ·  Recovery: /retry #{} --failover · /why #{}\n",
+                inc.id, inc.timestamp, inc.category, inc.phase, inc.model, inc.id, inc.id
             ));
         }
         out.push_str(
-            "\nCommands: /why <ID> · /retry #<ID> [--model M] [--with \"<hint>\"] · /incidents clear\n",
+            "\nCommands: /why <ID> · /incidents stats · /incidents export · /retry #<ID> [--failover] [--model M] · /incidents clear\n",
         );
         out
     }
@@ -11845,6 +13102,30 @@ impl ShellSession {
                 }
             }
         }
+        if let Some(items) = val.get("fleet_failover").and_then(domain::items) {
+            self.fleet_failover = items
+                .iter()
+                .filter_map(|v| v.as_string().and_then(|t| t.to_utf8().ok()))
+                .filter(|s| !s.trim().is_empty())
+                .collect();
+        }
+        if let Some(Value::Boolean(af)) = val.get("fleet_auto_failover") {
+            self.fleet_auto_failover = *af;
+        }
+        if let Some(lim) = domain::safe_integer(val.get("agent_concurrency_limit")) {
+            self.agent_concurrency_limit = (lim as usize).clamp(1, 16);
+        }
+        if let Some(Value::Object(slot_obj)) = val.get("fleet_slot_overrides") {
+            self.fleet_slot_overrides.clear();
+            for (k, v) in slot_obj {
+                if let Ok(k_str) = k.to_utf8()
+                    && let Some(n) = domain::safe_integer(Some(v))
+                {
+                    self.fleet_slot_overrides
+                        .insert(k_str, (n as usize).clamp(1, 16));
+                }
+            }
+        }
     }
 
     fn save_ui_prefs(&self) {
@@ -11854,6 +13135,11 @@ impl ShellSession {
             .fleet_routes
             .iter()
             .map(|(k, v)| (Text::from(k.as_str()), Value::string(v)))
+            .collect();
+        let slot_entries: Vec<(Text, Value)> = self
+            .fleet_slot_overrides
+            .iter()
+            .map(|(k, v)| (Text::from(k.as_str()), Value::Number(*v as f64)))
             .collect();
         let doc = Value::object(vec![
             ("theme", Value::string(&self.theme)),
@@ -11878,6 +13164,24 @@ impl ShellSession {
                 Value::Array(self.deny_rules.iter().map(|s| Value::string(s)).collect()),
             ),
             ("fleet_routes", Value::Object(route_entries)),
+            (
+                "fleet_failover",
+                Value::Array(
+                    self.fleet_failover
+                        .iter()
+                        .map(|s| Value::string(s))
+                        .collect(),
+                ),
+            ),
+            (
+                "fleet_auto_failover",
+                Value::Boolean(self.fleet_auto_failover),
+            ),
+            (
+                "agent_concurrency_limit",
+                Value::Number(self.agent_concurrency_limit as f64),
+            ),
+            ("fleet_slot_overrides", Value::Object(slot_entries)),
             ("clarify_mode", Value::string(&self.clarify_mode)),
             (
                 "clarify_timeout_secs",
@@ -12891,6 +14195,96 @@ impl ShellSession {
             );
             return Ok(out);
         }
+        if sub.eq_ignore_ascii_case("limit") {
+            if arg1.is_empty() {
+                let active_n = match self.bg_agents.lock() {
+                    Ok(g) => g.iter().filter(|e| e.status == "running").count(),
+                    Err(p) => p
+                        .into_inner()
+                        .iter()
+                        .filter(|e| e.status == "running")
+                        .count(),
+                };
+                let queued_n = match self.bg_agents.lock() {
+                    Ok(g) => g.iter().filter(|e| e.status == "queued").count(),
+                    Err(p) => p
+                        .into_inner()
+                        .iter()
+                        .filter(|e| e.status == "queued")
+                        .count(),
+                };
+                return Ok(format!(
+                    "Sub-agent concurrency limit: {} (running: {active_n}, queued: {queued_n})\nUse /agents limit <1-16|auto> to adjust.\n",
+                    self.agent_concurrency_limit
+                ));
+            }
+            if arg1.eq_ignore_ascii_case("auto") {
+                self.agent_concurrency_limit = 6;
+                self.save_ui_prefs();
+                return Ok(
+                    "Reset sub-agent concurrency limit -> 6 (persisted in .roster/ui-prefs.json).\n"
+                        .to_owned(),
+                );
+            }
+            let n = arg1
+                .parse::<usize>()
+                .ok()
+                .filter(|&v| (1..=16).contains(&v))
+                .ok_or_else(|| Error::type_error("Use /agents limit <1-16|auto>."))?;
+            self.agent_concurrency_limit = n;
+            self.save_ui_prefs();
+            return Ok(format!(
+                "Set sub-agent concurrency limit -> {n} (excess spawns auto-queue; persisted).\n"
+            ));
+        }
+        if sub.eq_ignore_ascii_case("inbox") {
+            let entries: Vec<BackgroundAgentEntry> = match self.bg_agents.lock() {
+                Ok(g) => g.clone(),
+                Err(p) => p.into_inner().clone(),
+            };
+            let filter_id = if arg1.is_empty() {
+                None
+            } else {
+                Some(
+                    arg1.trim_start_matches('#')
+                        .parse::<usize>()
+                        .map_err(|_| Error::type_error("Use /agents inbox [ID]."))?,
+                )
+            };
+            let mut out = String::from("Sub-Agent Steering & Message Inbox:\n");
+            let mut found = 0_usize;
+            for e in entries
+                .iter()
+                .filter(|e| filter_id.is_none_or(|id| e.id == id))
+            {
+                let pending: Vec<String> = match e.steering_inbox.lock() {
+                    Ok(q) => q.iter().cloned().collect(),
+                    Err(p) => p.into_inner().iter().cloned().collect(),
+                };
+                if pending.is_empty() && e.delivered_messages.is_empty() && filter_id.is_none() {
+                    continue;
+                }
+                found += 1;
+                out.push_str(&format!(
+                    "  Agent #{} [{} · {}]: {} pending · {} sent\n",
+                    e.id,
+                    e.role,
+                    e.status,
+                    pending.len(),
+                    e.delivered_messages.len()
+                ));
+                for m in &pending {
+                    out.push_str(&format!("    [pending]   {m}\n"));
+                }
+                for m in &e.delivered_messages {
+                    out.push_str(&format!("    [delivered] {m}\n"));
+                }
+            }
+            if found == 0 {
+                out.push_str("  (no pending or sent agent messages — use /agents send <ID> <MSG> or /agents broadcast <MSG>)\n");
+            }
+            return Ok(out);
+        }
         if sub.eq_ignore_ascii_case("top") || sub.eq_ignore_ascii_case("dashboard") {
             let entries: Vec<BackgroundAgentEntry> = match self.bg_agents.lock() {
                 Ok(g) => g.clone(),
@@ -12898,7 +14292,7 @@ impl ShellSession {
             };
             let working: Vec<&BackgroundAgentEntry> = entries
                 .iter()
-                .filter(|e| e.status == "running" || e.status == "waiting")
+                .filter(|e| e.status == "running" || e.status == "waiting" || e.status == "queued")
                 .collect();
             let done: Vec<&BackgroundAgentEntry> =
                 entries.iter().filter(|e| e.status == "done").collect();
@@ -12906,8 +14300,20 @@ impl ShellSession {
                 entries.iter().filter(|e| e.status == "failed").collect();
             let cancelled: Vec<&BackgroundAgentEntry> =
                 entries.iter().filter(|e| e.status == "cancelled").collect();
+            let tree_in: u64 = entries.iter().map(|e| e.prompt_tokens).sum();
+            let tree_out: u64 = entries.iter().map(|e| e.completion_tokens).sum();
+            let tok_rollup = if tree_in > 0 || tree_out > 0 {
+                format!(
+                    " · tokens {} in / {} out",
+                    format_context_compact(tree_in),
+                    format_context_compact(tree_out)
+                )
+            } else {
+                String::new()
+            };
             let mut out = format!(
-                "Sub-Agents Command Center — {} working · {} done · {} failed · {} cancelled\n",
+                "Sub-Agents Command Center (cap {}) — {} active/queued · {} done · {} failed · {} cancelled{tok_rollup}\n",
+                self.agent_concurrency_limit,
                 working.len(),
                 done.len(),
                 failed.len(),
@@ -12928,7 +14334,21 @@ impl ShellSession {
                         .depends_on
                         .map(|d| format!(" after:#{d}"))
                         .unwrap_or_default();
+                    let att = if e.attempt > 1 {
+                        format!(" att:#{}", e.attempt)
+                    } else {
+                        String::new()
+                    };
                     let prof = e.profile_id.as_deref().unwrap_or("default");
+                    let tok_tag = if e.prompt_tokens > 0 || e.completion_tokens > 0 {
+                        format!(
+                            " · {}/{}tok",
+                            format_context_compact(e.prompt_tokens),
+                            format_context_compact(e.completion_tokens)
+                        )
+                    } else {
+                        String::new()
+                    };
                     let last_line = e
                         .output_lines
                         .last()
@@ -12936,16 +14356,21 @@ impl ShellSession {
                         .unwrap_or_default();
                     let ask_prev: String = e.prompt.chars().take(54).collect();
                     buf.push_str(&format!(
-                        "  #{:<2} [{:<8}@{:<14}{dep}] {:<6} │ {ask_prev}\n      last: {last_line}\n",
+                        "  #{:<2} [{:<8}@{:<14}{dep}{att}] {:<7} {:<6}{tok_tag} │ {ask_prev}\n      last: {last_line}\n",
                         e.id,
                         e.role,
                         prof,
+                        e.status,
                         format_elapsed_compact(elapsed),
                     ));
                 }
             };
-            append_bucket(&mut out, "● WORKING / WAITING", &working);
-            append_bucket(&mut out, "✗ FAILED (recover: /agents retry <ID>)", &failed);
+            append_bucket(&mut out, "● WORKING / QUEUED / WAITING", &working);
+            append_bucket(
+                &mut out,
+                "✗ FAILED (recover: /agents retry <ID> [--profile P])",
+                &failed,
+            );
             append_bucket(&mut out, "✓ COMPLETED", &done);
             append_bucket(&mut out, "⊘ CANCELLED", &cancelled);
             if entries.is_empty() {
@@ -12954,7 +14379,7 @@ impl ShellSession {
                 );
             }
             out.push_str(
-                "\nActions: /agents spawn ... · /agents after <ID> <ASK> · /agents logs <ID> [N] · /agents summary · /agents kill <ID|all>\n",
+                "\nActions: /agents limit <N> · /agents spawn ... · /agents send <ID> <MSG> · /agents inbox · /agents merge <ID> · /agents retry <ID> --profile <P> · /agents kill <ID|all>\n",
             );
             return Ok(out);
         }
@@ -13119,8 +14544,13 @@ impl ShellSession {
                         Err(p) => p.into_inner(),
                     };
                     match target_id {
-                        Some(id) => guard.iter().any(|e| e.id == id && e.status == "running"),
-                        None => guard.iter().any(|e| e.status == "running"),
+                        Some(id) => guard.iter().any(|e| {
+                            e.id == id
+                                && matches!(e.status.as_str(), "running" | "waiting" | "queued")
+                        }),
+                        None => guard
+                            .iter()
+                            .any(|e| matches!(e.status.as_str(), "running" | "waiting" | "queued")),
                     }
                 };
                 if !still_running || std::time::Instant::now() >= deadline {
@@ -13187,23 +14617,28 @@ impl ShellSession {
                 "Sent cancel signal to background agent #{target_id}.\n"
             ));
         }
-        if action.eq_ignore_ascii_case("steer") {
+        if action.eq_ignore_ascii_case("steer") || action.eq_ignore_ascii_case("send") {
             if rest.is_empty() {
-                return Err(Error::type_error("Use /agents steer <ID> <MESSAGE>."));
+                return Err(Error::type_error("Use /agents send <ID> <MESSAGE>."));
             }
-            let guard = match self.bg_agents.lock() {
+            let mut guard = match self.bg_agents.lock() {
                 Ok(g) => g,
                 Err(p) => p.into_inner(),
             };
-            let entry = guard.iter().find(|e| e.id == target_id).ok_or_else(|| {
-                Error::new("Error", format!("Background agent #{target_id} not found."))
-            })?;
+            let entry = guard
+                .iter_mut()
+                .find(|e| e.id == target_id)
+                .ok_or_else(|| {
+                    Error::new("Error", format!("Background agent #{target_id} not found."))
+                })?;
             match entry.steering_inbox.lock() {
                 Ok(mut q) => q.push_back(rest.to_owned()),
                 Err(p) => p.into_inner().push_back(rest.to_owned()),
             }
+            let ts = format_elapsed_compact(self.session_started_at.elapsed().as_secs_f64());
+            entry.delivered_messages.push(format!("+{ts} {rest}"));
             return Ok(format!(
-                "Queued steering directive for agent #{target_id}: {rest}\n"
+                "Sent message to sub-agent #{target_id} (inbox recorded): {rest}\n"
             ));
         }
         if action.eq_ignore_ascii_case("attach") {
@@ -13241,15 +14676,209 @@ impl ShellSession {
                 })?
         };
         if action.eq_ignore_ascii_case("retry") {
+            let mut override_profile: Option<String> = entry.profile_id.clone();
+            let mut override_model: Option<String> = None;
+            let mut r_rest = rest.trim();
+            while !r_rest.is_empty() {
+                if let Some(after) = r_rest.strip_prefix("--profile ") {
+                    let mut sp = after.trim_start().splitn(2, char::is_whitespace);
+                    let val = sp.next().unwrap_or("").trim();
+                    if val.is_empty() {
+                        return Err(Error::type_error(
+                            "Use /agents retry <ID> [--profile P] [--model M].",
+                        ));
+                    }
+                    override_profile = Some(val.to_owned());
+                    r_rest = sp.next().unwrap_or("").trim();
+                    continue;
+                }
+                if let Some(after) = r_rest.strip_prefix("--model ") {
+                    let mut sp = after.trim_start().splitn(2, char::is_whitespace);
+                    let val = sp.next().unwrap_or("").trim();
+                    if val.is_empty() {
+                        return Err(Error::type_error(
+                            "Use /agents retry <ID> [--profile P] [--model M].",
+                        ));
+                    }
+                    override_model = Some(val.to_owned());
+                    r_rest = sp.next().unwrap_or("").trim();
+                    continue;
+                }
+                break;
+            }
+            let prev_cfg = self.config.clone();
+            if let Some(ref m) = override_model {
+                let mut llm = self
+                    .config
+                    .get("llm")
+                    .cloned()
+                    .unwrap_or_else(|| Value::object(Vec::new()));
+                let _ = domain::put(&mut llm, "model", Value::string(m));
+                let _ = domain::put(&mut self.config, "llm", llm);
+            }
             let prev_cwd = self.active_repo_root.clone();
             self.active_repo_root = Some(entry.cwd.clone());
-            let res = self.spawn_bg_agent_with_options(
+            let res = self.spawn_bg_agent_attempt(
                 &entry.prompt,
-                entry.profile_id.as_deref(),
+                override_profile.as_deref(),
                 &entry.role,
+                None,
+                Some(entry.cwd.clone()),
+                entry.attempt + 1,
+                Some(entry.id),
             );
             self.active_repo_root = prev_cwd;
+            if override_model.is_some() {
+                self.config = prev_cfg;
+            }
             return res;
+        }
+        if action.eq_ignore_ascii_case("merge") {
+            let apply_flag = rest.split_whitespace().any(|t| t == "--apply");
+            let target_s = entry.cwd.display().to_string();
+            let branch = StdCommand::new("git")
+                .args([
+                    "-c",
+                    "safe.directory=*",
+                    "-c",
+                    "core.filemode=false",
+                    "-C",
+                    &target_s,
+                    "rev-parse",
+                    "--abbrev-ref",
+                    "HEAD",
+                ])
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+                .unwrap_or_else(|_| "HEAD".to_owned());
+            let cur_s = self.current_root().display().to_string();
+            let cur_branch = StdCommand::new("git")
+                .args([
+                    "-c",
+                    "safe.directory=*",
+                    "-c",
+                    "core.filemode=false",
+                    "-C",
+                    &cur_s,
+                    "rev-parse",
+                    "--abbrev-ref",
+                    "HEAD",
+                ])
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+                .unwrap_or_else(|_| "HEAD".to_owned());
+            let dirty = StdCommand::new("git")
+                .args([
+                    "-c",
+                    "safe.directory=*",
+                    "-c",
+                    "core.filemode=false",
+                    "-C",
+                    &target_s,
+                    "status",
+                    "--porcelain",
+                ])
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                .unwrap_or_default();
+            let diffstat = StdCommand::new("git")
+                .args([
+                    "-c",
+                    "safe.directory=*",
+                    "-c",
+                    "core.filemode=false",
+                    "-C",
+                    &target_s,
+                    "diff",
+                    "--stat",
+                ])
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                .unwrap_or_default();
+            let same_branch = branch == cur_branch && entry.cwd == self.current_root();
+            let mut out = format!(
+                "Merge Preview — Agent #{} [branch: {branch} -> target: {cur_branch}]\n  Workspace: {}\n  Working tree: {}\n",
+                entry.id,
+                entry.cwd.display(),
+                if dirty.trim().is_empty() {
+                    "clean"
+                } else {
+                    "has uncommitted changes"
+                }
+            );
+            if !diffstat.trim().is_empty() {
+                out.push_str(&format!("  Diffstat:\n{diffstat}"));
+            }
+            if same_branch {
+                out.push_str("  Status: Agent already shares the active workspace & branch — no branch merge required.\n");
+                return Ok(out);
+            }
+            let merge_check = StdCommand::new("git")
+                .args([
+                    "-c",
+                    "safe.directory=*",
+                    "-c",
+                    "core.filemode=false",
+                    "-C",
+                    &cur_s,
+                    "merge-tree",
+                    "--write-tree",
+                    &cur_branch,
+                    &branch,
+                ])
+                .output();
+            let conflict_free = merge_check.as_ref().is_ok_and(|o| o.status.success());
+            out.push_str(&format!(
+                "  Conflict check: {}\n",
+                if conflict_free {
+                    "✓ clean (0 conflicts predicted)"
+                } else {
+                    "✗ conflicts detected — resolve manually before merging"
+                }
+            ));
+            if !apply_flag {
+                out.push_str(&format!(
+                    "  Dry-run only. To apply after review: /agents merge {} --apply\n",
+                    entry.id
+                ));
+                return Ok(out);
+            }
+            if !conflict_free {
+                return Err(Error::new(
+                    "Error",
+                    format!(
+                        "Refused merge of agent #{} ({branch}): conflicts detected.",
+                        entry.id
+                    ),
+                ));
+            }
+            let apply_out = StdCommand::new("git")
+                .args([
+                    "-c",
+                    "safe.directory=*",
+                    "-c",
+                    "core.filemode=false",
+                    "-C",
+                    &cur_s,
+                    "merge",
+                    "--no-edit",
+                    &branch,
+                ])
+                .output()
+                .map_err(|e| Error::new("Error", format!("Git merge failed: {e}")))?;
+            if !apply_out.status.success() {
+                return Err(Error::new(
+                    "Error",
+                    format!(
+                        "Git merge failed: {}",
+                        String::from_utf8_lossy(&apply_out.stderr).trim()
+                    ),
+                ));
+            }
+            out.push_str(&format!(
+                "  ✓ Merged `{branch}` into `{cur_branch}`. Run verification tests to confirm.\n"
+            ));
+            return Ok(out);
         }
         if action.eq_ignore_ascii_case("ask") || action.eq_ignore_ascii_case("continue") {
             if rest.is_empty() {
@@ -26308,8 +27937,16 @@ fn subcommand_popup_items(cmd: &str, fleet_items: &[(String, String)]) -> Vec<Po
                 "priority",
                 "Set priority tier: /queue priority <N> <high|normal|low>",
             ),
+            make(
+                "policy",
+                "Set run policy: /queue policy <N> <on-success|always>",
+            ),
             make("promote", "Promote Ask #N to #1 (next up)"),
             make("edit", "Edit Ask #N in place: /queue edit <N> <NEW_ASK>"),
+            make("swap", "Swap queue positions: /queue swap <A> <B>"),
+            make("dup", "Duplicate queued Ask #N"),
+            make("export", "Export queue manifest JSON (reviewable)"),
+            make("import", "Import queue manifest JSON (paused for review)"),
             make("step", "Execute exactly 1 queued Ask and keep queue paused"),
             make("run-all", "Launch queued Asks concurrently (--parallel N)"),
             make("pause", "Pause automatic queue draining"),
@@ -26474,6 +28111,20 @@ fn subcommand_popup_items(cmd: &str, fleet_items: &[(String, String)]) -> Vec<Po
             ),
             make("steer", "Send live steering directive to agent #<ID>"),
             make(
+                "send",
+                "Send recorded inbox message: /agents send <ID> <MSG>",
+            ),
+            make(
+                "inbox",
+                "Inspect pending & delivered messages: /agents inbox [ID]",
+            ),
+            make("limit", "Show/set sub-agent concurrency cap (1-16|auto)"),
+            make(
+                "merge",
+                "Safe dry-run conflict check & merge: /agents merge <ID>",
+            ),
+            make("retry", "Retry agent #<ID> [--profile P] [--model M]"),
+            make(
                 "spawn",
                 "Spawn sub-agent (--role --profile --model --repo --after <ID>)",
             ),
@@ -26529,6 +28180,18 @@ fn subcommand_popup_items(cmd: &str, fleet_items: &[(String, String)]) -> Vec<Po
             ),
             make("health", "Live health, latency & circuit-breaker matrix"),
             make("status", "Live GPU table with tok/s & active worker slots"),
+            make("explain", "Explain routing score & selection for <ASK>"),
+            make("failover", "Configure ordered backup chain & auto-failover"),
+            make("reset", "Reset tripped circuit-breaker counters (<ID|all>)"),
+            make(
+                "budget",
+                "Show/set per-profile concurrency quotas & token totals",
+            ),
+            make("compare", "Side-by-side scorecard for /distribute run [ID]"),
+            make(
+                "judge",
+                "Advisory consensus & divergence synthesis for run [ID]",
+            ),
             make("route", "Pin sticky task-class route (<CLASS> <PROFILE>)"),
             make("list", "List configured fleet profiles"),
             make("use", "Switch active session model to fleet profile <ID>"),
@@ -26558,9 +28221,18 @@ fn subcommand_popup_items(cmd: &str, fleet_items: &[(String, String)]) -> Vec<Po
         ],
         "/incidents" | "/warnings" | "/errors" | "/failures" => vec![
             make("list", "Show session failure incident ledger"),
+            make(
+                "stats",
+                "Failure analytics by category, profile & recovery rate",
+            ),
+            make("export", "Export redacted session incidents to JSON"),
             make("clear", "Clear recorded session incidents"),
         ],
         "/retry" => vec![
+            make(
+                "--failover",
+                "Retry last failed Ask on next healthy backup fleet profile",
+            ),
             make(
                 "--model",
                 "Retry last failed Ask on a fallback model/profile",
@@ -29116,9 +30788,12 @@ pub async fn start_repl(
                     }
                 };
                 let mut parts = vec![format!("{state_pill} │ {repo_label} │ {model} ({effort})")];
-                let (bg_running, bg_done, bg_failed) = match session.bg_agents.lock() {
+                let (bg_running, bg_queued, bg_done, bg_failed) = match session.bg_agents.lock() {
                     Ok(g) => (
                         g.iter().filter(|a| a.status == "running").count(),
+                        g.iter()
+                            .filter(|a| a.status == "queued" || a.status == "waiting")
+                            .count(),
                         g.iter().filter(|a| a.status == "done").count(),
                         g.iter().filter(|a| a.status == "failed").count(),
                     ),
@@ -29126,13 +30801,19 @@ pub async fn start_repl(
                         let g = p.into_inner();
                         (
                             g.iter().filter(|a| a.status == "running").count(),
+                            g.iter()
+                                .filter(|a| a.status == "queued" || a.status == "waiting")
+                                .count(),
                             g.iter().filter(|a| a.status == "done").count(),
                             g.iter().filter(|a| a.status == "failed").count(),
                         )
                     }
                 };
-                if bg_running > 0 {
+                if bg_running > 0 || bg_queued > 0 {
                     let mut seg = format!("⚡ {bg_running} run");
+                    if bg_queued > 0 {
+                        seg.push_str(&format!(" · ⏳ {bg_queued} q"));
+                    }
                     if bg_done > 0 {
                         seg.push_str(&format!(" · ✓ {bg_done}"));
                     }
@@ -29146,16 +30827,14 @@ pub async fn start_repl(
                 } else if bg_done > 0 {
                     parts.push(format!("✓ {bg_done} bg (/agents)"));
                 }
-                let open_incidents = session.incidents.iter().filter(|i| !i.retried).count();
+                let open_incidents = session.incidents.iter().filter(|i| !i.recovered).count();
                 if open_incidents > 0 {
                     parts.push(format!("⚠ {open_incidents} inc"));
                 }
-                if !session.ask_queue.is_empty() {
-                    if session.queue_paused {
-                        parts.push(format!("⏸ Q:{} PAUSED", session.ask_queue.len()));
-                    } else {
-                        parts.push(format!("Q:{}", session.ask_queue.len()));
-                    }
+                if let Some(q_pill) =
+                    format_queue_preview_pill(&session.ask_queue, session.queue_paused)
+                {
+                    parts.push(q_pill);
                 }
                 if steer_n > 0 {
                     parts.push(format!("S:{steer_n}"));
@@ -30277,15 +31956,72 @@ pub async fn start_repl(
             }
         }
         if exited {
+            if color {
+                let _ = stdout
+                    .write_all(format_osc_progress(0, None).as_bytes())
+                    .and_then(|()| stdout.flush());
+            }
             break;
         }
-        while run_succeeded
+        if color {
+            let (osc_state, title_prefix) = if session.pending_permission.is_some()
+                || session.pending_clarification.is_some()
+            {
+                (4_u8, "?")
+            } else {
+                match session.last_turn_state.as_str() {
+                    "failed" => (2_u8, "✗"),
+                    "cancelled" | "partial" => (4_u8, "⊘"),
+                    _ => (0_u8, "✓"),
+                }
+            };
+            let title = format!("{title_prefix} Roster · {}", session.active_model_label());
+            let _ = stdout
+                .write_all(
+                    format!(
+                        "{}{}",
+                        format_osc_progress(osc_state, None),
+                        format_osc_window_title(&title)
+                    )
+                    .as_bytes(),
+                )
+                .and_then(|()| stdout.flush());
+        }
+        if !run_succeeded
+            && !was_queue_mgmt
+            && !session.queue_paused
+            && !session.ask_queue.is_empty()
+            && !session
+                .ask_queue
+                .first()
+                .is_some_and(|first| queue_policy_is_always(first))
+        {
+            session.queue_paused = true;
+            let pause_msg = format!(
+                "\n⏸ Queue auto-paused after {} ({} pending, policy: on-success) — run /retry, /queue resume, or tag [ALWAYS] with /queue policy 1 always\n",
+                session.last_turn_state,
+                session.ask_queue.len()
+            );
+            let _ = stdout
+                .write_all(pause_msg.as_bytes())
+                .and_then(|()| stdout.flush());
+            #[cfg(not(unix))]
+            {
+                transcript_lines.push(pause_msg.trim().to_owned());
+            }
+        }
+        while (run_succeeded
+            || session
+                .ask_queue
+                .first()
+                .is_some_and(|first| queue_policy_is_always(first)))
             && !was_queue_mgmt
             && !session.queue_paused
             && !session.pending_confirm
             && !session.ask_queue.is_empty()
         {
             let next_ask = session.ask_queue.remove(0);
+            let clean_next_ask = strip_queue_priority_tag(&next_ask).to_owned();
             let remaining = session.ask_queue.len();
             let banner =
                 format!("\n[Queue] Running next queued Ask ({remaining} remaining): {next_ask}\n");
@@ -30377,7 +32113,7 @@ pub async fn start_repl(
             let _q_turn_cancel = ActiveTurnCancelGuard::register();
             let q_cancel_tok = _q_turn_cancel.token.clone();
             let q_res = tokio::select! {
-                res = session.dispatch_line(&next_ask) => res,
+                res = session.dispatch_line(&clean_next_ask) => res,
                 _ = async {
                     let _ = q_cancel_tok.cancelled().await;
                     tokio::time::sleep(std::time::Duration::from_millis(600)).await;
@@ -33331,6 +35067,141 @@ mod tests {
             advance_clarification(&rev_cancel, "")?,
             ClarificationStep::Advanced(n) if !n.in_review
         ));
+
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn wave45_status_recovery_queue_agents_and_fleet_upgrades() -> Result<(), Error> {
+        let root = std::env::temp_dir().join(format!("roster-w45-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).map_err(|e| Error::new("Error", e.to_string()))?;
+        let env = Value::object(vec![("HOME", Value::string(&root.display().to_string()))]);
+        let mut session = ShellSession::new(&root, &root, &env, false)?;
+        session.color = false;
+
+        assert_eq!(format_osc_progress(3, None), "\x1b]9;4;3;0\x07");
+        assert_eq!(format_osc_progress(1, Some(75)), "\x1b]9;4;1;75\x07");
+        assert_eq!(format_osc_progress(0, None), "\x1b]9;4;0;0\x07");
+        assert_eq!(
+            format_osc_window_title("● Roster\x07 · Model"),
+            "\x1b]0;● Roster · Model\x07"
+        );
+
+        let _ = session.dispatch_line("/queue add first task").await?;
+        let _ = session.dispatch_line("/queue add second task").await?;
+        let pol = session.dispatch_line("/queue policy 2 always").await?;
+        assert!(matches!(pol, ShellAction::Continue(ref s) if s.contains("[ALWAYS] second task")));
+        assert!(queue_policy_is_always(&session.ask_queue[1]));
+        assert_eq!(
+            strip_queue_priority_tag("[HIGH] [ALWAYS] build api"),
+            "build api"
+        );
+        let preview = format_queue_preview_pill(&session.ask_queue, false)
+            .ok_or_else(|| Error::new("Error", "expected queue preview"))?;
+        assert!(preview.contains("Q:2") && preview.contains("first task"));
+
+        let sw = session.dispatch_line("/queue swap 1 2").await?;
+        assert!(matches!(sw, ShellAction::Continue(ref s) if s.contains("#1 <-> #2")));
+        let dp = session.dispatch_line("/queue dup 1").await?;
+        assert!(
+            matches!(dp, ShellAction::Continue(ref s) if s.contains("Duplicated queued Ask #1"))
+        );
+        assert_eq!(session.ask_queue.len(), 3);
+        let exp = session
+            .dispatch_line("/queue export q-manifest.json")
+            .await?;
+        assert!(matches!(exp, ShellAction::Continue(ref s) if s.contains("Exported 3")));
+        let _ = session.dispatch_line("/queue clear").await?;
+        let imp = session
+            .dispatch_line("/queue import q-manifest.json")
+            .await?;
+        assert!(
+            matches!(imp, ShellAction::Continue(ref s) if s.contains("Imported 3") && s.contains("PAUSED"))
+        );
+        assert!(session.queue_paused);
+        assert_eq!(session.ask_queue.len(), 3);
+
+        session.record_incident(
+            &Error::new("Error", "503 endpoint unavailable"),
+            "turn",
+            "build backend",
+        );
+        let stats = session.dispatch_line("/incidents stats").await?;
+        assert!(
+            matches!(stats, ShellAction::Continue(ref s) if s.contains("Incident Analytics") && s.contains("LLM"))
+        );
+        let inc_exp = session
+            .dispatch_line("/incidents export inc-out.json")
+            .await?;
+        assert!(matches!(inc_exp, ShellAction::Continue(ref s) if s.contains("Exported 1")));
+        assert!(root.join("inc-out.json").exists());
+
+        let lim = session.dispatch_line("/agents limit 3").await?;
+        assert!(matches!(lim, ShellAction::Continue(ref s) if s.contains("-> 3")));
+        assert_eq!(session.agent_concurrency_limit, 3);
+        let sp = session
+            .dispatch_line("/agents spawn --role analyst /tools")
+            .await?;
+        assert!(matches!(sp, ShellAction::Continue(ref s) if s.contains("Spawned sub-agent #1")));
+        let snd = session
+            .dispatch_line("/agents send 1 Focus on safety")
+            .await?;
+        assert!(matches!(snd, ShellAction::Continue(ref s) if s.contains("inbox recorded")));
+        let inb = session.dispatch_line("/agents inbox 1").await?;
+        assert!(matches!(inb, ShellAction::Continue(ref s) if s.contains("Focus on safety")));
+        let _ = session.dispatch_line("/agents wait all").await?;
+        let rtr = session
+            .dispatch_line("/agents retry 1 --model custom-retry-model")
+            .await?;
+        assert!(matches!(rtr, ShellAction::Continue(ref s) if s.contains("attempt #2")));
+        let _ = session.dispatch_line("/agents wait all").await?;
+        let mrg = session.dispatch_line("/agents merge 1").await?;
+        assert!(matches!(mrg, ShellAction::Continue(ref s) if s.contains("Merge Preview")));
+
+        let fo = session
+            .dispatch_line("/fleet failover backup-a,backup-b")
+            .await?;
+        assert!(matches!(fo, ShellAction::Continue(ref s) if s.contains("backup-a -> backup-b")));
+        let fo_auto = session.dispatch_line("/fleet failover auto on").await?;
+        assert!(
+            matches!(fo_auto, ShellAction::Continue(ref s) if s.contains("Enabled guarded auto-failover"))
+        );
+        let fo_show = session.dispatch_line("/fleet failover show").await?;
+        assert!(matches!(fo_show, ShellAction::Continue(ref s) if s.contains("backup-a")));
+        session.fleet_failures.insert("backup-a".to_owned(), 3);
+        let rst = session.dispatch_line("/fleet reset backup-a").await?;
+        assert!(matches!(rst, ShellAction::Continue(ref s) if s.contains("breaker CLOSED")));
+        assert!(!session.fleet_failures.contains_key("backup-a"));
+        let bdg = session.dispatch_line("/fleet budget set spark 4").await?;
+        assert!(matches!(bdg, ShellAction::Continue(ref s) if s.contains("-> 4 slot(s)")));
+
+        let _ = session
+            .dispatch_line("/distribute --strategy consensus /tools")
+            .await?;
+        let cmp = session.dispatch_line("/fleet compare").await?;
+        assert!(
+            matches!(cmp, ShellAction::Continue(ref s) if s.contains("Fleet Parallel Scorecard") && s.contains("Overlap"))
+        );
+        let jdg = session.dispatch_line("/fleet judge").await?;
+        assert!(
+            matches!(jdg, ShellAction::Continue(ref s) if s.contains("Advisory Fleet Judge Synthesis") && s.contains("advisory only"))
+        );
+
+        let st = session.dispatch_line("/status").await?;
+        assert!(
+            matches!(st, ShellAction::Continue(ref s) if s.contains("Failover chain:") && s.contains("Agents:"))
+        );
+
+        let reloaded = ShellSession::new(&root, &root, &env, false)?;
+        assert_eq!(reloaded.agent_concurrency_limit, 3);
+        assert_eq!(
+            reloaded.fleet_failover,
+            vec!["backup-a".to_owned(), "backup-b".to_owned()]
+        );
+        assert!(reloaded.fleet_auto_failover);
+        assert_eq!(reloaded.fleet_slot_overrides.get("spark"), Some(&4));
 
         let _ = fs::remove_dir_all(&root);
         Ok(())
