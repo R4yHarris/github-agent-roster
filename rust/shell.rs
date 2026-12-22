@@ -1369,6 +1369,7 @@ pub struct DistributeRunRecord {
 pub struct ClarificationOption {
     pub label: String,
     pub description: String,
+    pub consequence: String,
     pub recommended: bool,
     pub allowed_files: Vec<String>,
     pub acceptance_check: String,
@@ -1379,6 +1380,7 @@ pub struct ClarificationOption {
 pub struct ClarificationQuestion {
     pub id: String,
     pub prompt: String,
+    pub rationale: String,
     pub multi_select: bool,
     pub optional: bool,
     pub options: Vec<ClarificationOption>,
@@ -1417,7 +1419,26 @@ pub struct PendingClarification {
     pub selected: usize,
     pub in_review: bool,
     pub awaiting_custom: bool,
+    pub show_why: bool,
+    pub show_preview: bool,
+    pub source: String,
+    pub suggested_preset: Option<String>,
     pub started_at: std::time::Instant,
+}
+
+#[derive(Clone, Debug)]
+pub struct ClarificationInboxItem {
+    pub id: usize,
+    pub source: String,
+    pub created_at: String,
+    pub clarification: PendingClarification,
+}
+
+#[derive(Clone, Debug)]
+pub struct ClarificationPreset {
+    pub name: String,
+    pub created_at: String,
+    pub answers: Vec<ClarificationAnswer>,
 }
 
 impl PendingClarification {
@@ -1433,6 +1454,16 @@ impl PendingClarification {
 pub enum ClarificationStep {
     Cancelled,
     Advanced(PendingClarification),
+    Deferred(PendingClarification),
+    Investigate(PendingClarification),
+    Discuss {
+        clarification: PendingClarification,
+        question: String,
+    },
+    SavePreset {
+        clarification: PendingClarification,
+        name: String,
+    },
     Completed {
         summary: String,
         structured_ask: String,
@@ -1594,6 +1625,7 @@ pub fn build_clarification_wizard(
             ClarificationOption {
                 label: format!("Isolated worktree + full repo scope ({all_preview})"),
                 description: "Create local-only worktree/branch, preserve repo rules & execute end-to-end with verification".to_owned(),
+                consequence: "Touches full repo inside an isolated local branch; zero remote push, reversible before merge".to_owned(),
                 recommended: true,
                 allowed_files: full_scope.clone(),
                 acceptance_check: "Isolated local worktree/branch created and scoped deliverables verified against repository build/test and policy rules without remote publication.".to_owned(),
@@ -1602,6 +1634,7 @@ pub fn build_clarification_wizard(
             ClarificationOption {
                 label: format!("Plan & architecture blueprint first ({doc_preview})"),
                 description: "Write bounded migration plan, crate/package choices & work items before editing app code".to_owned(),
+                consequence: "Read-only on product code; produces reviewable docs/ADR first, requires follow-up to implement".to_owned(),
                 recommended: false,
                 allowed_files: doc_entries.clone(),
                 acceptance_check: "Concrete migration plan and verification checklist recorded in docs without modifying application source code yet.".to_owned(),
@@ -1610,6 +1643,7 @@ pub fn build_clarification_wizard(
             ClarificationOption {
                 label: format!("Scoped source & tests slice ({src_preview})"),
                 description: "Restrict implementation strictly to detected source and test directories".to_owned(),
+                consequence: "Smaller blast radius and faster checks; excludes root config or infrastructure manifests".to_owned(),
                 recommended: false,
                 allowed_files: src_dirs.clone(),
                 acceptance_check: "Scoped source and test changes pass repository checks in an isolated worktree.".to_owned(),
@@ -1618,6 +1652,7 @@ pub fn build_clarification_wizard(
             ClarificationOption {
                 label: "Other (type custom answer directly)".to_owned(),
                 description: "Specify exact directories, constraints, or instructions — original ask is preserved automatically".to_owned(),
+                consequence: "Full manual control over file allow-list and constraints; opens custom input prompt".to_owned(),
                 recommended: false,
                 allowed_files: full_scope,
                 acceptance_check: "All user-specified constraints and acceptance criteria are satisfied and verified.".to_owned(),
@@ -1629,6 +1664,7 @@ pub fn build_clarification_wizard(
             ClarificationOption {
                 label: format!("Scoped implementation ({src_preview})"),
                 description: "Implement in detected source/test directories in an isolated worktree and run checks".to_owned(),
+                consequence: "Fastest path to verified code; keeps edits bounded to detected source & docs paths".to_owned(),
                 recommended: true,
                 allowed_files: src_and_docs,
                 acceptance_check: "Requested changes implemented in scoped files and verified by repository checks.".to_owned(),
@@ -1637,6 +1673,7 @@ pub fn build_clarification_wizard(
             ClarificationOption {
                 label: format!("Plan-only design & checklist ({doc_preview})"),
                 description: "Draft a concrete plan and acceptance criteria first without changing product code".to_owned(),
+                consequence: "Zero risk to source code; creates a reviewable plan before implementation begins".to_owned(),
                 recommended: false,
                 allowed_files: doc_entries,
                 acceptance_check: "Concrete design and verification plan recorded in docs.".to_owned(),
@@ -1645,6 +1682,7 @@ pub fn build_clarification_wizard(
             ClarificationOption {
                 label: format!("Full repository scope ({all_preview})"),
                 description: "Allow changes across all detected top-level project directories in an isolated worktree".to_owned(),
+                consequence: "Broadest scope across top-level directories; slower verification but avoids allow-list re-scoping".to_owned(),
                 recommended: false,
                 allowed_files: full_scope.clone(),
                 acceptance_check: "All repository changes verified cleanly in an isolated worktree.".to_owned(),
@@ -1653,6 +1691,7 @@ pub fn build_clarification_wizard(
             ClarificationOption {
                 label: "Other (type custom answer directly)".to_owned(),
                 description: "Specify custom files, constraints, or instructions — original ask is preserved automatically".to_owned(),
+                consequence: "Full manual control over scope and acceptance checks; opens custom input prompt".to_owned(),
                 recommended: false,
                 allowed_files: full_scope,
                 acceptance_check: "User-specified outcome and constraints are verified.".to_owned(),
@@ -1665,6 +1704,9 @@ pub fn build_clarification_wizard(
     questions.push(ClarificationQuestion {
         id: "scope".to_owned(),
         prompt: format!("How should Roster scope and execute this ask in `{repo_name}`?"),
+        rationale: format!(
+            "No explicit file allow-list was named in the ask. Grounded top-level candidates in `{repo_name}`: {all_preview}. Confirming scope up front prevents unwanted edits outside your intended boundary."
+        ),
         multi_select: false,
         optional: false,
         options,
@@ -1673,12 +1715,14 @@ pub fn build_clarification_wizard(
     questions.push(ClarificationQuestion {
         id: "verification".to_owned(),
         prompt: "Which verification & completion gate should apply before finishing?".to_owned(),
+        rationale: "Verification depth trades turnaround speed against regression confidence. Choose full suite, targeted module tests, or docs-only validation (optional — type `skip` or `decide`).".to_owned(),
         multi_select: false,
         optional: true,
         options: vec![
             ClarificationOption {
                 label: "Full build + test suite + policy/lint checks".to_owned(),
                 description: "Run native repository build, tests, and formatting/policy checks before passing".to_owned(),
+                consequence: "Highest confidence; catches cross-module regressions and lint violations, takes longer".to_owned(),
                 recommended: true,
                 allowed_files: Vec::new(),
                 acceptance_check: "Full repository build, relevant test suite, and quality/policy checks pass cleanly.".to_owned(),
@@ -1687,6 +1731,7 @@ pub fn build_clarification_wizard(
             ClarificationOption {
                 label: "Fast targeted tests only".to_owned(),
                 description: "Run only tests covering the modified modules for quickest turnaround".to_owned(),
+                consequence: "Fast iteration cycle; may miss unrelated integration regressions until full suite runs".to_owned(),
                 recommended: false,
                 allowed_files: Vec::new(),
                 acceptance_check: "Targeted unit/integration tests for modified modules pass.".to_owned(),
@@ -1695,6 +1740,7 @@ pub fn build_clarification_wizard(
             ClarificationOption {
                 label: "Plan / docs deliverable only (skip code tests)".to_owned(),
                 description: "Validate markdown/plan structure without running full compile/test gates".to_owned(),
+                consequence: "Instant verification for docs/plans; no compiler or runtime checks executed".to_owned(),
                 recommended: false,
                 allowed_files: Vec::new(),
                 acceptance_check: "Documentation/plan deliverables are complete and accurate.".to_owned(),
@@ -1703,6 +1749,7 @@ pub fn build_clarification_wizard(
             ClarificationOption {
                 label: "Other (type custom verification command or criteria)".to_owned(),
                 description: "Specify custom test commands or acceptance checks directly".to_owned(),
+                consequence: "Lets you prescribe exact commands or custom acceptance criteria".to_owned(),
                 recommended: false,
                 allowed_files: Vec::new(),
                 acceptance_check: String::new(),
@@ -1715,12 +1762,14 @@ pub fn build_clarification_wizard(
         questions.push(ClarificationQuestion {
             id: "guardrails".to_owned(),
             prompt: "Select engineering & orchestration guardrails (multi-select: Space or 1,2,3):".to_owned(),
+            rationale: "Migration and repository-bootstrap asks often carry strict local-only, comment-policy, or library-research rules. Multi-select locks every rule into the task contract before coding starts.".to_owned(),
             multi_select: true,
             optional: true,
             options: vec![
                 ClarificationOption {
                     label: "Isolated local-only worktree & branch (no remote push)".to_owned(),
                     description: "Keep all commits strictly local in a dedicated worktree/branch".to_owned(),
+                    consequence: "Prevents any remote GitHub push or PR publication; safe for local staging".to_owned(),
                     recommended: true,
                     allowed_files: Vec::new(),
                     acceptance_check: "All changes stay local in an isolated worktree/branch with no remote push or publication.".to_owned(),
@@ -1729,6 +1778,7 @@ pub fn build_clarification_wizard(
                 ClarificationOption {
                     label: "Preserve copyright headers & zero-comment policy".to_owned(),
                     description: "Ban inline/doc comments except required top-of-file copyright headers".to_owned(),
+                    consequence: "Enforces strict zero-comment compliance verified during review".to_owned(),
                     recommended: false,
                     allowed_files: Vec::new(),
                     acceptance_check: "Zero inline/doc comments added; required copyright notices preserved at file headers.".to_owned(),
@@ -1737,6 +1787,7 @@ pub fn build_clarification_wizard(
                 ClarificationOption {
                     label: "Research & document crate/package choices before coding".to_owned(),
                     description: "Evaluate best-practice Rust/API libraries and record architecture decisions first".to_owned(),
+                    consequence: "Adds an upfront design/dependency review step before writing implementation files".to_owned(),
                     recommended: false,
                     allowed_files: Vec::new(),
                     acceptance_check: "Best-practice library/crate selections and architecture rationale are documented.".to_owned(),
@@ -1745,6 +1796,7 @@ pub fn build_clarification_wizard(
                 ClarificationOption {
                     label: "Other (type custom constraints directly)".to_owned(),
                     description: "Add any custom security, compliance, or architecture constraints".to_owned(),
+                    consequence: "Appends your exact policy or architecture requirements to the task contract".to_owned(),
                     recommended: false,
                     allowed_files: Vec::new(),
                     acceptance_check: String::new(),
@@ -1765,6 +1817,10 @@ pub fn build_clarification_wizard(
         selected: 0,
         in_review: false,
         awaiting_custom: false,
+        show_why: false,
+        show_preview: false,
+        source: "foreground".to_owned(),
+        suggested_preset: None,
         started_at: std::time::Instant::now(),
     }
 }
@@ -1791,6 +1847,11 @@ pub fn build_agent_ask_user_clarification(
             } else {
                 "Alternative option proposed by agent".to_owned()
             },
+            consequence: if idx == 0 {
+                "Primary agent-recommended path aligned with inspected repo context".to_owned()
+            } else {
+                "Alternative trade-off path; select to steer implementation direction".to_owned()
+            },
             recommended: idx == 0,
             allowed_files: all_entries.clone(),
             acceptance_check: format!("Deliver outcome following chosen option: {label}"),
@@ -1809,6 +1870,7 @@ pub fn build_agent_ask_user_clarification(
             description:
                 "Provide custom instructions — original ask & gathered context are preserved"
                     .to_owned(),
+            consequence: "Overrides proposed options with your exact custom guidance".to_owned(),
             recommended: false,
             allowed_files: all_entries,
             acceptance_check: "All custom operator instructions are satisfied and verified."
@@ -1825,6 +1887,11 @@ pub fn build_agent_ask_user_clarification(
             context_note.trim()
         )
     };
+    let rationale_text = if context_note.trim().is_empty() {
+        "Active agent paused because multiple valid engineering approaches exist and choosing affects downstream implementation.".to_owned()
+    } else {
+        format!("Agent context: {}", context_note.trim())
+    };
     PendingClarification {
         original_ask: full_original,
         target_repo: root.to_path_buf(),
@@ -1832,6 +1899,7 @@ pub fn build_agent_ask_user_clarification(
         questions: vec![ClarificationQuestion {
             id: "agent_question".to_owned(),
             prompt: question.trim().to_owned(),
+            rationale: rationale_text,
             multi_select,
             optional: false,
             options: opts,
@@ -1842,6 +1910,10 @@ pub fn build_agent_ask_user_clarification(
         selected: 0,
         in_review: false,
         awaiting_custom: false,
+        show_why: false,
+        show_preview: false,
+        source: "agent".to_owned(),
+        suggested_preset: None,
         started_at: std::time::Instant::now(),
     }
 }
@@ -1872,6 +1944,10 @@ pub fn parse_llm_clarification_questions(
         if prompt.is_empty() || prompt == "-" {
             continue;
         }
+        let rationale = clean_display(
+            qv.get("rationale"),
+            "Resolving this choice up front avoids speculative edits and aligns the task contract with your intent.",
+        );
         let multi = qv.get("multi_select").is_some_and(domain::truthy);
         let optional = qi > 0;
         let Some(opt_items) = qv.get("options").and_then(domain::items) else {
@@ -1879,12 +1955,25 @@ pub fn parse_llm_clarification_questions(
         };
         let mut opts = Vec::new();
         for (oi, ov) in opt_items.iter().take(3).enumerate() {
-            let (label, desc) = if let Some(s) = ov.as_string().and_then(|t| t.to_utf8().ok()) {
-                (s.trim().to_owned(), "Proposed contextual option".to_owned())
+            let (label, desc, cons) = if let Some(s) = ov.as_string().and_then(|t| t.to_utf8().ok())
+            {
+                (
+                    s.trim().to_owned(),
+                    "Proposed contextual option".to_owned(),
+                    "Aligns implementation with this choice".to_owned(),
+                )
             } else {
                 (
                     clean_display(ov.get("label"), ""),
                     clean_display(ov.get("description"), "Proposed contextual option"),
+                    clean_display(
+                        ov.get("consequence"),
+                        if oi == 0 {
+                            "Recommended balance of safety and delivery speed"
+                        } else {
+                            "Alternative trade-off path"
+                        },
+                    ),
                 )
             };
             if label.is_empty() || label == "-" {
@@ -1893,6 +1982,7 @@ pub fn parse_llm_clarification_questions(
             opts.push(ClarificationOption {
                 label: label.clone(),
                 description: desc,
+                consequence: cons,
                 recommended: oi == 0,
                 allowed_files: if qi == 0 {
                     all_entries.clone()
@@ -1909,6 +1999,7 @@ pub fn parse_llm_clarification_questions(
         opts.push(ClarificationOption {
             label: "Other (type custom answer directly)".to_owned(),
             description: "Type custom instructions directly — original ask is preserved".to_owned(),
+            consequence: "Overrides proposed choices with your custom instructions".to_owned(),
             recommended: false,
             allowed_files: if qi == 0 {
                 all_entries.clone()
@@ -1921,6 +2012,7 @@ pub fn parse_llm_clarification_questions(
         parsed.push(ClarificationQuestion {
             id: clean_display(qv.get("id"), &format!("q{}", qi + 1)),
             prompt,
+            rationale,
             multi_select: multi,
             optional,
             options: opts,
@@ -1941,14 +2033,26 @@ pub fn render_clarification_wizard(clar: &PendingClarification, color: bool) -> 
             color,
         ));
         out.push('\n');
-        out.push_str(&format!("  Ask: {preview}\n\n"));
+        out.push_str(&format!("  Ask: {preview}\n"));
+        if let Some(ref preset_name) = clar.suggested_preset {
+            out.push_str(&ansi_paint(
+                &format!(
+                    "  ★ Suggested from repo preset `{preset_name}` — review, edit 1-N, or Enter to accept\n"
+                ),
+                "label",
+                color,
+            ));
+        }
+        out.push('\n');
+        let mut assumed_count = 0_usize;
         for (idx, q) in clar.questions.iter().enumerate() {
             let num = idx + 1;
-            let ans_text = clar
-                .answers
-                .iter()
-                .find(|a| a.question_id == q.id)
-                .map(|a| {
+            let ans_opt = clar.answers.iter().find(|a| a.question_id == q.id);
+            let ans_text = match ans_opt {
+                Some(a) => {
+                    if matches!(a.status, "skipped" | "agent_decided" | "defaulted") {
+                        assumed_count += 1;
+                    }
                     let base = if a.selected_labels.is_empty() {
                         a.status.to_owned()
                     } else {
@@ -1959,12 +2063,26 @@ pub fn render_clarification_wizard(clar: &PendingClarification, color: bool) -> 
                     } else {
                         format!("[{}] {base} · note: {}", a.status, a.custom_note)
                     }
-                })
-                .unwrap_or_else(|| "[unanswered]".to_owned());
+                }
+                None => {
+                    assumed_count += 1;
+                    "[unanswered]".to_owned()
+                }
+            };
             out.push_str(&format!("  {num}. {} -> {ans_text}\n", q.id));
         }
+        if assumed_count > 0 {
+            out.push('\n');
+            out.push_str(&ansi_paint(
+                &format!(
+                    "  ⚠ {assumed_count} question(s) assumed/skipped — type 1-N to review/answer, or Enter/p to proceed with recorded assumptions\n"
+                ),
+                "warn",
+                color,
+            ));
+        }
         out.push_str(
-            "\n  Confirm: Enter/y run now · 1-N edit answer · back previous · Esc/cancel abort\n",
+            "\n  Confirm: Enter/y/p run now · 1-N edit answer · save <NAME> store repo preset · defer park in inbox · back previous · Esc/cancel abort\n",
         );
         return out;
     }
@@ -1985,7 +2103,7 @@ pub fn render_clarification_wizard(clar: &PendingClarification, color: bool) -> 
         out.push('\n');
         out.push_str(&format!("  Question: {}\n", q.prompt));
         out.push_str(
-            "  Type your custom instructions and press Enter · `back` to return to options · Esc/cancel to abort\n",
+            "  Type your custom instructions and press Enter · `back` to return to options · `defer` to park · Esc/cancel to abort\n",
         );
         return out;
     }
@@ -2003,7 +2121,19 @@ pub fn render_clarification_wizard(clar: &PendingClarification, color: bool) -> 
     ));
     out.push('\n');
     out.push_str(&format!("  Ask:      {preview}\n"));
-    out.push_str(&format!("  Question: {}\n\n", q.prompt));
+    out.push_str(&format!("  Question: {}\n", q.prompt));
+    if clar.show_why {
+        out.push('\n');
+        out.push_str(&ansi_paint("  ℹ Why Roster is asking:", "label", color));
+        out.push('\n');
+        out.push_str(&format!("    {}\n", q.rationale));
+        out.push_str(&format!(
+            "    Target workspace: {} · Source: {}\n",
+            clar.target_repo.display(),
+            clar.source
+        ));
+    }
+    out.push('\n');
     for (idx, opt) in q.options.iter().enumerate() {
         let num = idx + 1;
         let is_hl = idx == clar.selected;
@@ -2033,6 +2163,38 @@ pub fn render_clarification_wizard(clar: &PendingClarification, color: bool) -> 
         }
         out.push('\n');
         out.push_str(&format!("          {}\n", opt.description));
+        if !opt.consequence.is_empty() {
+            let imp = format!("          Impact: {}", opt.consequence);
+            if color {
+                out.push_str(&format!("\x1b[90m{imp}\x1b[0m\n"));
+            } else {
+                out.push_str(&format!("{imp}\n"));
+            }
+        }
+    }
+    if clar.show_preview
+        && let Some(opt) = q
+            .options
+            .get(clar.selected.min(q.options.len().saturating_sub(1)))
+    {
+        out.push('\n');
+        out.push_str(&ansi_paint(
+            &format!("  ◫ Option #{} Impact & Scope Preview:", clar.selected + 1),
+            "label",
+            color,
+        ));
+        out.push('\n');
+        let files_str = if opt.allowed_files.is_empty() {
+            "(inherits question 1 scope)".to_owned()
+        } else {
+            opt.allowed_files.join(", ")
+        };
+        out.push_str(&format!("    Choice:     {}\n", opt.label));
+        out.push_str(&format!("    Impact:     {}\n", opt.consequence));
+        out.push_str(&format!("    Scope:      {files_str}\n"));
+        if !opt.acceptance_check.is_empty() {
+            out.push_str(&format!("    Check:      {}\n", opt.acceptance_check));
+        }
     }
     let multi_hint = if q.multi_select {
         "Space toggle · 1,2,3 multi · "
@@ -2040,13 +2202,13 @@ pub fn render_clarification_wizard(clar: &PendingClarification, color: bool) -> 
         "1-4 pick · "
     };
     let back_hint = if clar.current_index > 0 {
-        "back prev · "
+        "back · "
     } else {
         ""
     };
     let skip_hint = if q.optional { "skip · " } else { "" };
     out.push_str(&format!(
-        "\n  Respond: ↑/↓ move · {multi_hint}Tab add note · Enter next · defaults run all rec · {back_hint}{skip_hint}type custom text · Esc cancel\n"
+        "\n  Respond: ↑/↓ · {multi_hint}Tab note · Enter next · decide · why (w) · preview (v) · investigate (i) · discuss <q> · defer · defaults · {back_hint}{skip_hint}custom text · Esc cancel\n"
     ));
     out
 }
@@ -2269,9 +2431,12 @@ pub fn advance_clarification(
     ) {
         return Ok(ClarificationStep::Cancelled);
     }
+    if matches!(lower.as_str(), "defer" | "later" | "/clarify defer") {
+        return Ok(ClarificationStep::Deferred(clar.clone()));
+    }
     if matches!(
         lower.as_str(),
-        "defaults" | "default" | "all" | "d" | "/clarify defaults"
+        "defaults" | "default" | "all" | "/clarify defaults"
     ) {
         let (summary, structured_ask) = apply_clarification_defaults(clar);
         return Ok(ClarificationStep::Completed {
@@ -2281,6 +2446,19 @@ pub fn advance_clarification(
     }
     let mut next = clar.clone();
     if next.in_review {
+        if let Some(preset_raw) = trimmed
+            .strip_prefix("save ")
+            .or_else(|| trimmed.strip_prefix("SAVE "))
+        {
+            let name = preset_raw.trim();
+            if name.is_empty() {
+                return Err(Error::type_error("Use `save <PRESET_NAME>`."));
+            }
+            return Ok(ClarificationStep::SavePreset {
+                clarification: next,
+                name: name.to_owned(),
+            });
+        }
         if trimmed.is_empty() {
             if next.selected == 2 {
                 return Ok(ClarificationStep::Cancelled);
@@ -2297,7 +2475,10 @@ pub fn advance_clarification(
                 structured_ask,
             });
         }
-        if matches!(lower.as_str(), "y" | "yes" | "run" | "confirm" | "ok") {
+        if matches!(
+            lower.as_str(),
+            "y" | "yes" | "p" | "proceed" | "run" | "confirm" | "ok"
+        ) {
             let (summary, structured_ask) = finalize_clarification_answers(&next);
             return Ok(ClarificationStep::Completed {
                 summary,
@@ -2320,8 +2501,38 @@ pub fn advance_clarification(
             return Ok(ClarificationStep::Advanced(next));
         }
         return Err(Error::type_error(
-            "Press Enter/y to run, type 1-N to edit a question, `back`, or `cancel`.",
+            "Press Enter/y/p to run, type 1-N to edit a question, `save <NAME>`, `defer`, `back`, or `cancel`.",
         ));
+    }
+    if !next.awaiting_custom {
+        if matches!(lower.as_str(), "why" | "w" | "?") {
+            next.show_why = !next.show_why;
+            return Ok(ClarificationStep::Advanced(next));
+        }
+        if matches!(lower.as_str(), "preview" | "v") {
+            next.show_preview = !next.show_preview;
+            return Ok(ClarificationStep::Advanced(next));
+        }
+        if matches!(lower.as_str(), "investigate" | "i" | "inspect") {
+            return Ok(ClarificationStep::Investigate(next));
+        }
+        if let Some(q_after) = trimmed
+            .strip_prefix("discuss ")
+            .or_else(|| trimmed.strip_prefix("d "))
+            .map(str::trim)
+            && !q_after.is_empty()
+        {
+            return Ok(ClarificationStep::Discuss {
+                clarification: next,
+                question: q_after.to_owned(),
+            });
+        }
+        if matches!(lower.as_str(), "discuss" | "d") {
+            return Ok(ClarificationStep::Discuss {
+                clarification: next,
+                question: "Pause clarification to inspect or discuss before choosing".to_owned(),
+            });
+        }
     }
     if matches!(lower.as_str(), "back" | "b" | "/clarify back") {
         if next.awaiting_custom {
@@ -2332,6 +2543,8 @@ pub fn advance_clarification(
         if next.current_index > 0 {
             next.current_index -= 1;
             next.selected = 0;
+            next.show_why = false;
+            next.show_preview = false;
         }
         return Ok(ClarificationStep::Advanced(next));
     }
@@ -2342,10 +2555,32 @@ pub fn advance_clarification(
             structured_ask,
         });
     };
+    if !next.awaiting_custom && matches!(lower.as_str(), "decide" | "auto" | "let roster decide") {
+        let ans = build_answer_for_indices(&q, &[0], "", "agent_decided");
+        next.answers.retain(|a| a.question_id != q.id);
+        next.answers.push(ans);
+        next.show_why = false;
+        next.show_preview = false;
+        if next.questions.len() == 1 {
+            let (summary, structured_ask) = finalize_clarification_answers(&next);
+            return Ok(ClarificationStep::Completed {
+                summary,
+                structured_ask,
+            });
+        }
+        if next.current_index + 1 < next.questions.len() {
+            next.current_index += 1;
+            next.selected = 0;
+            return Ok(ClarificationStep::Advanced(next));
+        }
+        next.in_review = true;
+        next.selected = 0;
+        return Ok(ClarificationStep::Advanced(next));
+    }
     if matches!(lower.as_str(), "skip" | "s" | "/clarify skip") {
         if !q.optional {
             return Err(Error::type_error(
-                "Question 1 (scope) is required; pick 1-4, type custom instructions, or `defaults`.",
+                "Question 1 (scope) is required; pick 1-4, type custom instructions, `decide`, or `defaults`.",
             ));
         }
         next.answers.retain(|a| a.question_id != q.id);
@@ -2359,6 +2594,8 @@ pub fn advance_clarification(
             directives: Vec::new(),
             custom_note: String::new(),
         });
+        next.show_why = false;
+        next.show_preview = false;
         if next.current_index + 1 < next.questions.len() {
             next.current_index += 1;
             next.selected = 0;
@@ -2468,12 +2705,21 @@ pub fn resolve_clarification_reply(
     let mut single = clar.clone();
     single.questions.truncate(1);
     match advance_clarification(&single, raw_reply)? {
-        ClarificationStep::Cancelled => Ok(None),
+        ClarificationStep::Cancelled | ClarificationStep::Deferred(_) => Ok(None),
         ClarificationStep::Completed {
             summary,
             structured_ask,
         } => Ok(Some((summary, structured_ask))),
-        ClarificationStep::Advanced(next) => Ok(Some(finalize_clarification_answers(&next))),
+        ClarificationStep::Advanced(next)
+        | ClarificationStep::Investigate(next)
+        | ClarificationStep::Discuss {
+            clarification: next,
+            ..
+        }
+        | ClarificationStep::SavePreset {
+            clarification: next,
+            ..
+        } => Ok(Some(finalize_clarification_answers(&next))),
     }
 }
 
@@ -5974,6 +6220,8 @@ pub struct ShellSession {
     pub clarify_mode: String,
     pub clarify_timeout_secs: u64,
     pub clarify_history: Vec<ClarificationRecord>,
+    pub clarify_inbox: Vec<ClarificationInboxItem>,
+    pub clarify_presets: Vec<ClarificationPreset>,
 }
 
 impl ShellSession {
@@ -6207,8 +6455,11 @@ impl ShellSession {
             clarify_mode: "smart".to_owned(),
             clarify_timeout_secs: 0,
             clarify_history: Vec::new(),
+            clarify_inbox: Vec::new(),
+            clarify_presets: Vec::new(),
         };
         session.load_ui_prefs();
+        session.load_clarify_state();
         Ok(session)
     }
 
@@ -6695,6 +6946,48 @@ impl ShellSession {
                                 .to_owned(),
                         ));
                     }
+                    Ok(ClarificationStep::Deferred(deferred)) => {
+                        let id = self.push_clarify_inbox(deferred);
+                        self.record_clarification_history(
+                            &clar.original_ask,
+                            "deferred",
+                            &format!("Deferred to durable inbox #{id}"),
+                        );
+                        return Ok(ShellAction::Continue(format!(
+                            "⏸ Deferred clarification to durable inbox #{id} (all locked answers preserved).\n  Foreground prompt is free. Resume anytime with `/clarify open {id}` or inspect `/clarify inbox`.\n"
+                        )));
+                    }
+                    Ok(ClarificationStep::Investigate(same_clar)) => {
+                        let findings = self.run_clarification_repo_investigation(&same_clar);
+                        let card = render_clarification_wizard(&same_clar, self.color);
+                        self.pending_clarification = Some(same_clar);
+                        return Ok(ShellAction::Continue(format!("{findings}{card}")));
+                    }
+                    Ok(ClarificationStep::Discuss {
+                        clarification: parked,
+                        question,
+                    }) => {
+                        let id = self.push_clarify_inbox(parked);
+                        let findings = self.run_clarification_repo_investigation_text(
+                            &clar.target_repo,
+                            &question,
+                        );
+                        return Ok(ShellAction::Continue(format!(
+                            "💬 Clarification suspended safely in inbox #{id} (all locked answers preserved).\n  Discussion topic: {question}\n{findings}  You can ask follow-up questions or inspect files freely. Resume at the exact same question via `/clarify open {id}` (or `/clarify resume`).\n"
+                        )));
+                    }
+                    Ok(ClarificationStep::SavePreset {
+                        clarification: mut same_clar,
+                        name,
+                    }) => {
+                        self.save_clarify_preset(&name, &same_clar.answers);
+                        same_clar.suggested_preset = Some(name.clone());
+                        let card = render_clarification_wizard(&same_clar, self.color);
+                        self.pending_clarification = Some(same_clar);
+                        return Ok(ShellAction::Continue(format!(
+                            "★ Saved repo clarification preset `{name}` (persisted in .roster/clarify-presets.json).\n{card}"
+                        )));
+                    }
                     Ok(ClarificationStep::Advanced(next_clar)) => {
                         let card = render_clarification_wizard(&next_clar, self.color);
                         self.pending_clarification = Some(next_clar);
@@ -6706,6 +6999,8 @@ impl ShellSession {
                     }) => {
                         let outcome_kind = if structured_ask.contains("[answered]") {
                             "answered"
+                        } else if structured_ask.contains("[agent_decided]") {
+                            "agent_decided"
                         } else {
                             "defaulted"
                         };
@@ -6725,9 +7020,7 @@ impl ShellSession {
                     }
                 }
             }
-            if !text.starts_with("/clarify") {
-                self.pending_clarification = Some(clar);
-            }
+            self.pending_clarification = Some(clar);
         }
         if text.is_empty() {
             if self.pending_confirm {
@@ -8484,178 +8777,7 @@ impl ShellSession {
                 Ok(ShellAction::Continue(out))
             }
             "queue" => Box::pin(self.handle_queue_command(raw_args)).await,
-            "clarify" => {
-                let root = self.current_root();
-                let api_key_env = self.api_key_env();
-                let opts = crate::ask::ClarificationOptions {
-                    repo_root: &root,
-                    env: Some(&self.environment),
-                    api_key_env: api_key_env.as_deref(),
-                    id: None,
-                };
-                if raw_args == "timeout" || raw_args.starts_with("timeout ") {
-                    let arg = raw_args
-                        .strip_prefix("timeout")
-                        .unwrap_or("")
-                        .trim()
-                        .to_ascii_lowercase();
-                    if arg.is_empty() || arg == "status" {
-                        let label = if self.clarify_timeout_secs == 0 {
-                            "off (unlimited)".to_owned()
-                        } else {
-                            format!("{}s", self.clarify_timeout_secs)
-                        };
-                        return Ok(ShellAction::Continue(format!(
-                            "Clarification timeout: {label} (use `/clarify timeout <SECS|off>`, e.g. 90).\n"
-                        )));
-                    }
-                    if matches!(arg.as_str(), "off" | "0" | "none" | "unlimited") {
-                        self.clarify_timeout_secs = 0;
-                        self.save_ui_prefs();
-                        return Ok(ShellAction::Continue(
-                            "Clarification timeout disabled (unlimited wait).\n".to_owned(),
-                        ));
-                    }
-                    let secs = arg.parse::<u64>().map_err(|_| {
-                        Error::type_error("Use /clarify timeout <SECS|off> (1-3600 seconds).")
-                    })?;
-                    if !(1..=3600).contains(&secs) {
-                        return Err(Error::type_error(
-                            "Clarification timeout must be between 1 and 3600 seconds (or `off`).",
-                        ));
-                    }
-                    self.clarify_timeout_secs = secs;
-                    self.save_ui_prefs();
-                    return Ok(ShellAction::Continue(format!(
-                        "Clarification timeout set to {secs}s (preserves locked answers on expiry; persisted in .roster/ui-prefs.json).\n"
-                    )));
-                }
-                if raw_args == "history" || raw_args.starts_with("history ") {
-                    let arg = raw_args
-                        .strip_prefix("history")
-                        .unwrap_or("")
-                        .trim()
-                        .to_ascii_lowercase();
-                    if arg == "clear" {
-                        let n = self.clarify_history.len();
-                        self.clarify_history.clear();
-                        return Ok(ShellAction::Continue(format!(
-                            "Cleared {n} clarification history record(s).\n"
-                        )));
-                    }
-                    if self.clarify_history.is_empty() {
-                        return Ok(ShellAction::Continue(
-                            "No clarification decisions recorded in this session.\n".to_owned(),
-                        ));
-                    }
-                    let mut out = format!(
-                        "Clarification Audit Ledger ({} recorded):\n",
-                        self.clarify_history.len()
-                    );
-                    for rec in &self.clarify_history {
-                        out.push_str(&format!(
-                            "  #{:<2} {:<6} [{:<9}] {} -> {}\n",
-                            rec.id, rec.timestamp, rec.outcome, rec.ask_preview, rec.summary
-                        ));
-                    }
-                    return Ok(ShellAction::Continue(out));
-                }
-                if raw_args == "mode" || raw_args.starts_with("mode ") {
-                    let arg = raw_args
-                        .strip_prefix("mode")
-                        .unwrap_or("")
-                        .trim()
-                        .to_ascii_lowercase();
-                    if arg.is_empty() || arg == "status" {
-                        return Ok(ShellAction::Continue(format!(
-                            "Clarification mode: {} (options: smart | always | never)\n  - smart:  ask only when ambiguity is consequential (default)\n  - always: open interactive clarification wizard before running new asks\n  - never:  autopilot — apply recommended repo defaults and execute immediately\n",
-                            self.clarify_mode
-                        )));
-                    }
-                    if matches!(arg.as_str(), "smart" | "always" | "never") {
-                        self.clarify_mode = arg.clone();
-                        self.save_ui_prefs();
-                        return Ok(ShellAction::Continue(format!(
-                            "Clarification mode set to `{arg}` (persisted in .roster/ui-prefs.json).\n"
-                        )));
-                    }
-                    return Err(Error::type_error(
-                        "Use /clarify mode [smart|always|never|status].",
-                    ));
-                }
-                if matches!(raw_args, "defaults" | "back" | "skip")
-                    && let Some(clar) = self.pending_clarification.take()
-                {
-                    match advance_clarification(&clar, raw_args) {
-                        Ok(ClarificationStep::Cancelled) => {
-                            return Ok(ShellAction::Continue(
-                                "⊘ Clarification cancelled. Original ask was not executed.\n"
-                                    .to_owned(),
-                            ));
-                        }
-                        Ok(ClarificationStep::Advanced(next_clar)) => {
-                            let card = render_clarification_wizard(&next_clar, self.color);
-                            self.pending_clarification = Some(next_clar);
-                            return Ok(ShellAction::Continue(card));
-                        }
-                        Ok(ClarificationStep::Completed {
-                            summary,
-                            structured_ask,
-                        }) => {
-                            let out = Box::pin(self.run_ask_text(&structured_ask)).await?;
-                            return Ok(ShellAction::Continue(format!(
-                                "✓ Clarified -> {summary} (resuming original ask)\n{out}"
-                            )));
-                        }
-                        Err(err) => {
-                            self.pending_clarification = Some(clar);
-                            return Err(err);
-                        }
-                    }
-                }
-                if raw_args.is_empty() || raw_args == "show" {
-                    if let Some(ref clar) = self.pending_clarification {
-                        return Ok(ShellAction::Continue(render_clarification_wizard(
-                            clar, self.color,
-                        )));
-                    }
-                    let record = crate::ask::read_clarification(&opts)?;
-                    let out = crate::ask::format_clarification_checkpoint(record.as_ref(), true)?;
-                    return Ok(ShellAction::Continue(self.redact_text(&out)?));
-                }
-                if raw_args == "cancel" {
-                    self.pending_clarification = None;
-                    let cancelled = crate::ask::cancel_clarification(&opts)?;
-                    return Ok(ShellAction::Continue(if cancelled {
-                        "Clarification cancelled. No new execution or publication started.\n"
-                            .to_owned()
-                    } else {
-                        "No pending clarification.\n".to_owned()
-                    }));
-                }
-                let answer = if raw_args == "continue" {
-                    None
-                } else {
-                    Some(raw_args)
-                };
-                let resumed = crate::ask::resume_clarification(
-                    answer,
-                    &crate::ask::ClarificationOptions {
-                        repo_root: &root,
-                        env: Some(&self.environment),
-                        api_key_env: api_key_env.as_deref(),
-                        id: None,
-                    },
-                )?;
-                let out = self.run_ask_text(&resumed.ask).await?;
-                let _ = crate::ask::cancel_clarification(&crate::ask::ClarificationOptions {
-                    repo_root: &root,
-                    env: Some(&self.environment),
-                    api_key_env: api_key_env.as_deref(),
-                    id: Some(&resumed.record.id),
-                });
-                Ok(ShellAction::Continue(out))
-            }
+            "clarify" => Box::pin(self.handle_clarify_command(raw_args)).await,
             "question" => {
                 if raw_args.is_empty() {
                     return Err(Error::type_error(
@@ -12628,6 +12750,751 @@ impl ShellSession {
             "Run #{run_id} recorded · Track: /agents top · Scorecard: /fleet compare #{run_id} · Judge: /fleet judge #{run_id} · Wait all: /agents wait all\n"
         ));
         Ok(out)
+    }
+
+    fn clarify_inbox_path(&self) -> PathBuf {
+        self.session_storage_root().join("clarify-inbox.json")
+    }
+
+    fn clarify_presets_path(&self) -> PathBuf {
+        self.session_storage_root().join("clarify-presets.json")
+    }
+
+    fn serialize_clarification_answer(a: &ClarificationAnswer) -> Value {
+        Value::object(vec![
+            ("question_id", Value::string(&a.question_id)),
+            ("question_prompt", Value::string(&a.question_prompt)),
+            ("status", Value::string(a.status)),
+            (
+                "selected_labels",
+                Value::Array(a.selected_labels.iter().map(|s| Value::string(s)).collect()),
+            ),
+            (
+                "allowed_files",
+                Value::Array(a.allowed_files.iter().map(|s| Value::string(s)).collect()),
+            ),
+            (
+                "checks",
+                Value::Array(a.checks.iter().map(|s| Value::string(s)).collect()),
+            ),
+            (
+                "directives",
+                Value::Array(a.directives.iter().map(|s| Value::string(s)).collect()),
+            ),
+            ("custom_note", Value::string(&a.custom_note)),
+        ])
+    }
+
+    fn deserialize_clarification_answer(v: &Value) -> Option<ClarificationAnswer> {
+        let qid = v
+            .get("question_id")
+            .and_then(Value::as_string)
+            .and_then(|t| t.to_utf8().ok())?;
+        let qp = v
+            .get("question_prompt")
+            .and_then(Value::as_string)
+            .and_then(|t| t.to_utf8().ok())
+            .unwrap_or_default();
+        let raw_st = v
+            .get("status")
+            .and_then(Value::as_string)
+            .and_then(|t| t.to_utf8().ok())
+            .unwrap_or_else(|| "answered".to_owned());
+        let status: &'static str = match raw_st.as_str() {
+            "skipped" => "skipped",
+            "agent_decided" => "agent_decided",
+            "defaulted" => "defaulted",
+            "deferred" => "deferred",
+            "timed_out" => "timed_out",
+            "cancelled" => "cancelled",
+            "unavailable" => "unavailable",
+            _ => "answered",
+        };
+        let str_list = |key: &str| -> Vec<String> {
+            v.get(key)
+                .and_then(domain::items)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_string().and_then(|t| t.to_utf8().ok()))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let custom_note = v
+            .get("custom_note")
+            .and_then(Value::as_string)
+            .and_then(|t| t.to_utf8().ok())
+            .unwrap_or_default();
+        Some(ClarificationAnswer {
+            question_id: qid,
+            question_prompt: qp,
+            status,
+            selected_labels: str_list("selected_labels"),
+            allowed_files: str_list("allowed_files"),
+            checks: str_list("checks"),
+            directives: str_list("directives"),
+            custom_note,
+        })
+    }
+
+    fn save_clarify_inbox(&self) {
+        let dir = self.session_storage_root();
+        let _ = fs::create_dir_all(&dir);
+        let items: Vec<Value> = self
+            .clarify_inbox
+            .iter()
+            .map(|item| {
+                let c = &item.clarification;
+                let red_ask = self
+                    .redact_text(&c.original_ask)
+                    .unwrap_or_else(|_| c.original_ask.clone());
+                Value::object(vec![
+                    ("id", Value::Number(item.id as f64)),
+                    ("source", Value::string(&item.source)),
+                    ("created_at", Value::string(&item.created_at)),
+                    ("original_ask", Value::string(&red_ask)),
+                    (
+                        "target_repo",
+                        Value::string(&c.target_repo.display().to_string()),
+                    ),
+                    ("checkpoint_id", Value::string(&c.checkpoint_id)),
+                    ("current_index", Value::Number(c.current_index as f64)),
+                    ("in_review", Value::Boolean(c.in_review)),
+                    (
+                        "answers",
+                        Value::Array(
+                            c.answers
+                                .iter()
+                                .map(Self::serialize_clarification_answer)
+                                .collect(),
+                        ),
+                    ),
+                ])
+            })
+            .collect();
+        let doc = Value::object(vec![("items", Value::Array(items))]);
+        let _ = fs::write(self.clarify_inbox_path(), doc.pretty().as_bytes());
+    }
+
+    fn save_clarify_presets(&self) {
+        let dir = self.session_storage_root();
+        let _ = fs::create_dir_all(&dir);
+        let presets: Vec<Value> = self
+            .clarify_presets
+            .iter()
+            .map(|p| {
+                Value::object(vec![
+                    ("name", Value::string(&p.name)),
+                    ("created_at", Value::string(&p.created_at)),
+                    (
+                        "answers",
+                        Value::Array(
+                            p.answers
+                                .iter()
+                                .map(Self::serialize_clarification_answer)
+                                .collect(),
+                        ),
+                    ),
+                ])
+            })
+            .collect();
+        let doc = Value::object(vec![("presets", Value::Array(presets))]);
+        let _ = fs::write(self.clarify_presets_path(), doc.pretty().as_bytes());
+    }
+
+    fn load_clarify_state(&mut self) {
+        if let Ok(raw) = fs::read_to_string(self.clarify_inbox_path())
+            && let Ok(val) = crate::json::parse(&Text::from(raw.as_str()))
+            && let Some(items) = val.get("items").and_then(domain::items)
+        {
+            self.clarify_inbox.clear();
+            for it in items {
+                let id = domain::safe_integer(it.get("id")).unwrap_or(0) as usize;
+                let source = clean_display(it.get("source"), "foreground");
+                let created_at = clean_display(it.get("created_at"), "+0.0s");
+                let ask = it
+                    .get("original_ask")
+                    .and_then(Value::as_string)
+                    .and_then(|t| t.to_utf8().ok())
+                    .unwrap_or_default();
+                if id == 0 || ask.trim().is_empty() {
+                    continue;
+                }
+                let repo = it
+                    .get("target_repo")
+                    .and_then(Value::as_string)
+                    .and_then(|t| t.to_utf8().ok())
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| self.current_root());
+                let cp_id = clean_display(it.get("checkpoint_id"), "inbox");
+                let mut clar = build_clarification_wizard(&ask, &repo, &cp_id);
+                clar.source = source.clone();
+                let cur_idx = domain::safe_integer(it.get("current_index")).unwrap_or(0) as usize;
+                clar.current_index = cur_idx.min(clar.questions.len().saturating_sub(1));
+                clar.in_review = it.get("in_review").is_some_and(domain::truthy);
+                if let Some(ans_arr) = it.get("answers").and_then(domain::items) {
+                    clar.answers = ans_arr
+                        .iter()
+                        .filter_map(Self::deserialize_clarification_answer)
+                        .collect();
+                }
+                self.clarify_inbox.push(ClarificationInboxItem {
+                    id,
+                    source,
+                    created_at,
+                    clarification: clar,
+                });
+            }
+        }
+        if let Ok(raw) = fs::read_to_string(self.clarify_presets_path())
+            && let Ok(val) = crate::json::parse(&Text::from(raw.as_str()))
+            && let Some(presets) = val.get("presets").and_then(domain::items)
+        {
+            self.clarify_presets.clear();
+            for p in presets {
+                let name = p
+                    .get("name")
+                    .and_then(Value::as_string)
+                    .and_then(|t| t.to_utf8().ok())
+                    .unwrap_or_default();
+                if name.trim().is_empty() {
+                    continue;
+                }
+                let created_at = clean_display(p.get("created_at"), "+0.0s");
+                let answers = p
+                    .get("answers")
+                    .and_then(domain::items)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Self::deserialize_clarification_answer)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                self.clarify_presets.push(ClarificationPreset {
+                    name,
+                    created_at,
+                    answers,
+                });
+            }
+        }
+    }
+
+    pub fn push_clarify_inbox(&mut self, mut clar: PendingClarification) -> usize {
+        let next_id = self.clarify_inbox.iter().map(|i| i.id).max().unwrap_or(0) + 1;
+        let ts = format_elapsed_compact(self.session_started_at.elapsed().as_secs_f64());
+        let src = if clar.source.trim().is_empty() {
+            "foreground".to_owned()
+        } else {
+            clar.source.clone()
+        };
+        clar.source = src.clone();
+        self.clarify_inbox.push(ClarificationInboxItem {
+            id: next_id,
+            source: src,
+            created_at: format!("+{ts}"),
+            clarification: clar,
+        });
+        if self.clarify_inbox.len() > 32 {
+            let drain = self.clarify_inbox.len() - 32;
+            self.clarify_inbox.drain(0..drain);
+        }
+        self.save_clarify_inbox();
+        next_id
+    }
+
+    fn save_clarify_preset(&mut self, raw_name: &str, answers: &[ClarificationAnswer]) {
+        let name = raw_name.trim().to_ascii_lowercase();
+        let ts = format_elapsed_compact(self.session_started_at.elapsed().as_secs_f64());
+        self.clarify_presets.retain(|p| p.name != name);
+        self.clarify_presets.push(ClarificationPreset {
+            name,
+            created_at: format!("+{ts}"),
+            answers: answers.to_vec(),
+        });
+        self.save_clarify_presets();
+    }
+
+    fn run_clarification_repo_investigation(&self, clar: &PendingClarification) -> String {
+        self.run_clarification_repo_investigation_text(&clar.target_repo, "")
+    }
+
+    fn run_clarification_repo_investigation_text(&self, repo: &Path, topic: &str) -> String {
+        let (src_dirs, doc_entries, all_entries) = discover_repo_scope_entries(repo);
+        let branch = run_banner_git(repo, &["rev-parse", "--abbrev-ref", "HEAD"])
+            .unwrap_or_else(|_| "(not a git repo)".to_owned());
+        let dirty_count = run_banner_git(repo, &["status", "--porcelain"])
+            .map(|s| s.lines().filter(|l| !l.trim().is_empty()).count())
+            .unwrap_or(0);
+        let mut manifests = Vec::new();
+        for name in [
+            "AGENTS.md",
+            "README.md",
+            "Cargo.toml",
+            "package.json",
+            "Directory.Build.props",
+        ] {
+            if repo.join(name).is_file() {
+                manifests.push(name.to_owned());
+            }
+        }
+        if let Ok(rd) = fs::read_dir(repo) {
+            for e in rd.flatten() {
+                if let Some(n) = e.file_name().to_str()
+                    && (n.ends_with(".slnx") || n.ends_with(".sln"))
+                {
+                    manifests.push(n.to_owned());
+                }
+            }
+        }
+        let mut out = format!(
+            "\n🔍 Read-Only Repo Investigation ({}) — locked answers preserved:\n  Branch:    {branch} ({dirty_count} modified/untracked)\n  Manifests: {}\n  Source:    {}\n  Docs:      {}\n  Top-level: {}\n",
+            repo.display(),
+            if manifests.is_empty() {
+                "(none detected)".to_owned()
+            } else {
+                manifests.join(", ")
+            },
+            src_dirs.join(", "),
+            doc_entries.join(", "),
+            all_entries
+                .iter()
+                .take(8)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        if !topic.trim().is_empty() {
+            out.push_str(&format!("  Note:      {}\n", topic.trim()));
+        }
+        out
+    }
+
+    async fn handle_clarify_command(&mut self, raw_args: &str) -> Result<ShellAction, Error> {
+        let root = self.current_root();
+        let api_key_env = self.api_key_env();
+        let opts = crate::ask::ClarificationOptions {
+            repo_root: &root,
+            env: Some(&self.environment),
+            api_key_env: api_key_env.as_deref(),
+            id: None,
+        };
+        let trimmed = raw_args.trim();
+        if trimmed == "inbox" || trimmed == "list" {
+            if self.clarify_inbox.is_empty() {
+                return Ok(ShellAction::Continue(
+                    "Clarification Inbox is empty (0 deferred/background questions).\n".to_owned(),
+                ));
+            }
+            let mut out = format!(
+                "Durable Clarification Question Inbox ({} pending):\n",
+                self.clarify_inbox.len()
+            );
+            for item in &self.clarify_inbox {
+                let c = &item.clarification;
+                let preview: String = c.original_ask.trim().chars().take(58).collect();
+                out.push_str(&format!(
+                    "  #{:<2} {:<6} [{:<10}] {}/{} answered │ {preview}\n",
+                    item.id,
+                    item.created_at,
+                    item.source,
+                    c.answers.len(),
+                    c.questions.len()
+                ));
+            }
+            out.push_str("\nActions: /clarify open <ID> · /clarify resume · /clarify drop <ID>\n");
+            return Ok(ShellAction::Continue(out));
+        }
+        if trimmed == "defer" {
+            if let Some(clar) = self.pending_clarification.take() {
+                let id = self.push_clarify_inbox(clar.clone());
+                self.record_clarification_history(
+                    &clar.original_ask,
+                    "deferred",
+                    &format!("Deferred to inbox #{id}"),
+                );
+                return Ok(ShellAction::Continue(format!(
+                    "⏸ Deferred active clarification to durable inbox #{id} (all locked answers preserved).\nResume anytime: /clarify open {id}\n"
+                )));
+            }
+            return Ok(ShellAction::Continue(
+                "No active clarification to defer.\n".to_owned(),
+            ));
+        }
+        if trimmed == "resume" || trimmed.starts_with("resume ") || trimmed.starts_with("open ") {
+            let id_str = trimmed
+                .strip_prefix("open ")
+                .or_else(|| trimmed.strip_prefix("resume "))
+                .unwrap_or("")
+                .trim();
+            let pos = if id_str.is_empty() {
+                self.clarify_inbox.len().checked_sub(1)
+            } else {
+                let target_id = id_str
+                    .trim_start_matches('#')
+                    .parse::<usize>()
+                    .map_err(|_| {
+                        Error::type_error("Use /clarify open <ID> or /clarify resume [ID].")
+                    })?;
+                self.clarify_inbox.iter().position(|i| i.id == target_id)
+            };
+            let Some(idx) = pos else {
+                return Ok(ShellAction::Continue(
+                    "No matching deferred clarification in inbox. Run `/clarify inbox` to list pending questions.\n"
+                        .to_owned(),
+                ));
+            };
+            let item = self.clarify_inbox.remove(idx);
+            self.save_clarify_inbox();
+            let mut clar = item.clarification;
+            clar.started_at = std::time::Instant::now();
+            let card = render_clarification_wizard(&clar, self.color);
+            self.pending_clarification = Some(clar);
+            return Ok(ShellAction::Continue(format!(
+                "▶ Resumed deferred clarification #{} (source: {} · all locked answers intact):{card}",
+                item.id, item.source
+            )));
+        }
+        if let Some(id_str) = trimmed.strip_prefix("drop ").map(str::trim) {
+            let target_id = id_str
+                .trim_start_matches('#')
+                .parse::<usize>()
+                .map_err(|_| Error::type_error("Use /clarify drop <ID>."))?;
+            let Some(pos) = self.clarify_inbox.iter().position(|i| i.id == target_id) else {
+                return Err(Error::new(
+                    "Error",
+                    format!("Deferred clarification #{target_id} not found in inbox."),
+                ));
+            };
+            let removed = self.clarify_inbox.remove(pos);
+            self.save_clarify_inbox();
+            self.record_clarification_history(
+                &removed.clarification.original_ask,
+                "cancelled",
+                &format!("Dropped inbox #{target_id}"),
+            );
+            return Ok(ShellAction::Continue(format!(
+                "Dropped deferred clarification #{target_id} from inbox.\n"
+            )));
+        }
+        if trimmed == "preset" || trimmed.starts_with("preset ") {
+            let sub = trimmed.strip_prefix("preset").unwrap_or("").trim();
+            if sub.is_empty() || sub.eq_ignore_ascii_case("list") {
+                if self.clarify_presets.is_empty() {
+                    return Ok(ShellAction::Continue(
+                        "No saved repo clarification presets.\nSave from confirm screen with `save <NAME>` or `/clarify preset save <NAME>`.\n"
+                            .to_owned(),
+                    ));
+                }
+                let mut out = format!(
+                    "Saved Repo Clarification Presets ({}):\n",
+                    self.clarify_presets.len()
+                );
+                for p in &self.clarify_presets {
+                    let keys: Vec<String> = p
+                        .answers
+                        .iter()
+                        .map(|a| format!("{}={}", a.question_id, a.status))
+                        .collect();
+                    out.push_str(&format!(
+                        "  ★ {:<18} ({}) │ {}\n",
+                        p.name,
+                        p.created_at,
+                        keys.join(", ")
+                    ));
+                }
+                out.push_str(
+                    "\nActions: /clarify preset apply <NAME> · /clarify preset drop <NAME>\n",
+                );
+                return Ok(ShellAction::Continue(out));
+            }
+            if let Some(name) = sub.strip_prefix("save ").map(str::trim) {
+                if name.is_empty() {
+                    return Err(Error::type_error("Use /clarify preset save <NAME>."));
+                }
+                let Some(ref clar) = self.pending_clarification else {
+                    return Err(Error::new(
+                        "Error",
+                        "No active clarification answers to save. Open a clarification first.",
+                    ));
+                };
+                let ans = clar.answers.clone();
+                self.save_clarify_preset(name, &ans);
+                return Ok(ShellAction::Continue(format!(
+                    "★ Saved repo clarification preset `{}` ({} answer(s), persisted in .roster/clarify-presets.json).\n",
+                    name.to_ascii_lowercase(),
+                    ans.len()
+                )));
+            }
+            if let Some(name) = sub.strip_prefix("apply ").map(str::trim) {
+                let key = name.to_ascii_lowercase();
+                let preset = self
+                    .clarify_presets
+                    .iter()
+                    .find(|p| p.name == key)
+                    .cloned()
+                    .ok_or_else(|| {
+                        Error::new("Error", format!("Clarification preset `{key}` not found."))
+                    })?;
+                let Some(mut clar) = self.pending_clarification.take() else {
+                    return Err(Error::new(
+                        "Error",
+                        "No active clarification to apply preset to. Start an ask or `/clarify open <ID>` first.",
+                    ));
+                };
+                for saved in &preset.answers {
+                    if clar.questions.iter().any(|q| q.id == saved.question_id) {
+                        clar.answers.retain(|a| a.question_id != saved.question_id);
+                        clar.answers.push(saved.clone());
+                    }
+                }
+                clar.suggested_preset = Some(preset.name.clone());
+                clar.in_review = true;
+                clar.selected = 0;
+                let card = render_clarification_wizard(&clar, self.color);
+                self.pending_clarification = Some(clar);
+                return Ok(ShellAction::Continue(format!(
+                    "★ Applied repo preset `{}` (review and press Enter to confirm):{card}",
+                    preset.name
+                )));
+            }
+            if let Some(name) = sub.strip_prefix("drop ").map(str::trim) {
+                let key = name.to_ascii_lowercase();
+                let before = self.clarify_presets.len();
+                self.clarify_presets.retain(|p| p.name != key);
+                self.save_clarify_presets();
+                return Ok(ShellAction::Continue(
+                    if self.clarify_presets.len() < before {
+                        format!("Removed repo clarification preset `{key}`.\n")
+                    } else {
+                        format!("No repo clarification preset found for `{key}`.\n")
+                    },
+                ));
+            }
+            return Err(Error::type_error(
+                "Use /clarify preset [list | save <NAME> | apply <NAME> | drop <NAME>].",
+            ));
+        }
+        if trimmed == "export" || trimmed.starts_with("export ") {
+            let custom = trimmed.strip_prefix("export").unwrap_or("").trim();
+            let target = if custom.is_empty() {
+                self.session_storage_root()
+                    .join("clarifications")
+                    .join("clarify-provenance.json")
+            } else {
+                self.cwd.join(custom)
+            };
+            if let Some(parent) = target.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let hist_arr: Vec<Value> = self
+                .clarify_history
+                .iter()
+                .map(|r| {
+                    let red_ask = self
+                        .redact_text(&r.ask_preview)
+                        .unwrap_or_else(|_| r.ask_preview.clone());
+                    let red_sum = self
+                        .redact_text(&r.summary)
+                        .unwrap_or_else(|_| r.summary.clone());
+                    Value::object(vec![
+                        ("id", Value::Number(r.id as f64)),
+                        ("timestamp", Value::string(&r.timestamp)),
+                        ("outcome", Value::string(&r.outcome)),
+                        ("ask", Value::string(&red_ask)),
+                        ("summary", Value::string(&red_sum)),
+                    ])
+                })
+                .collect();
+            let payload = Value::object(vec![
+                ("mode", Value::string(&self.clarify_mode)),
+                (
+                    "timeout_secs",
+                    Value::Number(self.clarify_timeout_secs as f64),
+                ),
+                (
+                    "inbox_pending",
+                    Value::Number(self.clarify_inbox.len() as f64),
+                ),
+                (
+                    "presets_saved",
+                    Value::Number(self.clarify_presets.len() as f64),
+                ),
+                ("history", Value::Array(hist_arr)),
+            ]);
+            fs::write(&target, payload.pretty().as_bytes())
+                .map_err(|e| Error::new("Error", format!("Clarification export failed: {e}")))?;
+            return Ok(ShellAction::Continue(format!(
+                "Exported {} clarification provenance record(s) -> {}\n",
+                self.clarify_history.len(),
+                target.display()
+            )));
+        }
+        if trimmed == "timeout" || trimmed.starts_with("timeout ") {
+            let arg = trimmed
+                .strip_prefix("timeout")
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            if arg.is_empty() || arg == "status" {
+                let label = if self.clarify_timeout_secs == 0 {
+                    "off (unlimited)".to_owned()
+                } else {
+                    format!("{}s", self.clarify_timeout_secs)
+                };
+                return Ok(ShellAction::Continue(format!(
+                    "Clarification timeout: {label} (use `/clarify timeout <SECS|off>`, e.g. 90).\n"
+                )));
+            }
+            if matches!(arg.as_str(), "off" | "0" | "none" | "unlimited") {
+                self.clarify_timeout_secs = 0;
+                self.save_ui_prefs();
+                return Ok(ShellAction::Continue(
+                    "Clarification timeout disabled (unlimited wait).\n".to_owned(),
+                ));
+            }
+            let secs = arg.parse::<u64>().map_err(|_| {
+                Error::type_error("Use /clarify timeout <SECS|off> (1-3600 seconds).")
+            })?;
+            if !(1..=3600).contains(&secs) {
+                return Err(Error::type_error(
+                    "Clarification timeout must be between 1 and 3600 seconds (or `off`).",
+                ));
+            }
+            self.clarify_timeout_secs = secs;
+            self.save_ui_prefs();
+            return Ok(ShellAction::Continue(format!(
+                "Clarification timeout set to {secs}s (preserves locked answers on expiry; persisted in .roster/ui-prefs.json).\n"
+            )));
+        }
+        if trimmed == "history" || trimmed.starts_with("history ") {
+            let arg = trimmed
+                .strip_prefix("history")
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            if arg == "clear" {
+                let n = self.clarify_history.len();
+                self.clarify_history.clear();
+                return Ok(ShellAction::Continue(format!(
+                    "Cleared {n} clarification history record(s).\n"
+                )));
+            }
+            if self.clarify_history.is_empty() {
+                return Ok(ShellAction::Continue(
+                    "No clarification decisions recorded in this session.\n".to_owned(),
+                ));
+            }
+            let mut out = format!(
+                "Clarification Audit Ledger ({} recorded):\n",
+                self.clarify_history.len()
+            );
+            for rec in &self.clarify_history {
+                let tag = format!("[{}]", rec.outcome);
+                out.push_str(&format!(
+                    "  #{:<2} {:<6} {:<15} {} -> {}\n",
+                    rec.id, rec.timestamp, tag, rec.ask_preview, rec.summary
+                ));
+            }
+            out.push_str("Export provenance: /clarify export [PATH]\n");
+            return Ok(ShellAction::Continue(out));
+        }
+        if trimmed == "mode" || trimmed.starts_with("mode ") {
+            let arg = trimmed
+                .strip_prefix("mode")
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            if arg.is_empty() || arg == "status" {
+                return Ok(ShellAction::Continue(format!(
+                    "Clarification mode: {} (options: smart | always | never)\n  - smart:  ask only when ambiguity is consequential (default)\n  - always: open interactive clarification wizard before running new asks\n  - never:  autopilot — apply recommended repo defaults and execute immediately\n",
+                    self.clarify_mode
+                )));
+            }
+            if matches!(arg.as_str(), "smart" | "always" | "never") {
+                self.clarify_mode = arg.clone();
+                self.save_ui_prefs();
+                return Ok(ShellAction::Continue(format!(
+                    "Clarification mode set to `{arg}` (persisted in .roster/ui-prefs.json).\n"
+                )));
+            }
+            return Err(Error::type_error(
+                "Use /clarify mode [smart|always|never|status].",
+            ));
+        }
+        if matches!(trimmed, "defaults" | "back" | "skip")
+            && let Some(clar) = self.pending_clarification.take()
+        {
+            match advance_clarification(&clar, trimmed) {
+                Ok(ClarificationStep::Cancelled) => {
+                    return Ok(ShellAction::Continue(
+                        "⊘ Clarification cancelled. Original ask was not executed.\n".to_owned(),
+                    ));
+                }
+                Ok(ClarificationStep::Advanced(next_clar)) => {
+                    let card = render_clarification_wizard(&next_clar, self.color);
+                    self.pending_clarification = Some(next_clar);
+                    return Ok(ShellAction::Continue(card));
+                }
+                Ok(ClarificationStep::Completed {
+                    summary,
+                    structured_ask,
+                }) => {
+                    let out = Box::pin(self.run_ask_text(&structured_ask)).await?;
+                    return Ok(ShellAction::Continue(format!(
+                        "✓ Clarified -> {summary} (resuming original ask)\n{out}"
+                    )));
+                }
+                Ok(_) => {
+                    self.pending_clarification = Some(clar);
+                    return Ok(ShellAction::Continue(String::new()));
+                }
+                Err(err) => {
+                    self.pending_clarification = Some(clar);
+                    return Err(err);
+                }
+            }
+        }
+        if trimmed.is_empty() || trimmed == "show" {
+            if let Some(ref clar) = self.pending_clarification {
+                return Ok(ShellAction::Continue(render_clarification_wizard(
+                    clar, self.color,
+                )));
+            }
+            let record = crate::ask::read_clarification(&opts)?;
+            let out = crate::ask::format_clarification_checkpoint(record.as_ref(), true)?;
+            return Ok(ShellAction::Continue(self.redact_text(&out)?));
+        }
+        if trimmed == "cancel" {
+            self.pending_clarification = None;
+            let cancelled = crate::ask::cancel_clarification(&opts)?;
+            return Ok(ShellAction::Continue(if cancelled {
+                "Clarification cancelled. No new execution or publication started.\n".to_owned()
+            } else {
+                "No pending clarification.\n".to_owned()
+            }));
+        }
+        let answer = if trimmed == "continue" {
+            None
+        } else {
+            Some(trimmed)
+        };
+        let resumed = crate::ask::resume_clarification(
+            answer,
+            &crate::ask::ClarificationOptions {
+                repo_root: &root,
+                env: Some(&self.environment),
+                api_key_env: api_key_env.as_deref(),
+                id: None,
+            },
+        )?;
+        let out = self.run_ask_text(&resumed.ask).await?;
+        let _ = crate::ask::cancel_clarification(&crate::ask::ClarificationOptions {
+            repo_root: &root,
+            env: Some(&self.environment),
+            api_key_env: api_key_env.as_deref(),
+            id: Some(&resumed.record.id),
+        });
+        Ok(ShellAction::Continue(out))
     }
 
     pub fn record_clarification_history(
@@ -20373,7 +21240,7 @@ impl ShellSession {
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("workspace");
-        let system = "You generate 1-2 crisp, non-overlapping clarifying questions for a software engineering CLI. Reply with STRICT JSON ONLY: {\"questions\":[{\"id\":\"q1\",\"question\":\"...\",\"multi_select\":false,\"options\":[{\"label\":\"...\",\"description\":\"...\"},{\"label\":\"...\",\"description\":\"...\"}]}]}. Put the recommended option first. Do NOT include an Other option (the CLI adds it automatically).";
+        let system = "You generate 1-2 crisp, non-overlapping clarifying questions for a software engineering CLI. Reply with STRICT JSON ONLY: {\"questions\":[{\"id\":\"q1\",\"question\":\"...\",\"rationale\":\"Why this matters\",\"multi_select\":false,\"options\":[{\"label\":\"...\",\"description\":\"...\",\"consequence\":\"One-line trade-off/impact\"},{\"label\":\"...\",\"description\":\"...\",\"consequence\":\"One-line trade-off/impact\"}]}]}. Put the recommended option first. Do NOT include an Other option (the CLI adds it automatically).";
         let user_msg = format!(
             "Repository: {repo_name}\nDetected top-level paths: {}\nUser ask: {ask}",
             all_entries.join(", ")
@@ -20962,6 +21829,43 @@ impl ShellSession {
             && !lower_clean.starts_with("list ")
             && !lower_clean.starts_with("open ")
             && !lower_clean.starts_with("read ");
+        let pre_already_clarified =
+            cleaned.contains("## Clarification") && cleaned.contains("## Allowed Files");
+        if self.clarify_mode == "always"
+            && !pre_already_clarified
+            && !cleaned.contains("## Allowed Files")
+        {
+            let api_key_env = self.api_key_env();
+            let cp = crate::ask::save_clarification(
+                &cleaned,
+                &crate::ask::ClarificationOptions {
+                    repo_root: &root,
+                    env: Some(&self.environment),
+                    api_key_env: api_key_env.as_deref(),
+                    id: None,
+                },
+            )
+            .ok();
+            let cp_id = cp
+                .as_ref()
+                .map_or_else(|| "ephemeral".to_owned(), |c| c.id.clone());
+            let mut wizard = build_clarification_wizard(&cleaned, &root, &cp_id);
+            if !skip_blind_guess
+                && self.has_configured_endpoint()
+                && let Some(dyn_qs) = self
+                    .generate_llm_clarification_questions(&cleaned, &root)
+                    .await
+                && !dyn_qs.is_empty()
+            {
+                wizard.questions = dyn_qs;
+            }
+            let card = render_clarification_wizard(&wizard, self.color);
+            self.pending_clarification = Some(wizard);
+            return Ok(format!(
+                "{card}  Checkpoint: {cp_id} · Mode: {} · /clarify defaults | /clarify cancel\n",
+                self.clarify_mode
+            ));
+        }
         if (ask_kind == "clarify" || !has_git) && !skip_blind_guess {
             let model_label = self.active_model_label();
             let next_turn = self.turn_count + 1;
@@ -28240,6 +29144,25 @@ fn subcommand_popup_items(cmd: &str, fleet_items: &[(String, String)]) -> Vec<Po
             make("--with", "Retry last failed Ask with extra steering hint"),
         ],
         "/clarify" => vec![
+            make(
+                "inbox",
+                "List deferred & background clarification questions",
+            ),
+            make(
+                "open",
+                "Restore deferred clarification #<ID> with locked answers",
+            ),
+            make("resume", "Resume the most recent deferred clarification"),
+            make("defer", "Park active clarification in durable inbox"),
+            make(
+                "preset",
+                "Manage reusable repo defaults: list | save <N> | apply <N> | drop <N>",
+            ),
+            make(
+                "export",
+                "Export redacted clarification audit provenance JSON",
+            ),
+            make("drop", "Dismiss deferred clarification #<ID> from inbox"),
             make("show", "Display active interactive clarification card"),
             make(
                 "defaults",
@@ -30831,6 +31754,9 @@ pub async fn start_repl(
                 if open_incidents > 0 {
                     parts.push(format!("⚠ {open_incidents} inc"));
                 }
+                if !session.clarify_inbox.is_empty() {
+                    parts.push(format!("? {} inbox", session.clarify_inbox.len()));
+                }
                 if let Some(q_pill) =
                     format_queue_preview_pill(&session.ask_queue, session.queue_paused)
                 {
@@ -30936,6 +31862,33 @@ pub async fn start_repl(
             } else {
                 Vec::new()
             };
+            if !init_popup.is_empty() {
+                let pop_h = init_popup.len().min(8) + 2;
+                let scroll_bot = rows.saturating_sub(4).max(1);
+                let safe_row = scroll_bot.saturating_sub(pop_h);
+                let cur_row = {
+                    let h = winapi_util::HandleRef::stdout();
+                    winapi_util::console::screen_buffer_info(&h)
+                        .ok()
+                        .map(|info| {
+                            (i32::from(info.cursor_position().1)
+                                - i32::from(info.window_rect().top)
+                                + 1)
+                            .max(1) as usize
+                        })
+                        .unwrap_or(scroll_bot)
+                };
+                if cur_row > safe_row {
+                    let push = cur_row.saturating_sub(safe_row);
+                    let mut seq = format!("\x1b[1;{scroll_bot}r\x1b[{scroll_bot};1H");
+                    for _ in 0..push {
+                        seq.push_str("\r\n");
+                    }
+                    let _ = stdout
+                        .write_all(seq.as_bytes())
+                        .and_then(|()| stdout.flush());
+                }
+            }
             let (dock_seq, mut prev_popup_rows) = render_bottom_dock_with_accent(
                 cols,
                 rows,
@@ -35202,6 +36155,132 @@ mod tests {
         );
         assert!(reloaded.fleet_auto_failover);
         assert_eq!(reloaded.fleet_slot_overrides.get("spark"), Some(&4));
+
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn wave46_best_in_world_clarification_features() -> Result<(), Error> {
+        let root = std::env::temp_dir().join(format!("roster-w46-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("src")).map_err(|e| Error::new("Error", e.to_string()))?;
+        fs::create_dir_all(root.join("docs")).map_err(|e| Error::new("Error", e.to_string()))?;
+        fs::write(root.join("AGENTS.md"), "# Rules\n")
+            .map_err(|e| Error::new("Error", e.to_string()))?;
+        let env = Value::object(vec![("HOME", Value::string(&root.display().to_string()))]);
+        let mut session = ShellSession::new(&root, &root, &env, false)?;
+        session.color = false;
+
+        let ask = "Init the git repo and migrate the backend API services to Rust";
+        let wiz = build_clarification_wizard(ask, &root, "cp-w46");
+        let card = render_clarification_wizard(&wiz, false);
+        assert!(card.contains("Impact:"));
+        assert!(card.contains("why (w)"));
+        assert!(card.contains("preview (v)"));
+        assert!(card.contains("investigate (i)"));
+        assert!(card.contains("defer"));
+
+        let w_on = match advance_clarification(&wiz, "why")? {
+            ClarificationStep::Advanced(n) => n,
+            _ => return Err(Error::new("Error", "expected why toggle")),
+        };
+        assert!(w_on.show_why);
+        let why_card = render_clarification_wizard(&w_on, false);
+        assert!(why_card.contains("Why Roster is asking:"));
+
+        let v_on = match advance_clarification(&w_on, "preview")? {
+            ClarificationStep::Advanced(n) => n,
+            _ => return Err(Error::new("Error", "expected preview toggle")),
+        };
+        assert!(v_on.show_preview);
+        let prev_card = render_clarification_wizard(&v_on, false);
+        assert!(prev_card.contains("Option #1 Impact & Scope Preview:"));
+
+        session.pending_clarification = Some(v_on);
+        let inv = session.dispatch_line("investigate").await?;
+        assert!(
+            matches!(inv, ShellAction::Continue(ref s) if s.contains("Read-Only Repo Investigation") && s.contains("AGENTS.md") && s.contains("Clarification Needed (1/3"))
+        );
+        assert!(session.pending_clarification.is_some());
+
+        let show_ok = session.dispatch_line("/clarify show").await?;
+        assert!(
+            matches!(show_ok, ShellAction::Continue(ref s) if s.contains("Clarification Needed"))
+        );
+        assert!(session.pending_clarification.is_some());
+
+        let dec = session.dispatch_line("decide").await?;
+        assert!(matches!(dec, ShellAction::Continue(ref s) if s.contains("(2/3")));
+        assert_eq!(
+            session
+                .pending_clarification
+                .as_ref()
+                .and_then(|c| c.answers.first())
+                .map(|a| a.status),
+            Some("agent_decided")
+        );
+
+        let def_out = session.dispatch_line("defer").await?;
+        assert!(matches!(def_out, ShellAction::Continue(ref s) if s.contains("durable inbox #1")));
+        assert!(session.pending_clarification.is_none());
+        assert_eq!(session.clarify_inbox.len(), 1);
+
+        let inb = session.dispatch_line("/clarify inbox").await?;
+        assert!(
+            matches!(inb, ShellAction::Continue(ref s) if s.contains("1/3 answered") && s.contains("Durable Clarification Question Inbox"))
+        );
+
+        let reloaded = ShellSession::new(&root, &root, &env, false)?;
+        assert_eq!(reloaded.clarify_inbox.len(), 1);
+        assert_eq!(reloaded.clarify_inbox[0].clarification.answers.len(), 1);
+        assert_eq!(
+            reloaded.clarify_inbox[0].clarification.answers[0].status,
+            "agent_decided"
+        );
+
+        let opened = session.dispatch_line("/clarify open 1").await?;
+        assert!(
+            matches!(opened, ShellAction::Continue(ref s) if s.contains("Resumed deferred clarification #1") && s.contains("(2/3"))
+        );
+
+        let _ = session.dispatch_line("skip").await?;
+        let rev = session.dispatch_line("1,2").await?;
+        assert!(
+            matches!(rev, ShellAction::Continue(ref s) if s.contains("Clarification Summary") && s.contains("assumed/skipped") && s.contains("[agent_decided]") && s.contains("[skipped]"))
+        );
+
+        let saved = session.dispatch_line("save rust-migration").await?;
+        assert!(
+            matches!(saved, ShellAction::Continue(ref s) if s.contains("Saved repo clarification preset `rust-migration`"))
+        );
+        let p_list = session.dispatch_line("/clarify preset list").await?;
+        assert!(matches!(p_list, ShellAction::Continue(ref s) if s.contains("rust-migration")));
+
+        let disc = session.dispatch_line("/clarify defer").await?;
+        assert!(
+            matches!(disc, ShellAction::Continue(ref s) if s.contains("Deferred active clarification"))
+        );
+
+        let mut fresh_wiz = build_clarification_wizard(ask, &root, "cp-fresh");
+        fresh_wiz.current_index = 0;
+        session.pending_clarification = Some(fresh_wiz);
+        let applied = session
+            .dispatch_line("/clarify preset apply rust-migration")
+            .await?;
+        assert!(
+            matches!(applied, ShellAction::Continue(ref s) if s.contains("Suggested from repo preset `rust-migration`") && s.contains("Clarification Summary"))
+        );
+
+        let exp = session
+            .dispatch_line("/clarify export clarify-audit.json")
+            .await?;
+        assert!(matches!(exp, ShellAction::Continue(ref s) if s.contains("Exported")));
+        assert!(root.join("clarify-audit.json").exists());
+
+        let reloaded_presets = ShellSession::new(&root, &root, &env, false)?;
+        assert_eq!(reloaded_presets.clarify_presets.len(), 1);
+        assert_eq!(reloaded_presets.clarify_presets[0].name, "rust-migration");
 
         let _ = fs::remove_dir_all(&root);
         Ok(())
