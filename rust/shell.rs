@@ -35750,7 +35750,7 @@ mod tests {
         let Some(items) = domain::items(&tools_arr) else {
             return Err(Error::new("TestError", "expected tools array"));
         };
-        assert_eq!(items.len(), 12);
+        assert_eq!(items.len(), 14);
 
         let resolved_riddle = resolve_agent_path(
             "Riddle/Directory.Build.props",
