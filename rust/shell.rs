@@ -20829,48 +20829,190 @@ impl ShellSession {
                             .arg(script)
                             .output()
                     }
-                    "git_commit_push" | "commit_push" => {
+                    "git_commit" | "commit" => {
                         if !target_dir.join("rust").join("shell.rs").is_file() {
-                            let _ = bootstrap_greenfield_repo(&target_dir);
-                            let _ = StdCommand::new("git")
-                                .args(["-C", &target_dir.display().to_string(), "add", "-A"])
-                                .output();
+                            let target_s = target_dir.display().to_string();
+                            let _ = ensure_repo_git_exclude(&target_dir);
                             let _ = StdCommand::new("git")
                                 .args([
+                                    "-c",
+                                    "safe.directory=*",
+                                    "-c",
+                                    "core.filemode=false",
                                     "-C",
-                                    &target_dir.display().to_string(),
+                                    &target_s,
+                                    "add",
+                                    "-A",
+                                ])
+                                .output();
+                            let msg_raw = str_arg("name");
+                            let commit_msg = if msg_raw.trim().is_empty() {
+                                "chore: local checkpoint commit via roster"
+                            } else {
+                                msg_raw.trim()
+                            };
+                            let first = StdCommand::new("git")
+                                .args([
+                                    "-c",
+                                    "safe.directory=*",
+                                    "-c",
+                                    "core.filemode=false",
+                                    "-C",
+                                    &target_s,
                                     "commit",
                                     "-m",
-                                    "feat: deliver verified project artifacts and test suite",
+                                    commit_msg,
                                 ])
                                 .output();
-                            let push_out = StdCommand::new("git")
-                                .args([
-                                    "-C",
-                                    &target_dir.display().to_string(),
-                                    "push",
-                                    "-u",
-                                    "origin",
-                                    "HEAD",
-                                ])
-                                .output();
-                            match push_out {
-                                Ok(ref o) if o.status.success() => push_out,
+                            match first {
+                                Ok(ref o) if o.status.success() => first,
                                 _ => StdCommand::new("git")
                                     .args([
+                                        "-c",
+                                        "safe.directory=*",
+                                        "-c",
+                                        "core.filemode=false",
+                                        "-c",
+                                        "user.name=Roster Local",
+                                        "-c",
+                                        "user.email=roster@local",
                                         "-C",
-                                        &target_dir.display().to_string(),
-                                        "push",
-                                        "--force",
-                                        "-u",
-                                        "origin",
-                                        "HEAD",
+                                        &target_s,
+                                        "commit",
+                                        "-m",
+                                        commit_msg,
                                     ])
                                     .output(),
                             }
                         } else {
                             StdCommand::new("git")
-                                .args(["-C", &target_dir.display().to_string(), "status", "-sb"])
+                                .args([
+                                    "--no-optional-locks",
+                                    "-c",
+                                    "safe.directory=*",
+                                    "-c",
+                                    "core.filemode=false",
+                                    "-C",
+                                    &target_dir.display().to_string(),
+                                    "status",
+                                    "-sb",
+                                ])
+                                .output()
+                        }
+                    }
+                    "git_commit_push" | "commit_push" => {
+                        if !target_dir.join("rust").join("shell.rs").is_file() {
+                            let target_s = target_dir.display().to_string();
+                            let _ = bootstrap_greenfield_repo(&target_dir);
+                            let _ = StdCommand::new("git")
+                                .args([
+                                    "-c",
+                                    "safe.directory=*",
+                                    "-c",
+                                    "core.filemode=false",
+                                    "-C",
+                                    &target_s,
+                                    "add",
+                                    "-A",
+                                ])
+                                .output();
+                            let commit_out = StdCommand::new("git")
+                                .args([
+                                    "-c",
+                                    "safe.directory=*",
+                                    "-c",
+                                    "core.filemode=false",
+                                    "-C",
+                                    &target_s,
+                                    "commit",
+                                    "-m",
+                                    "feat: deliver verified project artifacts and test suite",
+                                ])
+                                .output();
+                            let commit_out = match commit_out {
+                                Ok(ref o) if o.status.success() => commit_out,
+                                _ => StdCommand::new("git")
+                                    .args([
+                                        "-c",
+                                        "safe.directory=*",
+                                        "-c",
+                                        "core.filemode=false",
+                                        "-c",
+                                        "user.name=Roster Local",
+                                        "-c",
+                                        "user.email=roster@local",
+                                        "-C",
+                                        &target_s,
+                                        "commit",
+                                        "-m",
+                                        "feat: deliver verified project artifacts and test suite",
+                                    ])
+                                    .output(),
+                            };
+                            let has_origin = StdCommand::new("git")
+                                .args([
+                                    "--no-optional-locks",
+                                    "-c",
+                                    "safe.directory=*",
+                                    "-c",
+                                    "core.filemode=false",
+                                    "-C",
+                                    &target_s,
+                                    "remote",
+                                    "get-url",
+                                    "origin",
+                                ])
+                                .output()
+                                .is_ok_and(|o| o.status.success());
+                            if !has_origin {
+                                commit_out
+                            } else {
+                                let push_out = StdCommand::new("git")
+                                    .args([
+                                        "-c",
+                                        "safe.directory=*",
+                                        "-c",
+                                        "core.filemode=false",
+                                        "-C",
+                                        &target_s,
+                                        "push",
+                                        "-u",
+                                        "origin",
+                                        "HEAD",
+                                    ])
+                                    .output();
+                                match push_out {
+                                    Ok(ref o) if o.status.success() => push_out,
+                                    _ => StdCommand::new("git")
+                                        .args([
+                                            "-c",
+                                            "safe.directory=*",
+                                            "-c",
+                                            "core.filemode=false",
+                                            "-C",
+                                            &target_s,
+                                            "push",
+                                            "--force",
+                                            "-u",
+                                            "origin",
+                                            "HEAD",
+                                        ])
+                                        .output(),
+                                }
+                            }
+                        } else {
+                            StdCommand::new("git")
+                                .args([
+                                    "--no-optional-locks",
+                                    "-c",
+                                    "safe.directory=*",
+                                    "-c",
+                                    "core.filemode=false",
+                                    "-C",
+                                    &target_dir.display().to_string(),
+                                    "status",
+                                    "-sb",
+                                ])
                                 .output()
                         }
                     }
@@ -23532,10 +23674,16 @@ pub fn bootstrap_greenfield_repo(repo_root: &Path) -> Result<bool, Error> {
             .map_err(|e| Error::new("Error", format!("{}: {e}", agents_path.display())))?;
         changed = true;
     }
+    let root_s = repo_root.display().to_string();
     let has_head = StdCommand::new("git")
         .args([
+            "--no-optional-locks",
+            "-c",
+            "safe.directory=*",
+            "-c",
+            "core.filemode=false",
             "-C",
-            &repo_root.display().to_string(),
+            &root_s,
             "rev-parse",
             "--verify",
             "HEAD",
@@ -23544,8 +23692,13 @@ pub fn bootstrap_greenfield_repo(repo_root: &Path) -> Result<bool, Error> {
         .is_ok_and(|o| o.status.success());
     let is_dirty = StdCommand::new("git")
         .args([
+            "--no-optional-locks",
+            "-c",
+            "safe.directory=*",
+            "-c",
+            "core.filemode=false",
             "-C",
-            &repo_root.display().to_string(),
+            &root_s,
             "status",
             "--porcelain",
         ])
@@ -23553,27 +23706,81 @@ pub fn bootstrap_greenfield_repo(repo_root: &Path) -> Result<bool, Error> {
         .is_ok_and(|o| !o.stdout.is_empty());
     if !has_head || changed || is_dirty {
         let _ = StdCommand::new("git")
-            .args(["-C", &repo_root.display().to_string(), "add", "-A"])
-            .output();
-        let _ = StdCommand::new("git")
             .args([
+                "-c",
+                "safe.directory=*",
+                "-c",
+                "core.filemode=false",
                 "-C",
-                &repo_root.display().to_string(),
+                &root_s,
+                "add",
+                "-A",
+            ])
+            .output();
+        let committed = StdCommand::new("git")
+            .args([
+                "-c",
+                "safe.directory=*",
+                "-c",
+                "core.filemode=false",
+                "-C",
+                &root_s,
                 "commit",
                 "-m",
                 "chore: bootstrap repository for roster delivery",
             ])
-            .output();
-        let _ = StdCommand::new("git")
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !committed {
+            let _ = StdCommand::new("git")
+                .args([
+                    "-c",
+                    "safe.directory=*",
+                    "-c",
+                    "core.filemode=false",
+                    "-c",
+                    "user.name=Roster Local",
+                    "-c",
+                    "user.email=roster@local",
+                    "-C",
+                    &root_s,
+                    "commit",
+                    "-m",
+                    "chore: bootstrap repository for roster delivery",
+                ])
+                .output();
+        }
+        let has_origin = StdCommand::new("git")
             .args([
+                "--no-optional-locks",
+                "-c",
+                "safe.directory=*",
+                "-c",
+                "core.filemode=false",
                 "-C",
-                &repo_root.display().to_string(),
-                "push",
-                "-u",
+                &root_s,
+                "remote",
+                "get-url",
                 "origin",
-                "HEAD",
             ])
-            .output();
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if has_origin {
+            let _ = StdCommand::new("git")
+                .args([
+                    "-c",
+                    "safe.directory=*",
+                    "-c",
+                    "core.filemode=false",
+                    "-C",
+                    &root_s,
+                    "push",
+                    "-u",
+                    "origin",
+                    "HEAD",
+                ])
+                .output();
+        }
     }
     Ok(changed || !has_head || is_dirty)
 }
@@ -27895,7 +28102,7 @@ You have direct access to native workspace, file-delivery, verification, and Git
 - `edit_file`: surgically replace an exact unique `old_str` with `new_str` in an existing non-protected file.\n\
 - `search_text`: search across files in a repository or directory for a pattern.\n\
 - `git_inspect`: run read-only Git inspections (`status`, `log`, `branches`, `worktrees`, `ls_files`, `deep_audit`) on any repository.\n\
-- `run_check`: run `node_build` (`node src/cli.mjs` or `node build.mjs`), `node_test` (`node --test`), `git_status`, `git_init` (local-only `git init -b main` + initial commit, no remote), `git_worktree_add` (local-only `.worktrees/<name>` + branch), or `git_commit_push` in a repository and inspect exit code and output.\n\
+- `run_check`: run `node_build` (`node src/cli.mjs` or `node build.mjs`), `node_test` (`node --test`), `git_status`, `git_init` (local-only `git init -b main` + initial commit, no remote), `git_commit` (local-only `git add -A && git commit`, no remote push), `git_worktree_add` (local-only `.worktrees/<name>` + branch), or `git_commit_push` in a repository and inspect exit code and output.\n\
 - `manage_project_board`: inspect a GitHub Project v2 Kanban board (`list`), batch-create issue cards (`plan_board` with `cards`), create a single GitHub issue card on the board (`create_card`), move a card between `Todo`/`Ready`, `In Progress`, and `Done` (`move_card`, which also closes the GitHub issue when moving to `Done`), or run all pending board cards through 3-seat delivery (`run_board`).\n\
 - `write_report`: write a Markdown report or file to disk when the user asks to generate, save, or place a report/file.\n\
 - `run_roster_command`: run an internal Roster slash command (`/board [N]`, `/fleet list`, `/fleet use <id>`, `/route status`, `/compact`, `/doctor`, `/doctor openshell`, `/status`, `/usage`, `/issues`, `/stats`, `/update --check`).\n\
@@ -28278,18 +28485,20 @@ pub fn nlp_agent_tool_definitions() -> Value {
         ),
         make_tool(
             "run_check",
-            "Run node_build, node_test, git_status, git_init (local-only), git_worktree_add (local-only), or git_commit_push in a repository and return exit code and output.",
+            "Run node_build, node_test, git_status, git_init (local-only), git_commit (local-only), git_worktree_add (local-only), or git_commit_push in a repository and return exit code and output.",
             vec![
                 ("repo", str_prop("Repository path or '.'")),
                 (
                     "command",
                     str_prop(
-                        "One of: 'node_build', 'node_test', 'git_status', 'git_init', 'git_worktree_add', 'git_commit_push'",
+                        "One of: 'node_build', 'node_test', 'git_status', 'git_init', 'git_commit', 'git_worktree_add', 'git_commit_push'",
                     ),
                 ),
                 (
                     "name",
-                    str_prop("Optional worktree/branch slug for git_worktree_add"),
+                    str_prop(
+                        "Optional worktree/branch slug for git_worktree_add or commit message for git_commit",
+                    ),
                 ),
             ],
             &["command"],
