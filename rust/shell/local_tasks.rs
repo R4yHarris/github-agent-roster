@@ -305,6 +305,12 @@ fn natural_copy(cwd: &Path, text: &str) -> Result<Option<(Operation, PathBuf)>, 
         return Ok(None);
     };
     let source_tokens = &tokens[action_index + 1..to];
+    let explicit_kind = source_tokens.iter().any(|word| {
+        matches!(
+            word.to_ascii_lowercase().as_str(),
+            "repository" | "repo" | "directory" | "folder" | "file"
+        )
+    });
     let source_tokens = source_tokens
         .iter()
         .map(String::as_str)
@@ -335,6 +341,9 @@ fn natural_copy(cwd: &Path, text: &str) -> Result<Option<(Operation, PathBuf)>, 
             .map_or_else(|| source_tokens.join(" "), |word| (*word).to_owned())
     };
     if source.is_empty() {
+        return Ok(None);
+    }
+    if !explicit_kind && !path_like(&source) && !local_path(cwd, &source)?.exists() {
         return Ok(None);
     }
     let destination_tokens = &tokens[to + 1..];
@@ -1845,6 +1854,7 @@ mod tests {
         assert!(Request::parse(&root, "/sudo git push").is_err());
         assert!(Request::parse(&root, "/sudo whoami")?.is_some());
         assert!(Request::parse(&root, "How does git init work?")?.is_none());
+        assert!(Request::parse(&root, "copy this to clipboard")?.is_none());
         fs::remove_dir_all(root)?;
         Ok(())
     }
