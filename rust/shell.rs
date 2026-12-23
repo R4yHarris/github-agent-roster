@@ -26313,7 +26313,10 @@ impl crate::llm::control::Observer for ShellLiveObserver<'_> {
             }
             "http" => {
                 if clean_display(event.get("phase"), "") == "start" {
-                    let seat = clean_display(event.get("seat"), "planner");
+                    let seat = clean_display(
+                        event.get("seat").or_else(|| self.display.get("seat")),
+                        "planner",
+                    );
                     self.stream_chunks = 0;
                     self.set_activity(&format!("{seat} · thinking"));
                     let tag = match seat.as_str() {
