@@ -4,7 +4,7 @@ use crate::shell::dispatch::ParsedLine;
 use crate::shell::permissions::settle_permission;
 use crate::shell::session::Verbosity;
 use crate::shell::terminal::{
-    LiveRunInputGuard, permission_menu, read_interactive_line, terminal_columns,
+    LiveRunInputGuard, ScreenGuard, permission_menu, read_interactive_line, terminal_columns,
 };
 use crate::shell::{
     ShellAction, ShellSession, clean_display, format_banner, format_operator_badges, local_copy,
@@ -75,8 +75,17 @@ async fn dispatch_work(
 }
 
 pub fn is_local_copy_prompt(text: &str) -> Result<bool, Error> {
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("git init") || lower.contains("init the git") || lower.contains("worktree") {
+        return Ok(false);
+    }
     let cwd = std::env::current_dir().map_err(|e| Error::new("Error", e.to_string()))?;
     Ok(local_copy::Request::parse(&cwd, text.trim())?.is_some())
+}
+
+pub fn is_local_workspace_prompt(text: &str) -> Result<bool, Error> {
+    let cwd = std::env::current_dir().map_err(|e| Error::new("Error", e.to_string()))?;
+    Ok(crate::shell::local_tasks::Request::parse(&cwd, text.trim())?.is_some())
 }
 
 pub async fn run_prompt(
@@ -139,6 +148,14 @@ pub async fn start_repl_with_prompt(
     let branch = clean_display(session.display.get("branch"), "-");
     let facts = banner_for_branch(cwd, installation, environment, &session.config, &branch);
     let banner = format_banner(&facts, color);
+    let alternate = crate::config::environment_value(environment, "ROSTER_ALT_SCREEN")?
+        .and_then(|value| value.to_utf8().ok())
+        .is_some_and(|value| value == "1");
+    let repo = cwd
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("workspace");
+    let _screen = ScreenGuard::enter(&format!("Roster · {repo}"), alternate)?;
     let mut stdout = std::io::stdout();
     stdout
         .write_all(banner.as_bytes())

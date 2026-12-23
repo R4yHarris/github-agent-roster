@@ -120,6 +120,41 @@ pub fn nlp_agent_tool_definitions() -> Value {
             &["command"],
         ),
         make_tool(
+            "workspace_action",
+            "Permissioned native local Git and filesystem actions. Copy/move directories and files, initialize Git, create worktrees/branches, and perform file CRUD; never publishes or bypasses protected paths. Use elevated only on explicit operator request.",
+            vec![
+                (
+                    "operation",
+                    str_prop(
+                        "git_init, git_status, git_worktree_add, read, create, write, edit, delete, mkdir, copy or move",
+                    ),
+                ),
+                (
+                    "source",
+                    str_prop(
+                        "Repository, directory or file path; defaults to cwd for Git operations",
+                    ),
+                ),
+                (
+                    "destination",
+                    str_prop("Destination for copy/move, or worktree name for git_worktree_add"),
+                ),
+                ("branch", str_prop("Optional Git worktree branch")),
+                ("content", str_prop("UTF-8 file content for create/write")),
+                ("old", str_prop("Unique old text for edit")),
+                ("new", str_prop("Replacement text for edit")),
+                (
+                    "recursive",
+                    Value::object(vec![("type", Value::string("boolean"))]),
+                ),
+                (
+                    "elevated",
+                    Value::object(vec![("type", Value::string("boolean"))]),
+                ),
+            ],
+            &["operation"],
+        ),
+        make_tool(
             "manage_project_board",
             "Inspect a GitHub Project or request approval for a board change.",
             vec![

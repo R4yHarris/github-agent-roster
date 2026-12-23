@@ -2,6 +2,7 @@ mod busy;
 mod consent;
 mod editor;
 mod raw;
+mod screen;
 
 use crate::Error;
 use crate::shell::ShellHistory;
@@ -16,16 +17,60 @@ pub(super) use busy::route_busy;
 pub(super) use consent::permission_menu;
 #[cfg(test)]
 pub(super) use editor::format_multiline_editor_repaint;
+pub(super) use screen::ScreenGuard;
 
 pub use busy::route_live_run_line;
 pub use editor::{EditorStep, LineEditor};
 
 pub(super) fn terminal_columns() -> usize {
+    terminal_dimensions().0
+}
+
+fn terminal_dimensions() -> (usize, usize) {
+    #[cfg(windows)]
+    {
+        let handle = winapi_util::HandleRef::stdout();
+        if let Ok(info) = winapi_util::console::screen_buffer_info(&handle) {
+            let rect = info.window_rect();
+            let columns = (i32::from(rect.right) - i32::from(rect.left) + 1).max(20) as usize;
+            let rows = (i32::from(rect.bottom) - i32::from(rect.top) + 1).max(10) as usize;
+            return (columns, rows);
+        }
+    }
+    #[cfg(unix)]
+    {
+        if let Ok(tty) = std::fs::File::open("/dev/tty")
+            && let Ok(output) = std::process::Command::new("stty")
+                .arg("size")
+                .stdin(tty)
+                .output()
+            && output.status.success()
+            && let Ok(text) = String::from_utf8(output.stdout)
+        {
+            let mut values = text.split_whitespace();
+            if let (Some(rows), Some(cols)) = (values.next(), values.next())
+                && let (Ok(rows), Ok(cols)) = (rows.parse::<usize>(), cols.parse::<usize>())
+                && rows >= 10
+                && cols >= 20
+            {
+                return (cols, rows);
+            }
+        }
+    }
     std::env::var("COLUMNS")
         .ok()
         .and_then(|s| s.parse::<usize>().ok())
         .filter(|&c| c >= 20)
-        .unwrap_or(80)
+        .map(|cols| {
+            (
+                cols,
+                std::env::var("LINES")
+                    .ok()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(24),
+            )
+        })
+        .unwrap_or((80, 24))
 }
 
 pub(super) fn read_interactive_line(
@@ -45,7 +90,8 @@ pub(super) fn read_interactive_line(
             } else {
                 LineEditor::with_history(history.snapshot(), false)
             }
-            .with_cwd(cwd);
+            .with_cwd(cwd)
+            .with_layout(cols, terminal_dimensions().1, prompt_str);
             if let Some(dir) = pastes_dir {
                 editor = editor.with_pastes_dir(dir);
             }
@@ -58,6 +104,8 @@ pub(super) fn read_interactive_line(
                     let _ = stdout.flush();
                     return Ok(None);
                 }
+                let (current_cols, current_rows) = terminal_dimensions();
+                editor = editor.with_layout(current_cols, current_rows, prompt_str);
                 let pressed_tab = chunk == b"\t";
                 match editor.feed_bytes(&mut pending, &chunk) {
                     EditorStep::Continue { changed } => {
@@ -67,7 +115,7 @@ pub(super) fn read_interactive_line(
                                 prompt_str,
                                 &editor,
                                 &mut prev_cursor_row,
-                                cols,
+                                current_cols,
                             )?;
                         } else if pressed_tab {
                             let candidates = editor.tab_candidates();
@@ -83,7 +131,7 @@ pub(super) fn read_interactive_line(
                                     prompt_str,
                                     &editor,
                                     &mut prev_cursor_row,
-                                    cols,
+                                    current_cols,
                                 )?;
                             }
                         }
@@ -94,7 +142,7 @@ pub(super) fn read_interactive_line(
                             prompt_str,
                             &editor,
                             &mut prev_cursor_row,
-                            cols,
+                            current_cols,
                         )?;
                     }
                     EditorStep::ClearScreen => {
@@ -108,7 +156,7 @@ pub(super) fn read_interactive_line(
                             prompt_str,
                             &editor,
                             &mut prev_cursor_row,
-                            cols,
+                            current_cols,
                         )?;
                     }
                     EditorStep::Submit(line) => {
@@ -119,7 +167,7 @@ pub(super) fn read_interactive_line(
                                 prompt_str,
                                 &editor,
                                 &mut prev_cursor_row,
-                                cols,
+                                current_cols,
                             );
                         }
                         stdout

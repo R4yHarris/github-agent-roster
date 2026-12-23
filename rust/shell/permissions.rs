@@ -3,7 +3,7 @@ use crate::shell::session::Verbosity;
 use crate::shell::terminal::{LiveRunInputGuard, permission_menu};
 use crate::shell::{
     ConversationTurn, ShellSession, delete_or_close_github_project_board,
-    is_protected_agent_edit_path, local_copy,
+    is_protected_agent_edit_path, local_copy, local_tasks,
 };
 use crate::state::secure;
 use crate::{Error, domain, paths};
@@ -14,6 +14,7 @@ use std::process::Command as StdCommand;
 #[derive(Debug, Clone)]
 pub(super) enum PendingPermission {
     Copy(local_copy::Request),
+    Workspace(local_tasks::Request),
     Shell(String),
     DeleteProject { owner: String, number: u64 },
 }
@@ -49,6 +50,7 @@ impl ShellSession {
         }
         let description = match &action {
             PendingPermission::Copy(request) => request.description(),
+            PendingPermission::Workspace(request) => request.description(),
             PendingPermission::Shell(command) => {
                 format!("Run shell command in {}\n  !{command}", self.cwd.display())
             }
@@ -101,6 +103,29 @@ impl ShellSession {
                 };
                 result
                     .map_err(|e| Error::new("CopyError", format!("Local copy interrupted: {e}")))?
+            }
+            PendingPermission::Workspace(request) => {
+                let source = crate::cancel::CancellationSource::default();
+                let token = source.token();
+                let mut worker = tokio::task::spawn_blocking(move || request.execute(&token));
+                let result = tokio::select! {
+                    result = &mut worker => result,
+                    signal = tokio::signal::ctrl_c() => {
+                        if let Err(e) = signal {
+                            eprintln!("Cannot listen for Ctrl+C: {e}");
+                        }
+                        let cancelled = source.cancel(crate::cancel::Reason::Cancelled);
+                        let result = worker.await;
+                        cancelled?;
+                        result
+                    }
+                };
+                result.map_err(|e| {
+                    Error::new(
+                        "WorkspaceError",
+                        format!("Local workspace action interrupted: {e}"),
+                    )
+                })?
             }
             PendingPermission::Shell(command) => self.execute_bang_shell_command(&command),
             PendingPermission::DeleteProject { owner, number } => {
@@ -220,7 +245,7 @@ impl ShellSession {
         let trimmed = raw_args.trim().to_lowercase();
         match trimmed.as_str() {
             "" | "status" => Ok(format!(
-                "Permission gate mode: {}\nApprove once or deny: /copyrepo, !shell commands, external files, model checks and board changes, and project deletion. No timeout, automatic approvals or OS elevation.\n",
+                "Permission gate mode: {}\nApprove once or deny: /copyrepo, /fs, /git mutations, !shell commands, external files, model checks and board changes, and project deletion. No timeout or automatic approvals. /sudo and --elevated request native UAC or sudo separately.\n",
                 self.permission_mode
             )),
             "prompt" | "ask" | "interactive" => {

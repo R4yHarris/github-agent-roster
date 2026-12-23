@@ -31,6 +31,38 @@ fn message_text(message: &Value) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+fn refuses_native_action(ask: &str, response: &str) -> bool {
+    let ask = ask.to_ascii_lowercase();
+    let response = response.to_ascii_lowercase();
+    let action = [
+        "copy",
+        "move",
+        "git init",
+        "worktree",
+        "mkdir",
+        "create file",
+        "edit file",
+        "delete file",
+    ]
+    .iter()
+    .any(|needle| ask.contains(needle));
+    action
+        && [
+            "read-only workspace orchestrator",
+            "i can't copy",
+            "i cannot copy",
+            "i can't run",
+            "i cannot run",
+            "i can't edit",
+            "i cannot edit",
+            "belongs to a coding seat",
+            "needs a coding seat",
+            "that needs a seat",
+        ]
+        .iter()
+        .any(|needle| response.contains(needle))
+}
+
 impl ShellSession {
     fn update_agent_usage(
         &mut self,
@@ -222,6 +254,14 @@ impl ShellSession {
                 ]));
                 continue;
             }
+            if let Some(ref content) = content_opt
+                && refuses_native_action(user_text, content)
+            {
+                return Err(Error::new(
+                    "Incomplete",
+                    "The model declined a native workspace action that Roster supports. Use /fs or /git, or ask again with an explicit local path; no action was reported complete.",
+                ));
+            }
             final_text = content_opt;
             break;
         }
@@ -393,6 +433,72 @@ async fn tool_batch_preserves_call_ids_and_rejects_repetition_writes_and_invalid
             .is_err()
     );
     assert_eq!(messages.len(), message_count);
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[cfg(test)]
+#[tokio::test(flavor = "current_thread")]
+async fn workspace_tool_requests_native_permission_instead_of_claiming_read_only()
+-> Result<(), Box<dyn std::error::Error>> {
+    use super::input::{Report, TurnInput};
+    use crate::state::files;
+
+    let root = std::env::temp_dir().join(format!("roster-workspace-tool-{}", files::nonce()?));
+    files::create_private_directories(&root)?;
+    let mut session = ShellSession::new(&root, &root, &Value::object(Vec::new()), false)?;
+    let input = TurnInput {
+        user_text: "Initialize the Git repository and create a worktree",
+        prompt: "Initialize Git".to_owned(),
+        repos: Vec::new(),
+        matched_repos: Vec::new(),
+        evidence: String::new(),
+        deliverables: Vec::new(),
+        report: Report::None,
+    };
+    let mut request = Value::object(vec![("messages", Value::Array(Vec::new()))]);
+    let mut activity = ToolActivity::default();
+    let call = Value::object(vec![
+        ("id", Value::string("workspace")),
+        (
+            "function",
+            Value::object(vec![
+                ("name", Value::string("workspace_action")),
+                (
+                    "arguments",
+                    Value::string(r#"{"operation":"git_init","source":"."}"#),
+                ),
+            ]),
+        ),
+    ]);
+    session
+        .run_agent_tools(
+            &input,
+            &mut activity,
+            request_messages(&mut request)?,
+            &Value::Null,
+            &[call],
+            0,
+        )
+        .await?;
+    assert!(session.pending_permission.is_some());
+    assert!(
+        activity
+            .outputs
+            .iter()
+            .any(|output| output.contains("Permission Required"))
+    );
+    assert!(!root.join(".git").exists());
+    assert!(session.decide_permission(false).await?.contains("Denied"));
+    assert!(!root.join(".git").exists());
+    assert!(refuses_native_action(
+        "copy the repository",
+        "I'm Roster, a read-only workspace orchestrator; I can't copy"
+    ));
+    assert!(!refuses_native_action(
+        "explain Git",
+        "Git is read-only in this example"
+    ));
     std::fs::remove_dir_all(root)?;
     Ok(())
 }
