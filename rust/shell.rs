@@ -2938,6 +2938,13 @@ pub fn format_osc_window_title(title: &str) -> String {
     format!("\x1b]0;{clean}\x07")
 }
 
+pub fn format_clean_exit_teardown() -> String {
+    format!(
+        "\x1b[?2026l\x1b[r\x1b[2J\x1b[H\x1b[?2004l\x1b[?25h\x1b[0m{}",
+        format_osc_progress(0, None)
+    )
+}
+
 pub fn queue_policy_is_always(item: &str) -> bool {
     let trimmed = item.trim();
     trimmed.contains("[ALWAYS]")
@@ -28270,12 +28277,29 @@ pub fn run_self_update(
 
     let before_full = run_git(&install_dir, &["rev-parse", "HEAD"])?;
     let before_short = run_git(&install_dir, &["rev-parse", "--short", "HEAD"])?;
+    let target_branch = config::environment_value(environment, "ROSTER_UPDATE_BRANCH")
+        .ok()
+        .flatten()
+        .and_then(|t| t.to_utf8().ok())
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            run_git(&install_dir, &["rev-parse", "--abbrev-ref", "HEAD"])
+                .ok()
+                .filter(|b| !b.is_empty() && b != "HEAD")
+        })
+        .unwrap_or_else(|| "main".to_owned());
 
-    let fetch_ok = run_git(&install_dir, &["fetch", "--prune", "origin", "main"]).is_ok();
+    let fetch_ok = run_git(
+        &install_dir,
+        &["fetch", "--prune", "origin", &target_branch],
+    )
+    .is_ok();
+    let origin_ref = format!("refs/remotes/origin/{target_branch}");
     let target_ref = if fetch_ok && run_git(&install_dir, &["rev-parse", "FETCH_HEAD"]).is_ok() {
         "FETCH_HEAD"
-    } else if run_git(&install_dir, &["rev-parse", "refs/remotes/origin/main"]).is_ok() {
-        "refs/remotes/origin/main"
+    } else if run_git(&install_dir, &["rev-parse", &origin_ref]).is_ok() {
+        origin_ref.as_str()
     } else {
         "HEAD"
     };
@@ -28285,7 +28309,7 @@ pub fn run_self_update(
     if check_only {
         if before_full == remote_full {
             return Ok(format!(
-                "Roster is up to date at {before_short} ({}).\n",
+                "Roster is up to date at {before_short} (branch `{target_branch}`, {}).\n",
                 install_dir.display()
             ));
         }
@@ -28295,7 +28319,7 @@ pub fn run_self_update(
         )
         .unwrap_or_else(|_| "1+".to_owned());
         return Ok(format!(
-            "Update available: {before_short} -> {remote_short} ({behind} commit(s) behind origin/main). Run `roster update` or `/update` to install.\n"
+            "Update available: {before_short} -> {remote_short} ({behind} commit(s) behind origin/{target_branch}). Run `roster update` or `/update` to install.\n"
         ));
     }
 
@@ -28304,7 +28328,7 @@ pub fn run_self_update(
     {
         let _ = run_git(
             &install_dir,
-            &["checkout", "-f", "-B", "main", &remote_full],
+            &["checkout", "-f", "-B", &target_branch, &remote_full],
         )?;
         let _ = run_git(&install_dir, &["reset", "--hard", &remote_full]);
     }
@@ -31903,8 +31927,9 @@ impl RawTerminalGuard {
 impl Drop for RawTerminalGuard {
     fn drop(&mut self) {
         use winsafe::prelude::*;
+        let teardown = format_clean_exit_teardown();
         let _ = std::io::stdout()
-            .write_all(b"\x1b[?2026l\x1b[r\x1b[?2004l\x1b[?25h")
+            .write_all(teardown.as_bytes())
             .and_then(|()| std::io::stdout().flush());
         let _ = self.in_handle.SetConsoleMode(self.orig_in_mode);
         if let Some((ref out_h, orig_out)) = self.out_handle {
@@ -34464,8 +34489,9 @@ pub async fn start_repl(
         }
         if exited {
             if color {
+                let teardown = format_clean_exit_teardown();
                 let _ = stdout
-                    .write_all(format_osc_progress(0, None).as_bytes())
+                    .write_all(teardown.as_bytes())
                     .and_then(|()| stdout.flush());
             }
             break;
@@ -37945,6 +37971,12 @@ mod tests {
         let reloaded = ShellSession::new(&ws, &fake_install, &env, false)?;
         assert_eq!(reloaded.granted_dirs.len(), 1);
         assert_eq!(reloaded.granted_dirs[0].scope, "persistent");
+
+        let td = format_clean_exit_teardown();
+        assert!(
+            td.contains("\x1b[r") && td.contains("\x1b[2J\x1b[H") && td.contains("\x1b[?2004l")
+        );
+        assert!(td.contains("\x1b[?25h") && td.contains("\x1b]9;4;0;0\x07"));
 
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&ext);
