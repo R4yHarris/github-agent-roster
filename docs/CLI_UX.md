@@ -1,0 +1,87 @@
+# Roster CLI: from install to a verified result
+
+## Start and steer
+
+After [installation](INSTALL.md), run `roster` in your project. `/` opens
+help, Tab completes commands, and Up/Down recall safe history. Start with
+`/question --files README.md -- How do I run the tests?` for an answer
+without edits. Use `/plan TEXT` for a preview, or `/ask TEXT` for a local
+task. A configured endpoint is needed for model work. Offline evidence,
+drafts and plans are not verified code changes.
+
+- `roster -i "TEXT"` starts with a local Ask and keeps the terminal open.
+- `roster -p "TEXT"` or `roster -p -` runs once without a shell banner.
+  A local Ask may still use your configured model. Use `roster question`
+  for read-only evidence, not a general task prompt.
+- `roster ask "TEXT"` is issue/draft intake, **not** the print-mode shortcut.
+  Recognized local copies bypass issue intake. For private paths prefer the
+  explicit `/copyrepo` command rather than relying on prose recognition.
+
+During a model run, `/status` and `/usage` inspect progress. Say
+`/steer Keep the API unchanged` for the next coder turn, or
+`/queue Add a usage example` for a separate task. Plain text while busy is
+steering. `/stop` requests cancellation; wait for cleanup before retrying.
+While idle, use `/queue pause`, `/queue list`, `/queue move 2 1` and
+`/queue run` to control order. `/verbosity quiet` reduces narration;
+`normal` shows progress and `verbose` includes tools and streaming. For
+all controls see the [shell reference](REPL.md).
+
+## Local-only copy from WSL to a Windows Dev Drive
+
+From the Windows `roster>` prompt, with an existing `D:\dev` directory:
+
+```text
+/copyrepo "\\wsl.localhost\Ubuntu\home\me\sample project" "D:\dev\sample project"
+```
+
+From inside that WSL distribution:
+
+```text
+copy repo from "/home/me/sample project" to "/mnt/d/dev/" local only
+```
+
+A trailing separator appends the source directory name. Roster shows the
+source and destination before copying. **Deny** is selected by default.
+Use Up/Down or Tab and Enter, or press `1` to deny or `2` to allow once.
+The menu waits without a timer. Ctrl+C or Ctrl+D denies. A pipe, queued Ask,
+model response or `--yes` cannot approve. The menu ignores bracketed pastes
+and resets the selection to Deny. Denial leaves the destination untouched.
+Change the request and retry for a fresh decision.
+
+Approval runs as the current OS user. It cannot elevate privileges, mount a
+drive, change ACLs, override policy or collect an OS password. If access fails,
+choose a writable parent or arrange access with your administrator. The copy
+does not use a model, Git clone or remote service. It includes Git history,
+configuration, untracked and uncommitted files. Use a trusted, quiescent
+source and a private destination: this is **not** a secret scrubber.
+
+The source must be a standalone repository. Existing targets, nested
+destinations, linked worktrees, symlinks/reparse points, Git object alternates,
+and private entries such as `.roster`, `.env` and private-key files are
+refused, not silently skipped. Limits: 64 GiB, 500,000 entries, 128 levels.
+Each new file is read back and its SHA-256 checked. This verifies file bytes,
+not identical OS permissions or timestamps. If interrupted after creation,
+inspect the reported partial directory and retry with a new target. The source
+is never deleted. A failed or denied action stops automatic queue processing.
+
+## Research and feature choices
+
+Documentation review, 2026-12-23. These are documented interaction patterns,
+not benchmark results or claims of feature parity. The scope is the operator
+loop in [FEATURE_SPEC](FEATURE_SPEC.md) 5.1, 5.4, 5.7 and 5.8. Sections 3
+and 7 rule out a second board, implicit grants and unlimited retries.
+
+| Primary source | Useful pattern | Roster behavior to check |
+| --- | --- | --- |
+| [Hermes CLI](https://hermesagent.com/docs/user-guide/cli) and [security](https://hermesagent.com/docs/user-guide/security) | Multiline input, history, one-shot queries, scoped approvals with a visible action | Show the exact local operation and let the operator approve once or deny. Unlike timed approval modes, wait indefinitely while the terminal is attached. |
+| [GitHub Copilot CLI](https://docs.github.com/en/copilot/get-started/cli-quickstart) | Platform-specific setup, interactive start and `-p` for scripts | Show native platform and next steps, distinguish local prompts from issue intake, keep script output clean. |
+| [Claude Code commands](https://code.claude.com/docs/en/commands) | Separate queued work from immediate status and usage inspection | A status check must not start work, consume a decision or become a queued prompt. |
+| [OpenAI Codex CLI](https://learn.chatgpt.com/docs/codex/cli) | Same install/update path, active-turn steering, permissions and separate review | Preserve edits on updates, distinguish a coder note from the next Ask, and never widen the approved task. |
+| [Cursor CLI](https://cursor.com/docs/cli/overview) | Interactive versus print mode, Ask versus Plan, separate OS authority | Make read-only questions and plan confirmation discoverable. Never collect a system password or turn an approval into elevation. |
+| [Google Antigravity CLI](https://antigravity.google/docs/getting-started?tab=cli) and [installation](https://github.com/google-antigravity/antigravity-cli) | Native shell entry, initial prompt, keyboard-first controls, status line and usage | Start from `roster`, provide quick controls, and let operators choose the amount of narration without hiding errors. |
+
+The useful extras here are discoverability, paste and history, queue editing,
+quiet operation, explicit progress, and a recovery action when work stops.
+They complement existing `/plan`, `/question`, `/paste`, `/history`, `/usage`,
+`/recap` and `/retry`. They do not require a GUI, a background agent service,
+unattended system privileges or a new package distribution channel.

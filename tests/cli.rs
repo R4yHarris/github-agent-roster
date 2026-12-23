@@ -32,6 +32,43 @@ fn invoke(args: &[&str], input: &[u8]) -> Result<Output, Box<dyn std::error::Err
 }
 
 #[test]
+fn piped_input_cannot_approve_a_local_copy_or_submit_it_to_the_board() -> TestResult {
+    let prompt = "copy repo from example-source to new-copy local only";
+    for output in [
+        invoke(&["shell"], format!("{prompt}\nyes\n").as_bytes())?,
+        invoke(&["-p", "-"], prompt.as_bytes())?,
+        invoke(&["-p", "-"], format!("\n  {prompt}\n").as_bytes())?,
+        invoke(&["ask", prompt], b"")?,
+    ] {
+        assert!(!output.status.success());
+        let err = String::from_utf8(output.stderr)?;
+        assert!(
+            err.contains("approval requires an interactive terminal"),
+            "{err}"
+        );
+        let stdout = String::from_utf8(output.stdout)?;
+        assert!(stdout.contains("Permission Required"));
+        assert!(!stdout.contains("Copied and verified"));
+    }
+    assert!(!invoke(&["-i", "example"], b"")?.status.success());
+    assert!(!invoke(&["shell"], b"")?.status.success());
+    assert!(!invoke(&["-p", "-"], b" \n")?.status.success());
+    assert!(!invoke(&["-p", "-"], &[0xff])?.status.success());
+    Ok(())
+}
+
+#[test]
+fn onboard_rejects_piped_answers_before_starting_the_wizard() -> TestResult {
+    for args in [&["onboard"][..], &["onboard", "--discover"][..]] {
+        let output = invoke(args, b"yes\n")?;
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8(output.stderr)?.contains("roster onboard needs a terminal"));
+    }
+    Ok(())
+}
+
+#[test]
 fn help_runs_without_node_or_an_endpoint_and_declares_the_incomplete_native_surface() -> TestResult
 {
     for args in [&[][..], &["--help"][..], &["-h"][..]] {
@@ -296,6 +333,43 @@ impl Drop for TempDirGuard {
 }
 
 #[test]
+fn pasted_status_does_not_start_work_or_drain_the_queue() -> TestResult {
+    let root = std::env::temp_dir().join(format!("roster-cli-status-{}", files::nonce()?));
+    files::create_private_directories(&root)?;
+    let _guard = TempDirGuard(root.clone());
+    let input = root.join("commands");
+    fs::write(
+        &input,
+        "/qs copy repo from sample to new\n\x1b[200~show status\x1b[201~\n/queue list\nshow token usage\n/q\n",
+    )?;
+    let output = Command::new(env!("CARGO_BIN_EXE_roster"))
+        .current_dir(&root)
+        .env_clear()
+        .env("ROSTER_MACHINE_HOME", &root)
+        .env("ROSTER_INSTALLATION_ROOT", &root)
+        .arg("shell")
+        .stdin(fs::File::open(input)?)
+        .output()?;
+    let stdout = String::from_utf8(output.stdout)?;
+    let stderr = String::from_utf8(output.stderr)?;
+    assert!(output.status.success() && stderr.is_empty(), "{stderr}");
+    assert!(stdout.contains("State: idle\n"));
+    assert!(stdout.contains("1. copy repo from sample to new\n"));
+    assert!(!stdout.contains("[Permission Required]"));
+    assert_eq!(
+        stdout
+            .matches("Translated natural language -> /status\n")
+            .count(),
+        1
+    );
+    assert_eq!(
+        fs::read_to_string(root.join(".roster").join("history"))?,
+        "/qs copy repo from sample to new\nshow status\n/status\n/queue list\n/usage\n/q\n"
+    );
+    Ok(())
+}
+
+#[test]
 fn cli_ask_clarification_checkpoint_and_question_subcommands()
 -> Result<(), Box<dyn std::error::Error>> {
     let root = std::env::temp_dir().join(format!(
@@ -442,6 +516,7 @@ fn cli_ask_clarification_checkpoint_and_question_subcommands()
             "How does this work?",
         ][..],
         &["ask", question_ask][..],
+        &["--prompt", question_ask][..],
         &[
             "question",
             "--files",
@@ -465,7 +540,11 @@ fn cli_ask_clarification_checkpoint_and_question_subcommands()
             "{}",
             String::from_utf8_lossy(&restart.stderr)
         );
-        assert!(String::from_utf8(restart.stdout)?.contains("1: export const value = 42;"));
+        let stdout = String::from_utf8(restart.stdout)?;
+        assert!(stdout.contains("1: export const value = 42;"));
+        if args[0] == "--prompt" {
+            assert!(!stdout.contains("roster>") && !stdout.contains('\x1b'));
+        }
     }
     assert_eq!(std::fs::read_to_string(&consumer_cfg_path)?, offline_cfg);
 

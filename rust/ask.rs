@@ -17,6 +17,7 @@ use crate::llm::control::NoObserver;
 use crate::llm::http::Transport;
 use crate::llm::openai::{CallOptions, Credentials};
 use crate::paths;
+use crate::planning::intake::Kind;
 use crate::planning::{self, artifacts, estimate, intake, lifecycle, task};
 use crate::secrets;
 use crate::state::{files, redaction, secure};
@@ -699,7 +700,7 @@ fn read_checkpoint(
         .map_err(invalid_checkpoint)
 }
 
-fn write_private_new_file(path: &Path, content: &str) -> Result<(), Error> {
+pub(crate) fn write_private_new_file(path: &Path, content: &str) -> Result<(), Error> {
     let mut open = OpenOptions::new();
     open.write(true).create_new(true);
     #[cfg(unix)]
@@ -957,20 +958,7 @@ pub fn repository_question_text(words: &[String]) -> Result<String, Error> {
 }
 
 pub fn is_repository_question_ask(question: &str) -> Result<bool, Error> {
-    let classified = intake::classify(&Value::string(question), None, &[])?;
-    if !domain::is_text(classified.get("specKind"), "question") {
-        return Ok(false);
-    }
-    let requirements = intake::requirements(&Value::string(question), true)?;
-    let acceptance = regex_lite::Regex::new(
-        r"(?im)^(?:#{1,6}\s*)?acceptance(?:\s+(?:checks|criteria))?\s*:?\s*$",
-    )
-    .map_err(|error| Error::new("Error", error.to_string()))?
-    .is_match(question);
-    Ok(!(requirements.explicit
-        && !requirements.files.is_empty()
-        && acceptance
-        && requirements.outcomes.as_ref().map_or(1, Vec::len) <= 1))
+    intake::classify_ask(question)?.repository_question()
 }
 
 fn check_signal(signal: Option<&CancellationToken>) -> Result<(), Error> {
@@ -1691,7 +1679,7 @@ pub fn format_ask(result: &AskOutcome) -> String {
     }
 }
 
-fn clarify_outcome(
+pub(crate) fn clarify_outcome(
     ask: &str,
     checkpoint: Option<ClarificationRecord>,
 ) -> Result<AskOutcome, Error> {
@@ -1739,6 +1727,17 @@ pub struct WriteAskOptions<'a, T: Transport> {
     pub signal: Option<&'a CancellationToken>,
 }
 
+pub(crate) fn ask_directory(repo_root: &Path, config: &Value) -> Result<PathBuf, Error> {
+    let relative = config
+        .get("paths")
+        .and_then(|paths| paths.get("asks"))
+        .and_then(Value::as_string)
+        .map(Text::to_utf8)
+        .transpose()?
+        .unwrap_or_else(|| ".roster/asks".to_owned());
+    Ok(repo_root.join(relative))
+}
+
 pub async fn write_ask<T: Transport>(
     ask: &str,
     options: &mut WriteAskOptions<'_, T>,
@@ -1770,8 +1769,8 @@ pub async fn write_ask_with_observer<T: Transport, O: crate::llm::control::Obser
             "Ask ID must be an opaque local identifier",
         ));
     }
-    let classification = intake::classify(&Value::string(ask), None, &[])?;
-    if is_repository_question_ask(ask)? {
+    let request = intake::classify_ask(ask)?;
+    if request.repository_question()? {
         let mut question_options = QuestionOptions {
             cwd: options.repo_root,
             config: options.config,
@@ -1784,12 +1783,8 @@ pub async fn write_ask_with_observer<T: Transport, O: crate::llm::control::Obser
             .await
             .map(AskOutcome::Question);
     }
-    let ask_kind = classification
-        .get("kind")
-        .and_then(Value::as_string)
-        .ok_or_else(|| Error::type_error("Ask classification kind must be text"))?
-        .to_utf8()?;
-    if ask_kind == "clarify" {
+    let kind = request.kind;
+    if kind == Kind::Clarify {
         return clarify_outcome(ask, None);
     }
     let reference = format!("local:{id}");
@@ -1811,15 +1806,7 @@ pub async fn write_ask_with_observer<T: Transport, O: crate::llm::control::Obser
         options.vault,
         has_endpoint,
     )?;
-    let asks_rel = options
-        .config
-        .get("paths")
-        .and_then(|paths| paths.get("asks"))
-        .and_then(Value::as_string)
-        .map(Text::to_utf8)
-        .transpose()?
-        .unwrap_or_else(|| ".roster/asks".to_owned());
-    let directory = options.repo_root.join(&asks_rel);
+    let directory = ask_directory(options.repo_root, options.config)?;
     let draft_dir = directory.join(id);
     let ask_path = directory.join(format!("{id}.md"));
     let recipe_path = draft_dir.join("RECIPE.yml");
@@ -1856,7 +1843,7 @@ pub async fn write_ask_with_observer<T: Transport, O: crate::llm::control::Obser
         critic_evidence: Vec::new(),
     };
 
-    let (recipe_text, task_text, plan_text, usage_value, metadata_value) = if ask_kind == "slice" {
+    let (recipe_text, task_text, plan_text, usage_value, metadata_value) = if kind == Kind::Slice {
         let draft = match driver
             .draft(
                 &assignment,
@@ -1900,7 +1887,6 @@ pub async fn write_ask_with_observer<T: Transport, O: crate::llm::control::Obser
             Some(metadata.as_value()),
         )
     } else {
-        let kind = intake::Kind::parse(&ask_kind)?;
         let planned = match driver
             .plan_outline(&assignment, options.config, kind, None, &[], &[])
             .await
@@ -1967,7 +1953,7 @@ pub async fn write_ask_with_observer<T: Transport, O: crate::llm::control::Obser
                 recipe_path: None,
                 task_path: None,
                 plan_path: Some(draft_dir.join("PLAN.md")),
-                ask_kind,
+                ask_kind: kind.as_str().to_owned(),
                 usage: usage_value,
             },
             command: String::new(),
@@ -2003,7 +1989,7 @@ pub async fn write_ask_with_observer<T: Transport, O: crate::llm::control::Obser
             recipe_path: Some(recipe_path),
             task_path: Some(task_path),
             plan_path: None,
-            ask_kind,
+            ask_kind: kind.as_str().to_owned(),
             usage: usage_value,
         },
         command: String::new(),
@@ -2100,8 +2086,8 @@ pub async fn submit_ask<T: Transport>(
     ask: &str,
     options: &mut SubmitAskOptions<'_, T>,
 ) -> Result<AskOutcome, Error> {
-    let text = intake::clean_ask(&Value::string(ask))?;
-    if is_repository_question_ask(&text)? {
+    let request = intake::classify_ask(ask)?;
+    if request.repository_question()? {
         let mut question_options = QuestionOptions {
             cwd: options.cwd,
             config: options.config,
@@ -2110,10 +2096,16 @@ pub async fn submit_ask<T: Transport>(
             transport: options.transport,
             signal: options.signal,
         };
-        return answer_repository_question(&text, &mut question_options)
+        return answer_repository_question(&request.text, &mut question_options)
             .await
             .map(AskOutcome::Question);
     }
+    let intake::ClassifiedAsk {
+        text,
+        kind,
+        requirements,
+        ..
+    } = request;
     let derived_title = derive_issue_title(text.split('\n').next().unwrap_or(""));
     let title = derived_title.as_str();
     if title.is_empty() {
@@ -2122,13 +2114,7 @@ pub async fn submit_ask<T: Transport>(
         ));
     }
     let body = intake::render_issue_body(&Value::string(&text), None)?.to_utf8()?;
-    let classified = intake::classify(&Value::string(&text), None, &[])?;
-    let ask_kind = classified
-        .get("kind")
-        .and_then(Value::as_string)
-        .ok_or_else(|| Error::type_error("Ask classification kind must be text"))?
-        .to_utf8()?;
-    if ask_kind == "clarify" {
+    if kind == Kind::Clarify {
         let api_key_env = options
             .config
             .get("llm")
@@ -2148,8 +2134,8 @@ pub async fn submit_ask<T: Transport>(
         let original = checkpoint.original_ask.clone();
         return clarify_outcome(&original, Some(checkpoint));
     }
-    if ask_kind == "slice" {
-        intake::requirements(&Value::string(&text), false)?;
+    if kind == Kind::Slice {
+        requirements.require_scope()?;
     }
 
     let mut command_env = BTreeMap::new();
@@ -2286,7 +2272,7 @@ pub async fn submit_ask<T: Transport>(
         url: url.to_owned(),
         number,
         title: title.to_owned(),
-        ask_kind,
+        ask_kind: kind.as_str().to_owned(),
     })
 }
 

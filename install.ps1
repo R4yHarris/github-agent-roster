@@ -1,71 +1,117 @@
+<#
+.SYNOPSIS
+Installs or fast-forwards the native Roster CLI for the current Windows user.
+.DESCRIPTION
+Run in PowerShell 7 with Git and the native MSVC tools. Set ROSTER_NO_PROFILE=1
+to skip registry changes, for example in a disposable test installation.
+#>
+if ($PSVersionTable.PSVersion.Major -lt 7) {
+  throw 'Open PowerShell 7 (pwsh) and rerun the installer.'
+}
 $ErrorActionPreference = 'Stop'
 
 $UserHome = $env:USERPROFILE
-$RosterHome = if ($env:ROSTER_MACHINE_HOME) { Join-Path $env:ROSTER_MACHINE_HOME '.roster' } else { Join-Path $UserHome '.roster' }
+$MachineHome = if ($env:ROSTER_MACHINE_HOME) { $env:ROSTER_MACHINE_HOME } else { $UserHome }
+$RosterHome = Join-Path $MachineHome '.roster'
 $InstallDir = if ($env:ROSTER_INSTALLATION_ROOT) { $env:ROSTER_INSTALLATION_ROOT } else { Join-Path $RosterHome 'installation' }
 $BinDir = Join-Path $RosterHome 'bin'
 $DotnetTools = Join-Path $UserHome '.dotnet\tools'
 $RepoUrl = 'https://github.com/R4yHarris/github-agent-roster.git'
 
-Write-Host '=== github-agent-roster installer (Windows PowerShell) ===' -ForegroundColor Cyan
-
-$CargoBin = Join-Path $UserHome '.cargo\bin'
-if (Test-Path (Join-Path $CargoBin 'cargo.exe')) {
-  $env:PATH = "$CargoBin;$env:PATH"
-} else {
-  $IsolatedToolchain = Get-ChildItem (Join-Path $UserHome '.copilot\session-state\*\files\rust-toolchain') -Directory -ErrorAction SilentlyContinue | Select-Object -Last 1
-  if ($IsolatedToolchain -and (Test-Path (Join-Path $IsolatedToolchain.FullName 'cargo\bin\cargo.exe'))) {
-    $root = $IsolatedToolchain.FullName
-    $env:CARGO_HOME = Join-Path $root 'cargo'
-    $env:RUSTUP_HOME = Join-Path $root 'rustup'
-    $env:PATH = "$(Join-Path $root 'cargo\bin');$env:PATH"
-    $dlltool = Join-Path $root 'llvm-dlltool-20261006\llvm-dlltool.exe'
-    if (Test-Path $dlltool) {
-      $env:RUSTFLAGS = "-C dlltool=$dlltool"
-    }
-  } elseif (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
-    Write-Host '-> Installing Rust toolchain via rustup-init.exe...'
-    $RustupInit = Join-Path $env:TEMP 'rustup-init.exe'
-    Invoke-WebRequest -Uri 'https://win.rustup.rs/x86_64' -OutFile $RustupInit -UseBasicParsing
-    & $RustupInit -y
-    $env:PATH = "$CargoBin;$env:PATH"
+function Invoke-InstallStep {
+  param([Parameter(Mandatory)][string]$Program, [Parameter(Mandatory)][string[]]$Arguments)
+  & $Program @Arguments
+  if ($LASTEXITCODE -ne 0) {
+    throw "$Program $($Arguments[0]) failed (exit $LASTEXITCODE). Resolve the error above and rerun the installer."
   }
 }
 
+$Architecture = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()
+$RustHost = switch ($Architecture) {
+  'Arm64' { 'aarch64-pc-windows-msvc' }
+  'X64' { 'x86_64-pc-windows-msvc' }
+  default { throw "Unsupported Windows architecture: $Architecture. Use x64 or ARM64." }
+}
+Write-Host "=== github-agent-roster installer (Windows $Architecture) ===" -ForegroundColor Cyan
+if (-not (Get-Command git -CommandType Application -ErrorAction SilentlyContinue)) {
+  throw 'Install Git for Windows (winget install Git.Git), reopen PowerShell and retry.'
+}
+if ($env:ROSTER_PREBUILT_EXE -and -not (Test-Path -LiteralPath $env:ROSTER_PREBUILT_EXE -PathType Leaf)) {
+  throw 'ROSTER_PREBUILT_EXE does not name a file.'
+}
+foreach ($Name in 'ROSTER_CARGO','ROSTER_NODE20') {
+  $Image = [Environment]::GetEnvironmentVariable($Name)
+  if ($Image -and -not (Test-Path -LiteralPath $Image -PathType Leaf)) {
+    Write-Warning "$Name points to a missing executable. Ignoring it for setup; repair or unset it in your profile."
+    Remove-Item -LiteralPath "Env:\$Name"
+  }
+}
+
+$CargoBin = Join-Path $UserHome '.cargo\bin'
+if (-not $env:ROSTER_PREBUILT_EXE -and -not (Get-Command cargo -ErrorAction SilentlyContinue)) {
+  if (-not (Test-Path (Join-Path $CargoBin 'cargo.exe'))) {
+    if ([Console]::IsInputRedirected -or (Read-Host "Install Rust ($RustHost) for your user? [y/N]") -notin 'y','yes') {
+      throw "Rust installation declined. Install Rust for $RustHost and the matching MSVC C++ build tools, then retry."
+    }
+    $RustupInit = Join-Path $env:TEMP "rustup-init-$([guid]::NewGuid()).exe"
+    $Uri = "https://static.rust-lang.org/rustup/dist/$RustHost/rustup-init.exe"
+    try {
+      Invoke-WebRequest -Uri $Uri -OutFile $RustupInit -TimeoutSec 20
+      Invoke-WebRequest -Uri "$Uri.sha256" -OutFile "$RustupInit.sha256" -TimeoutSec 20
+      if ((Get-FileHash -LiteralPath $RustupInit).Hash -ne (Get-Content -Raw "$RustupInit.sha256").Trim()) {
+        throw 'Rust installer checksum mismatch.'
+      }
+      Invoke-InstallStep $RustupInit @('-y', '--default-host', $RustHost, '--profile', 'minimal')
+    } finally {
+      foreach ($TempFile in @($RustupInit, "$RustupInit.sha256")) {
+        if (Test-Path -LiteralPath $TempFile) { Remove-Item -LiteralPath $TempFile -Force }
+      }
+    }
+  }
+  $env:PATH = "$CargoBin;$env:PATH"
+}
+
 New-Item -ItemType Directory -Force -Path $RosterHome | Out-Null
-icacls $RosterHome /inheritance:r /grant:r "$($env:USERNAME):(OI)(CI)F" | Out-Null
+$Owner = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+Invoke-InstallStep icacls @($RosterHome, '/inheritance:r', '/grant:r', "*${Owner}:(OI)(CI)F") | Out-Null
 foreach ($dir in @((Join-Path $RosterHome 'vault'), $BinDir, $DotnetTools)) {
   New-Item -ItemType Directory -Force -Path $dir | Out-Null
 }
-icacls (Join-Path $RosterHome 'vault') /inheritance:r /grant:r "$($env:USERNAME):(OI)(CI)F" | Out-Null
-icacls $BinDir /inheritance:r /grant:r "$($env:USERNAME):(OI)(CI)F" | Out-Null
+foreach ($Directory in @((Join-Path $RosterHome 'vault'), $BinDir)) {
+  Invoke-InstallStep icacls @($Directory, '/inheritance:r', '/grant:r', "*${Owner}:(OI)(CI)F") | Out-Null
+}
 
 $ScriptSourceDir = if ($env:ROSTER_INSTALL_SOURCE) { $env:ROSTER_INSTALL_SOURCE } else { $null }
 if (-not $ScriptSourceDir -and $PSScriptRoot -and (Test-Path (Join-Path $PSScriptRoot 'Cargo.toml'))) {
   $ScriptSourceDir = $PSScriptRoot
 }
 
-if ($ScriptSourceDir -and ((Resolve-Path $ScriptSourceDir).Path -eq $InstallDir)) {
-  git -c core.autocrlf=false -C $InstallDir submodule update --init --recursive
-} elseif (Test-Path (Join-Path $InstallDir '.git')) {
+$GitArgs = @('-c', 'core.autocrlf=false', '-C', $InstallDir)
+if ($ScriptSourceDir -and ((Resolve-Path -LiteralPath $ScriptSourceDir).Path -eq $InstallDir)) {
+  Write-Host "-> Building existing source at $InstallDir..."
+} elseif (Test-Path -LiteralPath (Join-Path $InstallDir '.git')) {
   Write-Host "-> Updating installation at $InstallDir..."
-  git -c core.autocrlf=false -C $InstallDir fetch --prune origin
-  git -c core.autocrlf=false -C $InstallDir checkout -B main origin/main
-  git -c core.autocrlf=false -C $InstallDir submodule update --init --recursive
-} elseif ($ScriptSourceDir) {
+  if (-not (Test-Path -LiteralPath (Join-Path $InstallDir '.git') -PathType Container) -or
+      (Invoke-InstallStep git ($GitArgs + 'branch','--show-current')) -ne 'main' -or
+      (Invoke-InstallStep git ($GitArgs + 'status','--porcelain','--ignore-submodules=none'))) {
+    throw 'Expected a clean main installation. Preserve your edits and select a separate ROSTER_INSTALLATION_ROOT.'
+  }
+  Invoke-InstallStep git ($GitArgs + 'fetch','--prune','origin','main')
+  Invoke-InstallStep git ($GitArgs + 'merge-base','--is-ancestor','HEAD','FETCH_HEAD')
+  Invoke-InstallStep git ($GitArgs + 'merge','--ff-only','FETCH_HEAD')
+} elseif ($env:ROSTER_INSTALL_SOURCE) {
   Write-Host "-> Cloning local checkout $ScriptSourceDir into $InstallDir..."
-  git -c core.autocrlf=false clone --branch main --recurse-submodules $ScriptSourceDir $InstallDir
-  git -C $InstallDir remote set-url origin $RepoUrl
+  Invoke-InstallStep git @('-c','core.autocrlf=false','clone','--branch','main','--',$ScriptSourceDir,$InstallDir)
+  Invoke-InstallStep git ($GitArgs + 'remote','set-url','origin',$RepoUrl)
 } else {
   Write-Host "-> Cloning $RepoUrl into $InstallDir..."
-  git -c core.autocrlf=false clone --branch main --recurse-submodules $RepoUrl $InstallDir
+  Invoke-InstallStep git @('-c','core.autocrlf=false','clone','--branch','main','--',$RepoUrl,$InstallDir)
 }
-git -C $InstallDir config core.autocrlf false
-$SubmoduleDir = Join-Path $InstallDir 'vendor\github-agent-contracts'
-if (Test-Path $SubmoduleDir) {
-  git -C $SubmoduleDir config core.autocrlf false
-  git -C $SubmoduleDir rm --cached -r . | Out-Null
-  git -C $SubmoduleDir reset --hard HEAD | Out-Null
+Invoke-InstallStep git ($GitArgs + 'submodule','update','--init','--recursive')
+$Contracts = Join-Path $InstallDir 'vendor\github-agent-contracts'
+if (-not (Test-Path -LiteralPath (Join-Path $Contracts 'scripts\agent-pr.mjs') -PathType Leaf) -or
+    (Invoke-InstallStep git @('-C',$Contracts,'rev-parse','HEAD')) -ne (Invoke-InstallStep git ($GitArgs + 'rev-parse','HEAD:vendor/github-agent-contracts'))) {
+  throw 'Contracts checkout is incomplete or does not match its pin. Check the submodule and retry.'
 }
 
 $BuiltExe = $null
@@ -73,22 +119,18 @@ if ($env:ROSTER_PREBUILT_EXE -and (Test-Path $env:ROSTER_PREBUILT_EXE)) {
   $BuiltExe = $env:ROSTER_PREBUILT_EXE
 } else {
   Write-Host '-> Building native Rust release binary (roster.exe)...'
-  cargo build --manifest-path (Join-Path $InstallDir 'Cargo.toml') --release --locked
+  Invoke-InstallStep cargo @('build','--manifest-path',(Join-Path $InstallDir 'Cargo.toml'),'--target-dir',(Join-Path $InstallDir 'target'),'--release','--locked')
   $BuiltExe = Join-Path $InstallDir 'target\release\roster.exe'
 }
 
+if ((Invoke-InstallStep $BuiltExe @('--version')) -notmatch '^roster ') { throw 'Binary version check failed.' }
 foreach ($dest in @((Join-Path $BinDir 'roster.exe'), (Join-Path $DotnetTools 'roster.exe'))) {
-  $parent = Split-Path -Parent $dest
-  Get-ChildItem -Path $parent -Filter 'roster.exe*.old' -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
-  if (Test-Path $dest) {
-    try {
-      Copy-Item -Force $BuiltExe $dest -ErrorAction Stop
-    } catch {
-      Move-Item -Force $dest "$dest.$PID.old"
-      Copy-Item -Force $BuiltExe $dest
-    }
-  } else {
-    Copy-Item -Force $BuiltExe $dest
+  $Stage = "$dest.$([guid]::NewGuid()).new"
+  try {
+    Copy-Item -LiteralPath $BuiltExe -Destination $Stage
+    [System.IO.File]::Move($Stage, $dest, $true)
+  } finally {
+    if (Test-Path -LiteralPath $Stage) { Remove-Item -LiteralPath $Stage -Force }
   }
 }
 
@@ -108,7 +150,7 @@ if (-not (Test-Path $ConfigPath)) {
     Copy-Item -Force (Join-Path $InstallDir 'roster.config.example.yml') $ConfigPath
   }
 }
-icacls $ConfigPath /inheritance:r /grant:r "$($env:USERNAME):F" | Out-Null
+Invoke-InstallStep icacls @($ConfigPath, '/inheritance:r', '/grant:r', "*${Owner}:F") | Out-Null
 
 $FleetPath = Join-Path $RosterHome 'fleet.yml'
 if (-not (Test-Path $FleetPath)) {
@@ -118,7 +160,7 @@ if (-not (Test-Path $FleetPath)) {
     Set-Content -Path $FleetPath -Value "profiles: []`n" -NoNewline
   }
 }
-icacls $FleetPath /inheritance:r /grant:r "$($env:USERNAME):F" | Out-Null
+Invoke-InstallStep icacls @($FleetPath, '/inheritance:r', '/grant:r', "*${Owner}:F") | Out-Null
 
 $CapPath = Join-Path $RosterHome 'capabilities.yml'
 if (-not (Test-Path $CapPath)) {
@@ -128,7 +170,7 @@ if (-not (Test-Path $CapPath)) {
     Set-Content -Path $CapPath -Value "capabilities: []`n" -NoNewline
   }
 }
-icacls $CapPath /inheritance:r /grant:r "$($env:USERNAME):F" | Out-Null
+Invoke-InstallStep icacls @($CapPath, '/inheritance:r', '/grant:r', "*${Owner}:F") | Out-Null
 
 $GitPath = (Get-Command git -ErrorAction SilentlyContinue).Source
 $Node20Path = $env:ROSTER_NODE20
@@ -138,25 +180,23 @@ if (-not $Node20Path) {
 }
 $CargoExe = (Get-Command cargo -ErrorAction SilentlyContinue).Source
 
-$env:PATH = "$BinDir;$env:PATH"
-$env:ROSTER_MACHINE_HOME = $UserHome
+if (($env:PATH -split ';')[0] -ne $BinDir) { $env:PATH = "$BinDir;$env:PATH" }
+$env:ROSTER_MACHINE_HOME = $MachineHome
 $env:ROSTER_INSTALLATION_ROOT = $InstallDir
 if ($GitPath) { $env:ROSTER_GIT = $GitPath }
 if ($Node20Path) { $env:ROSTER_NODE20 = $Node20Path }
 if ($CargoExe) { $env:ROSTER_CARGO = $CargoExe }
 
-$CurrentUserPath = (Get-ItemProperty -Path 'HKCU:\Environment' -Name 'Path' -ErrorAction SilentlyContinue).Path
-if ($CurrentUserPath -and ($CurrentUserPath -split ';' -notcontains $BinDir)) {
-  Set-ItemProperty -Path 'HKCU:\Environment' -Name 'Path' -Value "$BinDir;$CurrentUserPath"
+if ($env:ROSTER_NO_PROFILE -ne '1') {
+  $CurrentUserPath = (Get-ItemProperty -Path 'HKCU:\Environment' -Name 'Path' -ErrorAction SilentlyContinue).Path
+  if ($CurrentUserPath -split ';' -notcontains $BinDir) {
+    Set-ItemProperty -Path 'HKCU:\Environment' -Name 'Path' -Value "$BinDir;$CurrentUserPath"
+  }
+  foreach ($Name in 'ROSTER_MACHINE_HOME','ROSTER_INSTALLATION_ROOT','ROSTER_GIT','ROSTER_NODE20','ROSTER_CARGO') {
+    $Value = [Environment]::GetEnvironmentVariable($Name)
+    if ($Value) { Set-ItemProperty -Path 'HKCU:\Environment' -Name $Name -Value $Value }
+  }
 }
-Set-ItemProperty -Path 'HKCU:\Environment' -Name 'ROSTER_MACHINE_HOME' -Value $UserHome
-Set-ItemProperty -Path 'HKCU:\Environment' -Name 'ROSTER_INSTALLATION_ROOT' -Value $InstallDir
-if ($GitPath) { Set-ItemProperty -Path 'HKCU:\Environment' -Name 'ROSTER_GIT' -Value $GitPath }
-if ($Node20Path) { Set-ItemProperty -Path 'HKCU:\Environment' -Name 'ROSTER_NODE20' -Value $Node20Path }
-if ($CargoExe) { Set-ItemProperty -Path 'HKCU:\Environment' -Name 'ROSTER_CARGO' -Value $CargoExe }
-if ($env:CARGO_HOME) { Set-ItemProperty -Path 'HKCU:\Environment' -Name 'CARGO_HOME' -Value $env:CARGO_HOME }
-if ($env:RUSTUP_HOME) { Set-ItemProperty -Path 'HKCU:\Environment' -Name 'RUSTUP_HOME' -Value $env:RUSTUP_HOME }
-if ($env:RUSTFLAGS) { Set-ItemProperty -Path 'HKCU:\Environment' -Name 'RUSTFLAGS' -Value $env:RUSTFLAGS }
 
 Write-Host ''
 Write-Host "=== Machine-scoped configuration initialized in $RosterHome ===" -ForegroundColor Green
@@ -167,8 +207,13 @@ Write-Host "  Fleet:         $FleetPath"
 Write-Host "  Capabilities:  $CapPath"
 Write-Host "  Vault:         $(Join-Path $RosterHome 'vault')"
 Write-Host ''
-& (Join-Path $BinDir 'roster.exe') doctor
+Push-Location -LiteralPath $InstallDir
+try {
+  Invoke-InstallStep (Join-Path $BinDir 'roster.exe') @('doctor')
+  Write-Host ''
+  Invoke-InstallStep (Join-Path $BinDir 'roster.exe') @('fleet','list')
+} finally {
+  Pop-Location
+}
 Write-Host ''
-& (Join-Path $BinDir 'roster.exe') fleet list
-Write-Host ''
-Write-Host "Next: run 'roster onboard --discover' to configure your machine fleet." -ForegroundColor Cyan
+Write-Host "Next: 'roster onboard --discover' for setup, 'roster' to start, 'roster update --check' for updates." -ForegroundColor Cyan

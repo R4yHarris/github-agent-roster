@@ -19,6 +19,8 @@ use crate::status;
 
 pub const HELP: &str = "Usage:
   roster                     Open the interactive shell in a TTY
+  roster -i \"TEXT\"           Start a local Ask and stay in the shell (--interactive)
+  roster -p \"TEXT\"           Print one local result (--prompt; use - for stdin)
   roster --debug [COMMAND]   Enable process-only debug JSONL logging
   roster --help
   roster init
@@ -52,6 +54,7 @@ pub const HELP: &str = "Usage:
   roster recipe validate PATH
 
 Ask creates a GitHub issue when gh is available; otherwise it saves a local draft.
+Recognized local repository copies require terminal approval instead of issue intake.
 Doctor checks local prerequisites without contacting GitHub or printing App env values.
 Doctor --copilot reports offline blockers only; --opt-in never enables or launches a worker.
 Init copies review-only examples; it never overwrites agent-policy.yml.
@@ -329,7 +332,7 @@ pub fn subcommand_help(name: &str) -> Option<&'static str> {
             "Usage:\n  roster doctor\n  roster doctor --copilot [--opt-in] [--runtime PATH] [--model ID]\n  roster doctor --openshell [--opt-in] [--approve-live] [--runtime PATH] [--prover PATH] [--gateway URL] [--policy PATH] [--provider ID]\n\nChecks local prerequisites offline without contacting GitHub or printing secret values.\n",
         ),
         "ask" => Some(
-            "Usage:\n  roster ask \"TEXT\"\n  roster ask --pending|--cancel|--resume [\"TEXT\"]\n\nCreates a GitHub issue when gh is available, or saves a local ask draft.\n",
+            "Usage:\n  roster ask \"TEXT\"\n  roster ask --pending|--cancel|--resume [\"TEXT\"]\n\nCreates a GitHub issue when gh is available, or saves a local ask draft.\nFor a local task use roster -p \"TEXT\". For a local repository copy use /copyrepo in the shell.\n",
         ),
         "history" => Some(
             "Usage:\n  roster history list [--format json|text|summary] [--store DIR] [--repo HASH] [--issue N] [--seat NAME] [--model MODEL] [--outcome VALUE] [--since TIME] [--until TIME]\n  roster history show <session-or-run-or-record-id> [--format json|text|summary] [--store DIR]\n\nReads bounded durable provenance records without modifying the store.\n",
@@ -371,7 +374,7 @@ pub fn subcommand_help(name: &str) -> Option<&'static str> {
             "Usage:\n  roster onboard [--discover]\n\nConfigures a local model endpoint and repository permissions interactively.\n",
         ),
         "update" => Some(
-            "Usage:\n  roster update [--check]\n\nChecks for or applies a native roster binary update.\n",
+            "Usage:\n  roster update [--check]\n\nUse --check to compare the source checkout with origin/main. Without --check, fast-forward a clean main installation and rebuild the binary.\n",
         ),
         "resume" => Some(
             "Usage:\n  roster resume N --green --yes\n\nAuthorizes product restore for an existing green issue worktree without running seats.\n",
@@ -390,21 +393,17 @@ pub fn subcommand_help(name: &str) -> Option<&'static str> {
 }
 
 pub fn parse(args: &[String]) -> Result<Command, Error> {
-    if args.is_empty() || args == ["--help"] || args == ["-h"] {
+    if args == ["--help"] || args == ["-h"] {
         return Ok(Command::Help);
     }
     if args == ["--version"] || args == ["-V"] || args == ["version"] {
         return Ok(Command::Version);
     }
-    if let [cmd, flag] = args
-        && (flag == "--help" || flag == "-h")
-    {
-        if let Some(text) = subcommand_help(cmd) {
-            return Ok(Command::SubcommandHelp(text.to_owned()));
-        }
-        return Ok(Command::Help);
-    }
     match args {
+        [cmd, flag] if flag == "--help" || flag == "-h" => Ok(subcommand_help(cmd)
+            .map_or(Command::Help, |text| {
+                Command::SubcommandHelp(text.to_owned())
+            })),
         [command] if command == "init" => Ok(Command::Init),
         [command, rest @ ..] if command == "question" => {
             if rest.is_empty() {
@@ -501,13 +500,23 @@ pub fn parse(args: &[String]) -> Result<Command, Error> {
                 fields: fields.to_vec(),
             })
         }
-        _ => {
-            let unknown = args.first().map(String::as_str).unwrap_or("");
+        [] => Ok(Command::Help),
+        [command, ..] => {
+            let hint = match subcommand_help(command) {
+                Some(usage) => usage.to_owned(),
+                None if !command.is_empty()
+                    && command.len() <= 40
+                    && command.bytes().all(|b| b.is_ascii_lowercase() || b == b'-') =>
+                {
+                    format!(
+                        "Unknown command '{command}'. Run 'roster --help' to see available commands."
+                    )
+                }
+                None => "Run 'roster --help' to see available commands.".to_owned(),
+            };
             Err(Error::new(
                 "NativeIntegrationError",
-                format!(
-                    "Native command '{unknown}' is not implemented or has invalid arguments. Run 'roster --help' to see available commands."
-                ),
+                format!("Native command is not implemented or has invalid arguments.\n{hint}"),
             )
             .coded("ROSTER_NATIVE_UNSUPPORTED"))
         }

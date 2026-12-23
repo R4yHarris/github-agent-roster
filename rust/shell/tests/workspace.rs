@@ -1,0 +1,706 @@
+use crate::json::Value;
+use crate::shell::agent::NLP_ORCHESTRATOR_SYSTEM_PROMPT;
+use crate::shell::workspace::{inspect_git_repo, repository_overview};
+use crate::shell::{
+    BoardDeliveryMode, ConversationTurn, NaturalLanguageTranslation, NlpComplexity, RepoEntry,
+    ShellAction, ShellSession, apply_surgical_file_edit, apply_verified_worktree_to_repo,
+    bootstrap_greenfield_repo, canonical_command, canonical_tool_call_signature,
+    classify_nlp_complexity, compact_nlp_messages, deep_inspect_repositories,
+    extract_referenced_project_number, extract_requested_deliverable_files, format_help,
+    is_workspace_inventory_ask, match_target_repositories, nlp_agent_tool_definitions,
+    normalize_and_validate_allowed_files, parse_natural_language_translation_json,
+    render_markdown_as_html_report, resolve_agent_path, translate_natural_language_command,
+};
+use crate::state::files;
+use crate::{Error, config, domain};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[tokio::test(flavor = "current_thread")]
+async fn question_scope_and_plan_keep_the_original_operator_text()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = std::env::temp_dir().join(format!("roster-ask-mode-{}", files::nonce()?));
+    files::create_private_directories(&root)?;
+    fs::write(root.join("README.md"), "Original text\n")?;
+    let mut session = ShellSession::new(&root, &root, &Value::object(vec![]), false)?;
+    session.config = config::defaults()?.as_value().clone();
+    let question = "How does README.md describe \u{1f680}?\n\n## Files allowed\n- README.md";
+    let answer = session.dispatch_line(question).await?;
+    assert!(matches!(answer, ShellAction::Continue(s) if s.contains("Original text")));
+    assert!(session.last_ask_file.is_none());
+    assert!(!session.pending_confirm);
+    let task = format!("{question}\n\n## Acceptance checks\n- README.md explains the launch");
+    let plan = session.dispatch_line(&format!("/plan {task}")).await?;
+    assert!(matches!(plan, ShellAction::Continue(s) if s.contains("Plan ready.")));
+    assert!(session.pending_confirm);
+    let path = session.last_ask_file.as_ref().ok_or("No Ask draft")?;
+    let saved =
+        crate::planning::intake::parse_issue_body(&Value::string(&fs::read_to_string(path)?))?;
+    assert_eq!(saved.ask.to_utf8()?, task);
+    session.dispatch_line("/stop").await?;
+    assert!(!session.pending_confirm);
+    assert_eq!(
+        fs::read_to_string(root.join("README.md"))?,
+        "Original text\n"
+    );
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn plan_never_creates_the_requested_workspace_file_before_confirmation()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = std::env::temp_dir().join(format!("roster-plan-{}", files::nonce()?));
+    files::create_private_directories(&root)?;
+    let env = Value::object(vec![(
+        "ROSTER_MACHINE_HOME",
+        Value::string(&root.display().to_string()),
+    )]);
+    let mut session = ShellSession::new(&root, &root, &env, false)?;
+    session.config = config::defaults()?.as_value().clone();
+    let target = root.join("DEPLOY_CHECKLIST.md");
+    let plan = session
+        .dispatch_line("/plan Make me a markdown file called DEPLOY_CHECKLIST.md in this directory")
+        .await?;
+    assert!(!target.exists());
+    assert!(matches!(plan, ShellAction::Continue(s) if s.contains("Plan ready.")));
+    assert!(!session.can_drain_queue());
+    session.dispatch_line("/stop").await?;
+    assert!(!target.exists());
+    assert!(session.can_drain_queue());
+    session
+        .dispatch_line("/plan Write a deployment checklist")
+        .await?;
+    assert!(session.pending_clarification.is_some());
+    session
+        .dispatch_line("Make a file named DEPLOY_CHECKLIST.md")
+        .await?;
+    assert!(session.pending_confirm);
+    assert!(
+        !root
+            .join(".roster")
+            .join("asks")
+            .join("clarification.json")
+            .exists()
+    );
+    session.dispatch_line("/stop").await?;
+    assert!(!target.exists());
+    session
+        .dispatch_line("/plan Make me a markdown file called DEPLOY_CHECKLIST.md in this directory")
+        .await?;
+    assert!(session.dispatch_line("/retry").await.is_err());
+    assert!(!target.exists());
+    let accepted = session.dispatch_line("").await?;
+    assert!(
+        matches!(accepted, ShellAction::Continue(s) if s.contains("Plan accepted.") && s.contains("Wrote file:"))
+    );
+    assert!(target.is_file());
+    assert!(!session.pending_confirm);
+    assert!(session.can_drain_queue());
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn local_delivery_applies_only_named_outputs_without_staging_or_removing_the_worktree()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = std::env::temp_dir().join(format!("roster-local-{}", files::nonce()?));
+    files::create_private_directories(&root)?;
+    assert!(
+        std::process::Command::new("git")
+            .current_dir(&root)
+            .args(["init", "--quiet"])
+            .status()?
+            .success()
+    );
+    fs::write(root.join(".gitignore"), "original")?;
+    assert!(bootstrap_greenfield_repo(&root)?);
+    assert!(!bootstrap_greenfield_repo(&root)?);
+    assert!(fs::read_to_string(root.join(".gitignore"))?.starts_with("original\n"));
+    let worktree = root.join(".worktrees").join("local-example");
+    files::create_private_directories(&worktree.join("docs"))?;
+    fs::write(
+        worktree.join("TASK.md"),
+        "# Task\n\n## Files allowed\n- `docs/REPORT.html`\n",
+    )?;
+    let report = worktree.join("docs").join("REPORT.html");
+    fs::write(&report, "<article>Reviewed bytes</article>\n")?;
+    fs::write(worktree.join("extra.txt"), "not permitted")?;
+    let copied = apply_verified_worktree_to_repo(&root, &worktree, None, "Local report")?;
+    assert_eq!(copied, ["docs/REPORT.html"]);
+    assert_eq!(
+        fs::read_to_string(&report)?,
+        "<article>Reviewed bytes</article>\n"
+    );
+    assert_eq!(
+        fs::read(root.join("docs").join("REPORT.html"))?,
+        fs::read(&report)?
+    );
+    assert!(!root.join("extra.txt").exists());
+    let tracked = std::process::Command::new("git")
+        .current_dir(&root)
+        .arg("ls-files")
+        .output()?;
+    assert!(tracked.status.success());
+    assert!(tracked.stdout.is_empty());
+    let target = root.join("docs").join("REPORT.html");
+    fs::hard_link(&target, root.join("another-name"))?;
+    fs::write(&report, "second version")?;
+    assert!(apply_verified_worktree_to_repo(&root, &worktree, None, "Local report").is_err());
+    assert_eq!(
+        fs::read_to_string(&target)?,
+        "<article>Reviewed bytes</article>\n"
+    );
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn compact_repository_summary_keeps_metrics_without_including_document_excerpts()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = std::env::temp_dir().join(format!("roster-overview-{}", files::nonce()?));
+    files::create_private_directories(&root.join("tests"))?;
+    fs::write(root.join("Cargo.toml"), "[workspace]\n")?;
+    fs::write(root.join("main.rs"), "fn main() {}\n")?;
+    fs::write(root.join("tests").join("sample.rs"), "")?;
+    fs::write(root.join("README.md"), "Example document body\n")?;
+    let full = deep_inspect_repositories(
+        &[inspect_git_repo(&root, false)],
+        &Value::object(vec![]),
+        None,
+    );
+    let overview = repository_overview(&root);
+    assert!(full.contains("Example document body"));
+    assert!(!overview.contains("Example document body"));
+    assert!(overview.contains("4 total tracked files | 1 source files | 1 test files"));
+    assert!(overview.contains("**Root Manifests & Tooling Configs**: Cargo.toml"));
+    let expected = full
+        .lines()
+        .filter(|line| {
+            [
+                "### Repository:",
+                "- **Kind**:",
+                "- **Metrics**:",
+                "- **Root Manifests",
+            ]
+            .iter()
+            .any(|prefix| line.starts_with(prefix))
+        })
+        .map(|line| {
+            line.trim_start_matches("### ")
+                .replacen("- ", "\u{2022} ", 1)
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(overview, expected);
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn workspace_inventory_delivers_markdown_file_for_windows_and_wsl_prompts()
+-> Result<(), Error> {
+    let root = std::env::temp_dir().join(format!(
+        "roster-inventory-test-{}-{}",
+        std::process::id(),
+        files::nonce()?
+    ));
+    let repos_dir = root.join("repos");
+    files::create_private_directories(&repos_dir)?;
+    let sample_repo = repos_dir.join("sample-repo");
+    files::create_private_directories(&sample_repo.join(".git"))?;
+
+    let env = Value::object(vec![
+        ("HOME", Value::string(&root.display().to_string())),
+        ("USERPROFILE", Value::string(&root.display().to_string())),
+    ]);
+    let mut session = ShellSession::new(&root, &root, &env, false)?;
+    session.config = config::defaults()?.as_value().clone();
+
+    let win_prompt = format!(
+        "What dev drives and repositories are on this windows PC, make me a nice markdown file with the list and state of them and place it in the current {} directory.",
+        root.display()
+    );
+    assert!(is_workspace_inventory_ask(&win_prompt)?);
+    let root_report = root.join("DEV_DRIVES_AND_REPOSITORIES.md");
+    session
+        .dispatch_line(&format!("/question {win_prompt}"))
+        .await?;
+    assert!(!root_report.exists());
+    let planned = root.join("INVENTORY.md");
+    session.dispatch_line("/plan Write a markdown file INVENTORY.md listing dev drives and repositories in the current directory.").await?;
+    assert!(session.pending_confirm);
+    assert!(!planned.exists());
+    assert!(session.dispatch_line("/run").await.is_err());
+    session.dispatch_line("").await?;
+    assert!(
+        fs::read_to_string(&planned)
+            .map_err(|e| Error::new("TestError", e.to_string()))?
+            .contains("sample-repo")
+    );
+    assert_eq!(session.display.get("review"), Some(&Value::Null));
+    let win_act = session.dispatch_line(&win_prompt).await?;
+    let ShellAction::Continue(win_out) = win_act else {
+        return Err(Error::new("TestError", "expected Continue"));
+    };
+    assert!(win_out.contains("Wrote markdown report:"));
+    assert!(root_report.is_file());
+    let report_text =
+        fs::read_to_string(&root_report).map_err(|e| Error::new("TestError", e.to_string()))?;
+    assert!(report_text.contains("# Development Drives & Git Repositories Inventory"));
+    assert!(report_text.contains("sample-repo"));
+
+    let wsl_prompt = "What dev drives and repositories are on this windows PC, make me a nice markdown file with the list and state of them and place it in the current ~/repos directory in wsl";
+    assert!(is_workspace_inventory_ask(wsl_prompt)?);
+    let wsl_act = session.dispatch_line(wsl_prompt).await?;
+    let ShellAction::Continue(wsl_out) = wsl_act else {
+        return Err(Error::new("TestError", "expected Continue"));
+    };
+    assert!(wsl_out.contains("Wrote markdown report:"));
+    let repos_report = repos_dir.join("DEV_DRIVES_AND_REPOSITORIES.md");
+    assert!(repos_report.is_file());
+
+    let nl_status = session
+        .dispatch_line("Please show me the current status")
+        .await?;
+    assert!(
+        matches!(nl_status, ShellAction::Continue(ref s) if s.contains("Translated natural language -> /status") && s.contains("State:"))
+    );
+
+    let nl_file_act = session
+        .dispatch_line("Make me a markdown file called DEPLOY_CHECKLIST.md in this directory")
+        .await?;
+    assert!(
+        matches!(nl_file_act, ShellAction::Continue(ref s) if s.contains("Wrote file:") && s.contains("DEPLOY_CHECKLIST.md"))
+    );
+    assert!(root.join("DEPLOY_CHECKLIST.md").is_file());
+
+    fs::remove_dir_all(&root).map_err(|e| Error::new("TestError", e.to_string()))?;
+    Ok(())
+}
+
+#[test]
+fn natural_language_translation_maps_commands_questions_and_delivery_tasks() -> Result<(), Error> {
+    assert_eq!(
+        translate_natural_language_command("Show me my fleet models"),
+        Some("/fleet list".to_owned())
+    );
+    assert_eq!(
+        translate_natural_language_command("Can you check openshell readiness?"),
+        Some("/doctor openshell".to_owned())
+    );
+    assert_eq!(
+        translate_natural_language_command("switch to aperture-dsv4"),
+        Some("/fleet use aperture-dsv4".to_owned())
+    );
+    assert_eq!(
+        translate_natural_language_command("list open github issues"),
+        Some("/issues".to_owned())
+    );
+    assert_eq!(
+        translate_natural_language_command("check for updates"),
+        Some("/update --check".to_owned())
+    );
+    assert_eq!(
+        translate_natural_language_command("update roster"),
+        Some("/update".to_owned())
+    );
+    assert_eq!(
+        translate_natural_language_command("show my project boards"),
+        Some("/board".to_owned())
+    );
+    assert_eq!(
+        translate_natural_language_command("show kanban board #9"),
+        Some("/board list 9".to_owned())
+    );
+    assert_eq!(
+        translate_natural_language_command("run kanban board #9"),
+        Some("/board run 9".to_owned())
+    );
+
+    let ws_files = vec!["README.md".to_owned(), "rust/shell.rs".to_owned()];
+    let parsed_task = parse_natural_language_translation_json(
+        r#"{"intent":"delivery_task","outcome":"Document natural language translation in README.md","files":["README.md"],"checks":["README.md documents natural language translation"]}"#,
+        "Add documentation on natural language translation",
+        true,
+        &ws_files,
+    );
+    let Some(NaturalLanguageTranslation::DeliveryTask {
+        structured_ask,
+        files,
+        ..
+    }) = parsed_task
+    else {
+        return Err(Error::new("TestError", "expected DeliveryTask"));
+    };
+    assert_eq!(files, vec!["README.md".to_owned()]);
+    assert!(structured_ask.contains("## Allowed Files\n- `README.md`"));
+    assert!(structured_ask.contains("## Acceptance checks\n- README.md documents"));
+    let classified = crate::planning::intake::classify(&Value::string(&structured_ask), None, &[])?;
+    assert_eq!(classified.get("kind"), Some(&Value::string("slice")));
+
+    let parsed_cmd = parse_natural_language_translation_json(
+        r#"{"intent":"command","command":"/fleet list"}"#,
+        "what models do I have",
+        true,
+        &ws_files,
+    );
+    assert_eq!(
+        parsed_cmd,
+        Some(NaturalLanguageTranslation::ShellCommand {
+            command: "/fleet list".to_owned(),
+            reason: "LLM command translation".to_owned(),
+        })
+    );
+
+    let sample_repos = vec![
+        RepoEntry {
+            name: "barberlytics".to_owned(),
+            path: "/home/user/repos/barberlytics".to_owned(),
+            kind: "Repository".to_owned(),
+            branch: "main".to_owned(),
+            state: "clean".to_owned(),
+            remote: "-".to_owned(),
+            last_commit: "-".to_owned(),
+            modified_epoch: 100,
+            modified_utc: "-".to_owned(),
+            linked_worktrees: Vec::new(),
+        },
+        RepoEntry {
+            name: "barberlytics-api".to_owned(),
+            path: "/home/user/repos/barberlytics-api".to_owned(),
+            kind: "Repository".to_owned(),
+            branch: "main".to_owned(),
+            state: "clean".to_owned(),
+            remote: "-".to_owned(),
+            last_commit: "-".to_owned(),
+            modified_epoch: 90,
+            modified_utc: "-".to_owned(),
+            linked_worktrees: Vec::new(),
+        },
+        RepoEntry {
+            name: "Riddle".to_owned(),
+            path: "/home/user/repos/Riddle".to_owned(),
+            kind: "Repository".to_owned(),
+            branch: "main".to_owned(),
+            state: "clean".to_owned(),
+            remote: "-".to_owned(),
+            last_commit: "-".to_owned(),
+            modified_epoch: 80,
+            modified_utc: "-".to_owned(),
+            linked_worktrees: Vec::new(),
+        },
+    ];
+    let matched = match_target_repositories(
+        "Can we dig into the barberylitcs repo and do an analysis of how compliant it is",
+        &sample_repos,
+        Path::new("/home/user/repos"),
+    );
+    assert_eq!(matched.len(), 2);
+    assert_eq!(matched[0].name, "barberlytics");
+    assert_eq!(matched[1].name, "barberlytics-api");
+    let misses = match_target_repositories("zarbzrlyticx", &sample_repos, Path::new("unused"));
+    assert!(misses.is_empty());
+
+    let tools_arr = nlp_agent_tool_definitions();
+    let Some(items) = domain::items(&tools_arr) else {
+        return Err(Error::new("TestError", "expected tools array"));
+    };
+    assert_eq!(items.len(), 11);
+
+    let resolved_riddle = resolve_agent_path(
+        "Riddle/Directory.Build.props",
+        Path::new("/home/user"),
+        &sample_repos,
+        &Value::object(Vec::new()),
+    );
+    assert_eq!(
+        resolved_riddle,
+        PathBuf::from("/home/user/repos/Riddle").join("Directory.Build.props")
+    );
+
+    let normalized = normalize_and_validate_allowed_files(
+        Path::new(env!("CARGO_MANIFEST_DIR")),
+        &[
+            "README.md".to_owned(),
+            "3D Objects/bad path.txt".to_owned(),
+            "shell.rs".to_owned(),
+        ],
+    );
+    assert!(normalized.contains(&"README.md".to_owned()));
+    assert!(normalized.contains(&"rust/shell.rs".to_owned()));
+    assert!(!normalized.iter().any(|p| p.contains(' ')));
+
+    assert_eq!(
+        classify_nlp_complexity("What repos are on the D drive?"),
+        NlpComplexity::Fast
+    );
+    assert_eq!(
+        classify_nlp_complexity(
+            "Analyze the compliance and security of the Riddle repo and write a report"
+        ),
+        NlpComplexity::Standard
+    );
+    assert_eq!(
+        classify_nlp_complexity("Perform a deep architecture review of the runtime --deep"),
+        NlpComplexity::Deep
+    );
+
+    let sig1 = canonical_tool_call_signature(
+        "read_file",
+        &Value::object(vec![
+            ("path", Value::string("rust/shell.rs")),
+            ("start_line", Value::Number(1.0)),
+        ]),
+    );
+    let sig2 = canonical_tool_call_signature(
+        "read_file",
+        &Value::object(vec![
+            ("start_line", Value::Number(1.0)),
+            ("path", Value::string("rust/shell.rs")),
+        ]),
+    );
+    assert_eq!(sig1, sig2);
+
+    let mut msgs = vec![
+        Value::object(vec![
+            ("role", Value::string("system")),
+            ("content", Value::string(NLP_ORCHESTRATOR_SYSTEM_PROMPT)),
+        ]),
+        Value::object(vec![
+            ("role", Value::string("tool")),
+            ("tool_call_id", Value::string("c1")),
+            ("name", Value::string("read_file")),
+            ("content", Value::string(&"x".repeat(900))),
+        ]),
+        Value::object(vec![
+            ("role", Value::string("tool")),
+            ("tool_call_id", Value::string("c2")),
+            ("name", Value::string("read_file")),
+            ("content", Value::string(&"y".repeat(900))),
+        ]),
+        Value::object(vec![
+            ("role", Value::string("tool")),
+            ("tool_call_id", Value::string("c3")),
+            ("name", Value::string("read_file")),
+            ("content", Value::string(&"z".repeat(900))),
+        ]),
+        Value::object(vec![
+            ("role", Value::string("tool")),
+            ("tool_call_id", Value::string("c4")),
+            ("name", Value::string("read_file")),
+            ("content", Value::string("short1")),
+        ]),
+        Value::object(vec![
+            ("role", Value::string("tool")),
+            ("tool_call_id", Value::string("c5")),
+            ("name", Value::string("read_file")),
+            ("content", Value::string("short2")),
+        ]),
+    ];
+    let pruned = compact_nlp_messages(&mut msgs, 16_384);
+    assert_eq!(pruned, 3);
+    assert_eq!(
+        msgs[0]
+            .get("content")
+            .and_then(Value::as_string)
+            .and_then(|t| t.to_utf8().ok())
+            .as_deref(),
+        Some(NLP_ORCHESTRATOR_SYSTEM_PROMPT)
+    );
+
+    let edit_dir = std::env::temp_dir().join(format!(
+        "roster-edit-test-{}-{}",
+        std::process::id(),
+        files::nonce()?
+    ));
+    files::create_private_directories(&edit_dir)?;
+    let agents_file = edit_dir.join("AGENTS.md");
+    fs::write(
+        &agents_file,
+        "# Local Agents Guide\nAlways run unit tests.\n",
+    )
+    .map_err(|e| Error::new("TestError", e.to_string()))?;
+    let target_file = edit_dir.join("sample.txt");
+    fs::write(&target_file, "line one\nline two\nline three\n")
+        .map_err(|e| Error::new("TestError", e.to_string()))?;
+
+    let env = Value::object(vec![
+        ("HOME", Value::string(&edit_dir.display().to_string())),
+        (
+            "USERPROFILE",
+            Value::string(&edit_dir.display().to_string()),
+        ),
+    ]);
+    let mut edit_session = ShellSession::new(&edit_dir, &edit_dir, &env, false)?;
+    let (old_l, new_l) =
+        apply_surgical_file_edit(&target_file, "line two", "line 2 updated", &edit_session)
+            .map_err(|e| Error::new("TestError", e))?;
+    assert_eq!((old_l, new_l), (1, 1));
+    let edited_body =
+        fs::read_to_string(&target_file).map_err(|e| Error::new("TestError", e.to_string()))?;
+    assert_eq!(edited_body, "line one\nline 2 updated\nline three\n");
+    assert!(apply_surgical_file_edit(&target_file, "missing text", "x", &edit_session).is_err());
+    assert!(
+        apply_surgical_file_edit(&edit_dir.join("agent-policy.yml"), "a", "b", &edit_session)
+            .is_err()
+    );
+
+    let hint1 = edit_session.collect_subdirectory_context_hint(&target_file, &[]);
+    assert!(hint1.is_some_and(|h| h.contains("Always run unit tests.")));
+    let hint2 = edit_session.collect_subdirectory_context_hint(&target_file, &[]);
+    assert!(hint2.is_none());
+
+    edit_session.conversation_turns.push(ConversationTurn {
+        user: "Turn 1".to_owned(),
+        tool_summary: "read_file".to_owned(),
+        assistant: "Result 1".to_owned(),
+        target_repo: Some("Riddle".to_owned()),
+    });
+    edit_session.conversation_turns.push(ConversationTurn {
+        user: "Turn 2".to_owned(),
+        tool_summary: "search_text".to_owned(),
+        assistant: "Result 2".to_owned(),
+        target_repo: Some("Riddle".to_owned()),
+    });
+    edit_session.conversation_turns.push(ConversationTurn {
+        user: "Turn 3".to_owned(),
+        tool_summary: "edit_file".to_owned(),
+        assistant: "Result 3".to_owned(),
+        target_repo: Some("Riddle".to_owned()),
+    });
+    let (before_c, after_c, _) = edit_session.compact_conversation_history(true);
+    assert_eq!(before_c, 3);
+    assert_eq!(after_c, 1);
+
+    let _ = fs::remove_dir_all(&edit_dir);
+    Ok(())
+}
+
+#[test]
+fn board_command_and_greenfield_bootstrap_and_nlp_tools_preserve_contracts() -> Result<(), Error> {
+    assert_eq!(canonical_command("kanban"), "board");
+    let board_help = format_help("/board").ok_or_else(|| Error::new("TestError", "board"))?;
+    assert!(board_help.contains("GitHub Project v2 Kanban board"));
+    let tools_json = nlp_agent_tool_definitions().json();
+    assert!(tools_json.contains("\"write_file\""));
+    assert!(tools_json.contains("\"run_check\""));
+    assert!(tools_json.contains("\"manage_project_board\""));
+
+    let gf_dir = std::env::temp_dir().join(format!(
+        "roster-gf-test-{}-{}",
+        std::process::id(),
+        files::nonce()?
+    ));
+    files::create_private_directories(&gf_dir.join(".git"))?;
+    let bootstrapped = bootstrap_greenfield_repo(&gf_dir)?;
+    assert!(bootstrapped);
+    assert!(gf_dir.join(".gitignore").is_file());
+    assert!(gf_dir.join("AGENTS.md").is_file());
+    let gi = fs::read_to_string(gf_dir.join(".gitignore"))
+        .map_err(|e| Error::new("TestError", e.to_string()))?;
+    assert!(gi.contains("/TASK.md"));
+    assert!(gi.contains(".roster/locks/run.lock"));
+    let _ = fs::remove_dir_all(&gf_dir);
+
+    let extracted = extract_requested_deliverable_files(
+        "Create package.json, src/components.mjs, src/generator.mjs, tests/builder.test.mjs, HUMAN_ACTION_CHECKLIST.md, and dist/index.html on GitHub Project #11 (navigate to NameCheap.com).",
+    );
+    assert!(extracted.contains(&"package.json".to_owned()));
+    assert!(extracted.contains(&"src/components.mjs".to_owned()));
+    assert!(extracted.contains(&"tests/builder.test.mjs".to_owned()));
+    assert!(extracted.contains(&"HUMAN_ACTION_CHECKLIST.md".to_owned()));
+    assert!(!extracted.contains(&"dist/index.html".to_owned()));
+    assert!(!extracted.contains(&"NameCheap.com".to_owned()));
+    assert_eq!(
+        extract_referenced_project_number("Work to completion on GitHub Project #11."),
+        Some(11)
+    );
+
+    let html_out = render_markdown_as_html_report(
+        "Barberlytics",
+        "# Executive Summary\n\n## Architecture & Scores\n\n| Dimension | Score |\n| --- | --- |\n| Maintainability | 95/100 |\n\n- Zero inline comments\n",
+        "### Repository: `Barberlytics`\n- **Metrics**: 120 total tracked files\n",
+    );
+    assert!(html_out.starts_with("<!DOCTYPE html>"));
+    assert!(html_out.contains("Barberlytics — Engineering &amp; Compliance Evaluation Report"));
+    assert!(
+        html_out.contains("<th>Maintainability</th>")
+            || html_out.contains("<td>Maintainability</td>")
+    );
+    assert!(html_out.contains("Automated Repository Inspection Evidence"));
+
+    assert_eq!(
+        translate_natural_language_command("check my auth status"),
+        Some("/auth status".to_owned())
+    );
+    assert_eq!(
+        translate_natural_language_command("check permissions status"),
+        Some("/permissions status".to_owned())
+    );
+    assert_eq!(
+        translate_natural_language_command("reset project board #10"),
+        Some("/board reset 10".to_owned())
+    );
+
+    let perm_dir = std::env::temp_dir().join(format!(
+        "roster-perm-test-{}-{}",
+        std::process::id(),
+        files::nonce()?
+    ));
+    files::create_private_directories(&perm_dir)?;
+    let env = Value::object(vec![
+        ("HOME", Value::string(&perm_dir.display().to_string())),
+        (
+            "USERPROFILE",
+            Value::string(&perm_dir.display().to_string()),
+        ),
+    ]);
+    let mut perm_session = ShellSession::new(&perm_dir, &perm_dir, &env, false)?;
+    let auth_out = perm_session.handle_auth_command("status")?;
+    assert!(auth_out.contains("Authentication & Credential Status:"));
+    let perm_out = perm_session.handle_permissions_command("prompt")?;
+    assert!(perm_out.contains("Permission gate mode: prompt"));
+    assert_eq!(perm_session.permission_mode, "prompt");
+    assert_eq!(
+        BoardDeliveryMode::from_args("16"),
+        BoardDeliveryMode::DirectTrunk
+    );
+    assert_eq!(
+        BoardDeliveryMode::from_args("16 --review-before-post"),
+        BoardDeliveryMode::StageForReview
+    );
+    assert_eq!(
+        BoardDeliveryMode::from_args("16 --pr"),
+        BoardDeliveryMode::ForkPullRequest {
+            draft: false,
+            auto_merge: false
+        }
+    );
+    assert_eq!(
+        BoardDeliveryMode::from_args("16 --draft-pr --merge"),
+        BoardDeliveryMode::ForkPullRequest {
+            draft: true,
+            auto_merge: true
+        }
+    );
+    fs::write(
+        perm_dir.join("AI_POLICY.md"),
+        "This project requires a human in the loop. Autonomous agents are not allowed to be used for contributing to this project.\n",
+    )
+    .map_err(|e| Error::new("TestError", e.to_string()))?;
+    fs::write(
+        perm_dir.join("rustfmt.toml"),
+        "max_width = 79\nuse_small_heuristics = \"max\"\n",
+    )
+    .map_err(|e| Error::new("TestError", e.to_string()))?;
+    let discovered = crate::execution::context::discover_consumer_repo_rules(&perm_dir)
+        .ok_or_else(|| Error::new("TestError", "expected consumer repo rules"))?
+        .to_utf8()?;
+    assert!(discovered.contains("max_width = 79"));
+    assert!(discovered.contains("AI_POLICY.md"));
+    let rev_out = perm_session.handle_review_command("--compliance")?;
+    assert!(rev_out.contains("Human-in-the-loop required; autonomous upstream PRs are prohibited"));
+    let _ = fs::remove_dir_all(&perm_dir);
+    Ok(())
+}

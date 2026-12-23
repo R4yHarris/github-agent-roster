@@ -1,0 +1,246 @@
+mod ask;
+mod board;
+mod catalog;
+mod feedback;
+mod media;
+mod model;
+mod queue;
+mod recovery;
+mod session;
+mod settings;
+mod status;
+mod workspace;
+
+use crate::Error;
+use crate::shell::{ShellAction, ShellSession};
+use recovery::Checkpoint;
+
+pub use catalog::{
+    COMMAND_GROUPS, CommandPage, canonical_command, commands, complete_command, format_help,
+};
+pub use feedback::{SHELL_EVALUATION_USAGE, ShellEvaluation, parse_shell_evaluation_args};
+
+pub(super) fn unknown_command() -> Error {
+    Error::new("Error", "Unknown command. /help lists commands.")
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Verb {
+    Quit,
+    Help,
+    Clear,
+    Compact,
+    Route,
+    Paste,
+    Copy,
+    Export,
+    Voice,
+    Update,
+    Redraw,
+    Statusbar,
+    Debug,
+    History,
+    Context,
+    Usage,
+    Status,
+    Model,
+    Effort,
+    Provider,
+    Fleet,
+    Config,
+    Vault,
+    Doctor,
+    Stats,
+    Learn,
+    Recommend,
+    Eval,
+    Log,
+    Queue,
+    Clarify,
+    Question,
+    Btw,
+    Ask,
+    Plan,
+    Map,
+    Diff,
+    Worktrees,
+    Recap,
+    Board,
+    Issues,
+    Issue,
+    Remediate,
+    Publish,
+    Stop,
+    Batch,
+    Steer,
+    Checkpoint(Checkpoint),
+    Resume,
+    Waves,
+    Run,
+    Review,
+    Retry,
+    Auth,
+    Verbosity,
+    Permissions,
+}
+
+pub(super) struct Command<'a> {
+    verb: Verb,
+    args: &'a str,
+}
+
+impl<'a> Command<'a> {
+    pub(super) fn parse(line: &'a str) -> Option<Self> {
+        let body = line.strip_prefix('/')?;
+        let (name, args) = body
+            .split_once(|ch| matches!(ch, ' ' | '\t'..='\r'))
+            .unwrap_or((body, ""));
+        let verb = match canonical_command(name) {
+            "quit" => Verb::Quit,
+            "help" => Verb::Help,
+            "clear" => Verb::Clear,
+            "compact" => Verb::Compact,
+            "route" => Verb::Route,
+            "paste" => Verb::Paste,
+            "copy" => Verb::Copy,
+            "export" => Verb::Export,
+            "voice" => Verb::Voice,
+            "update" => Verb::Update,
+            "redraw" => Verb::Redraw,
+            "statusbar" => Verb::Statusbar,
+            "debug" => Verb::Debug,
+            "history" => Verb::History,
+            "context" => Verb::Context,
+            "usage" => Verb::Usage,
+            "status" => Verb::Status,
+            "model" => Verb::Model,
+            "effort" => Verb::Effort,
+            "provider" => Verb::Provider,
+            "fleet" => Verb::Fleet,
+            "config" => Verb::Config,
+            "vault" => Verb::Vault,
+            "doctor" => Verb::Doctor,
+            "stats" => Verb::Stats,
+            "learn" => Verb::Learn,
+            "recommend" => Verb::Recommend,
+            "eval" => Verb::Eval,
+            "log" => Verb::Log,
+            "queue" => Verb::Queue,
+            "clarify" => Verb::Clarify,
+            "question" => Verb::Question,
+            "btw" => Verb::Btw,
+            "ask" => Verb::Ask,
+            "plan" => Verb::Plan,
+            "map" => Verb::Map,
+            "diff" => Verb::Diff,
+            "worktrees" => Verb::Worktrees,
+            "recap" => Verb::Recap,
+            "board" => Verb::Board,
+            "issues" => Verb::Issues,
+            "issue" => Verb::Issue,
+            "remediate" => Verb::Remediate,
+            "publish" => Verb::Publish,
+            "stop" => Verb::Stop,
+            "batch" => Verb::Batch,
+            "steer" => Verb::Steer,
+            "checkpoints" => Verb::Checkpoint(Checkpoint::List),
+            "rewind" if name == "undo" => Verb::Checkpoint(Checkpoint::Undo),
+            "rewind" => Verb::Checkpoint(Checkpoint::Rewind),
+            "resume" => Verb::Resume,
+            "waves" => Verb::Waves,
+            "run" => Verb::Run,
+            "review" => Verb::Review,
+            "retry" => Verb::Retry,
+            "auth" => Verb::Auth,
+            "verbosity" => Verb::Verbosity,
+            "permissions" => Verb::Permissions,
+            _ => return None,
+        };
+        Some(Self {
+            verb,
+            args: args.trim(),
+        })
+    }
+
+    pub(super) fn starts_work(&self) -> bool {
+        matches!(
+            self.verb,
+            Verb::Run | Verb::Retry | Verb::Ask | Verb::Question | Verb::Plan
+        ) || (self.verb == Verb::Queue && self.args == "run")
+            || (self.verb == Verb::Clarify && !matches!(self.args, "" | "show" | "cancel"))
+    }
+
+    pub(super) fn ask_text(&self) -> Option<&'a str> {
+        (self.verb == Verb::Ask).then_some(self.args)
+    }
+}
+
+impl ShellSession {
+    pub(super) async fn dispatch_command(
+        &mut self,
+        command: Command<'_>,
+    ) -> Result<ShellAction, Error> {
+        let Command { verb, args } = command;
+        match verb {
+            Verb::Quit => self.command_quit(args),
+            Verb::Help => self.command_help(args),
+            Verb::Clear => self.command_clear(args),
+            Verb::Compact => self.command_compact(args),
+            Verb::Route => self.command_route(args),
+            Verb::Paste => self.command_paste(args),
+            Verb::Copy => self.command_copy(args),
+            Verb::Export => self.command_export(args),
+            Verb::Voice => self.command_voice(args).await,
+            Verb::Update => self.command_update(args),
+            Verb::Redraw => self.command_redraw(args),
+            Verb::Statusbar => self.command_statusbar(args),
+            Verb::Debug => self.command_debug(args),
+            Verb::History => self.command_history(args),
+            Verb::Context => self.command_context(args),
+            Verb::Usage => self.command_usage(args),
+            Verb::Status => self.command_status(args).await,
+            Verb::Model => self.command_model(args).await,
+            Verb::Effort => self.command_effort(args),
+            Verb::Provider => self.command_provider(args),
+            Verb::Fleet => self.command_fleet(args).await,
+            Verb::Config => self.command_config(args).await,
+            Verb::Vault => self.command_vault(args),
+            Verb::Doctor => self.command_doctor(args).await,
+            Verb::Stats => self.command_stats(args).await,
+            Verb::Learn => self.command_learn(args),
+            Verb::Recommend => self.command_recommend(args).await,
+            Verb::Eval => self.command_eval(args).await,
+            Verb::Log => self.command_log(args),
+            Verb::Queue => self.command_queue(args).await,
+            Verb::Clarify => self.command_clarify(args).await,
+            Verb::Question => self.command_question(args).await,
+            Verb::Btw => self.command_btw(args).await,
+            Verb::Ask => self.command_ask(args).await,
+            Verb::Plan => self.command_plan(args).await,
+            Verb::Map => self.command_map(args),
+            Verb::Diff => self.command_diff(args),
+            Verb::Worktrees => self.command_worktrees(args),
+            Verb::Recap => self.command_recap(args),
+            Verb::Board => self.command_board(args).await,
+            Verb::Issues => self.command_issues(args),
+            Verb::Issue => self.command_issue(args),
+            Verb::Remediate => self.command_remediate(args),
+            Verb::Publish => self.command_publish(args),
+            Verb::Stop => self.command_stop(args),
+            Verb::Batch => Err(Error::new(
+                "Error",
+                "One seat at a time. Worktrees are isolated.",
+            )),
+            Verb::Steer => self.command_steer(args),
+            Verb::Checkpoint(action) => self.command_checkpoints(action, args),
+            Verb::Resume => self.command_resume(args),
+            Verb::Waves => self.command_waves(args),
+            Verb::Run => self.command_run(args).await,
+            Verb::Review => self.command_review(args),
+            Verb::Retry => self.command_retry(args).await,
+            Verb::Auth => self.command_auth(args),
+            Verb::Verbosity => self.command_verbosity(args),
+            Verb::Permissions => self.command_permissions(args),
+        }
+    }
+}

@@ -283,6 +283,10 @@ pub struct Requirements {
 }
 
 impl Requirements {
+    pub(crate) fn require_scope(&self) -> Result<(), Error> {
+        require_scope(&self.files, self.output_directory.as_deref())
+    }
+
     pub fn as_value(&self) -> Value {
         let mut fields = vec![
             ("files", strings(&self.files)),
@@ -316,11 +320,24 @@ impl Requirements {
 
 pub fn requirements(input: &Value, allow_missing: bool) -> Result<Requirements, Error> {
     let ask = clean_ask(input)?;
+    requirements_for(&ask, allow_missing)
+}
+
+fn require_scope(files: &[String], directory: Option<&str>) -> Result<(), Error> {
+    if files.is_empty() && directory.is_none() {
+        return Err(Error::type_error(
+            "Ask must name or declare allowed files before TASK can validate; no file scope will be invented",
+        ));
+    }
+    Ok(())
+}
+
+fn requirements_for(ask: &str, allow_missing: bool) -> Result<Requirements, Error> {
     let explicit = list_in_ask(
-        &ask,
+        ask,
         "(?:Files allowed|Allowed files|Scope & Files Allowed|Scope and Files Allowed|files_allowed|allowed_files)",
     )?;
-    let output_directory = task::output_directory(&ask)?;
+    let output_directory = task::output_directory(ask)?;
     let files = if let Some(explicit) = &explicit {
         let input = strings(explicit);
         task::checked_list(Some(&input), "Files allowed", 32)?
@@ -328,13 +345,13 @@ pub fn requirements(input: &Value, allow_missing: bool) -> Result<Requirements, 
             .map(task::allowed_file)
             .collect::<Result<Vec<_>, _>>()?
     } else {
-        let source = without_reference_urls(&ask)?;
+        let source = without_reference_urls(ask)?;
         let mut files = Vec::new();
         for entry in regex(r"(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+\.(?:rs|toml|mjs|cjs|js|jsx|ts|tsx|mts|cts|json|yml|yaml|md|css|html|svg|xml|bicep|txt|sh|ps1|py|cs|csproj|slnx|sln|props|targets|java|kt|kts|gradle|go)")?.find_iter(&source) {
             let file = entry.as_str();
             if task::allowed_file(&value(file)).is_err()
                 || output_directory.as_deref() == Some(file)
-                || matches(&format!(r"node --test(?:\s+\S+)*\s+{}\b", regex_lite::escape(file)), &ask)?
+                || matches(&format!(r"node --test(?:\s+\S+)*\s+{}\b", regex_lite::escape(file)), ask)?
                 || output_directory.as_ref().is_some_and(|directory| !file.starts_with(&format!("{directory}/")))
             {
                 continue;
@@ -348,12 +365,10 @@ pub fn requirements(input: &Value, allow_missing: bool) -> Result<Requirements, 
         }
         distinct(files)
     };
-    if files.is_empty() && output_directory.is_none() && !allow_missing {
-        return Err(Error::type_error(
-            "Ask must name or declare allowed files before TASK can validate; no file scope will be invented",
-        ));
+    if !allow_missing {
+        require_scope(&files, output_directory.as_deref())?;
     }
-    let outcomes = list_in_ask(&ask, "Outcomes")?;
+    let outcomes = list_in_ask(ask, "Outcomes")?;
     let requires_run = explicit.is_none() || outcomes.as_ref().map_or(1, Vec::len) != 1;
     Ok(Requirements {
         files,
@@ -398,9 +413,62 @@ pub fn classify(
     title: Option<&Text>,
     files_allowed: &[String],
 ) -> Result<Value, Error> {
+    let result = classify_input(input, title, files_allowed)?;
+    Ok(Value::object(vec![
+        ("kind", Value::string(result.kind.as_str())),
+        (
+            "specKind",
+            result.spec_kind.map_or(Value::Null, Value::string),
+        ),
+        ("reason", Value::string(result.reason)),
+    ]))
+}
+
+pub(crate) struct ClassifiedAsk {
+    pub text: String,
+    pub requirements: Requirements,
+    pub kind: Kind,
+    spec_kind: Option<&'static str>,
+    reason: &'static str,
+}
+
+const ACCEPTANCE_HEADING: &str =
+    r"(?im)^(?:#{1,6}\s*)?acceptance(?:\s+(?:checks|criteria))?\s*:?\s*$";
+
+impl ClassifiedAsk {
+    pub(crate) fn repository_question(&self) -> Result<bool, Error> {
+        if self.spec_kind != Some("question") {
+            return Ok(false);
+        }
+        let scope = &self.requirements;
+        let executable = scope.explicit
+            && !scope.files.is_empty()
+            && scope.outcomes.as_ref().map_or(1, Vec::len) <= 1
+            && Regex::new(ACCEPTANCE_HEADING)
+                .map_err(|error| Error::new("Error", error.to_string()))?
+                .is_match(&self.text);
+        Ok(!executable)
+    }
+}
+
+pub(crate) fn classify_ask(text: &str) -> Result<ClassifiedAsk, Error> {
+    let mut request = classify_input(&Value::string(text), None, &[])?;
+    if !request.text.is_ascii() {
+        request.text = decode(&request.text).to_utf8()?;
+    }
+    Ok(request)
+}
+
+fn classify_input(
+    input: &Value,
+    title: Option<&Text>,
+    files_allowed: &[String],
+) -> Result<ClassifiedAsk, Error> {
     let ask = clean_ask(input)?;
-    let combined = title.map_or_else(|| ask.clone(), |title| format!("{}\n{ask}", encode(title)));
-    let requirements = requirements(&value(&combined), true)?;
+    let requirements = match title {
+        Some(title) => requirements(&value(&format!("{}\n{ask}", encode(title))), true)?,
+        None => requirements_for(&ask, true)?,
+    };
     let source = regex(r"(?s)<!--.*?-->")?.replace_all(&ask, "");
     let mut lead = String::new();
     for line in source.split('\n') {
@@ -433,27 +501,10 @@ pub fn classify(
             r"\b(?:add|build|create|develop|deliver|launch|implement|fix|update|change|remove|delete|replace|rewrite|refactor|rename|edit|make|write|generate|save|place|put|produce|export|draft)\b",
             &summary,
         )?;
-    let result = |kind: Kind, reason: &str| {
-        Value::object(vec![
-            ("kind", Value::string(kind.as_str())),
-            (
-                "specKind",
-                if incident {
-                    Value::string("incident")
-                } else if question {
-                    Value::string("question")
-                } else {
-                    match kind {
-                        Kind::Slice => Value::string("slice"),
-                        Kind::Feature => Value::string("story"),
-                        Kind::Initiative => Value::string("epic"),
-                        Kind::Clarify => Value::Null,
-                    }
-                },
-            ),
-            ("reason", Value::string(reason)),
-        ])
-    };
+    let bounded = requirements.explicit
+        && !requirements.files.is_empty()
+        && requirements.outcomes.as_ref().map_or(1, Vec::len) <= 1
+        && matches(ACCEPTANCE_HEADING, &ask)?;
     let explicit_epic = matches(
         r"(?im)^(?:#{1,6}\s*)?(?:epic|initiative)(?:\s+outcome)?\s*:?\s*$",
         &ask,
@@ -467,66 +518,76 @@ pub fn classify(
     let multi = regex(
         r"^(?:initiative\b|(?:plan|deliver|launch|build|create)\b.*\b(?:multi-wave|multi-team|initiative)\b)",
     )?;
-    if explicit_epic
+    let (kind, reason) = if explicit_epic
         || requirements.outcomes.as_ref().map_or(0, Vec::len) > 5
         || directives
             .iter()
             .any(|line| initiative.is_match(line) || multi.is_match(line))
     {
-        return Ok(result(
+        (
             Kind::Initiative,
             if explicit_epic {
                 "Explicit epic or initiative outcome needs an issue plan"
             } else {
                 "Whole-system or multi-wave outcome needs an issue plan"
             },
-        ));
-    }
-    let one_liner = matches(
-        r"\b(?:readme(?:\.md)?\b.*\bone[- ]liner?\b|one[- ]liner?\b.*\breadme(?:\.md)?)\b",
-        &summary,
-    )?;
-    let acceptance = matches(
-        r"(?im)^(?:#{1,6}\s*)?acceptance(?:\s+(?:checks|criteria))?\s*:?\s*$",
-        &ask,
-    )?;
-    if requirements.explicit
-        && !requirements.files.is_empty()
-        && acceptance
-        && requirements.outcomes.as_ref().map_or(1, Vec::len) <= 1
-    {
-        return Ok(result(
+        )
+    } else if bounded {
+        (
             Kind::Slice,
             "Human-declared allow-list, one outcome, and acceptance checks make an executable slice",
-        ));
-    }
-    let feature = regex(
-        r"^(?:feature\b|(?:add|build|create|implement|deliver)\b.*\b(?:feature|end-to-end|multi-component)\b)",
-    )?;
-    if requirements.outcomes.as_ref().map_or(1, Vec::len) > 1
-        || !one_liner && directives.iter().any(|line| feature.is_match(line))
-    {
-        return Ok(result(
-            Kind::Feature,
-            "Feature or multiple outcomes need child issue drafts",
-        ));
-    }
-    if !requirements.files.is_empty() || !files_allowed.is_empty() || one_liner {
-        return Ok(result(
-            Kind::Slice,
-            "One bounded, named-file outcome can use the sequential seats",
-        ));
-    }
-    if requirements.output_directory.is_some() {
-        return Ok(result(
-            Kind::Slice,
-            "One explicit relative output directory bounds planner-chosen files for the sequential seats",
-        ));
-    }
-    Ok(result(
-        Kind::Clarify,
-        "The Ask lacks executable file scope or a clear planning outcome",
-    ))
+        )
+    } else {
+        let one_liner = matches(
+            r"\b(?:readme(?:\.md)?\b.*\bone[- ]liner?\b|one[- ]liner?\b.*\breadme(?:\.md)?)\b",
+            &summary,
+        )?;
+        let feature = regex(
+            r"^(?:feature\b|(?:add|build|create|implement|deliver)\b.*\b(?:feature|end-to-end|multi-component)\b)",
+        )?;
+        if requirements.outcomes.as_ref().map_or(1, Vec::len) > 1
+            || !one_liner && directives.iter().any(|line| feature.is_match(line))
+        {
+            (
+                Kind::Feature,
+                "Feature or multiple outcomes need child issue drafts",
+            )
+        } else if !requirements.files.is_empty() || !files_allowed.is_empty() || one_liner {
+            (
+                Kind::Slice,
+                "One bounded, named-file outcome can use the sequential seats",
+            )
+        } else if requirements.output_directory.is_some() {
+            (
+                Kind::Slice,
+                "One explicit relative output directory bounds planner-chosen files for the sequential seats",
+            )
+        } else {
+            (
+                Kind::Clarify,
+                "The Ask lacks executable file scope or a clear planning outcome",
+            )
+        }
+    };
+    let spec_kind = if incident {
+        Some("incident")
+    } else if question {
+        Some("question")
+    } else {
+        match kind {
+            Kind::Slice => Some("slice"),
+            Kind::Feature => Some("story"),
+            Kind::Initiative => Some("epic"),
+            Kind::Clarify => None,
+        }
+    };
+    Ok(ClassifiedAsk {
+        text: ask,
+        requirements,
+        kind,
+        spec_kind,
+        reason,
+    })
 }
 
 pub fn ambiguous(input: &Value) -> Result<Value, Error> {

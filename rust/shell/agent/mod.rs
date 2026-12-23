@@ -1,0 +1,38 @@
+mod checks;
+mod completion;
+mod context;
+mod edit;
+mod input;
+mod response;
+mod routing;
+mod schema;
+mod tools;
+mod translation;
+mod turn;
+
+use super::{ShellSession, session::Verbosity};
+use std::io::Write;
+
+#[cfg(test)]
+pub(super) use context::NLP_ORCHESTRATOR_SYSTEM_PROMPT;
+pub(super) use translation::{
+    collect_workspace_file_map, is_direct_file_creation_request, model_read_only_command,
+};
+
+pub use context::{
+    NlpComplexity, canonical_tool_call_signature, classify_nlp_complexity, compact_nlp_messages,
+    estimate_messages_tokens, extract_referenced_project_number,
+    extract_requested_deliverable_files,
+};
+pub use edit::{apply_surgical_file_edit, check_written_file_syntax, is_protected_agent_edit_path};
+pub use schema::nlp_agent_tool_definitions;
+pub use translation::{NaturalLanguageTranslation, parse_natural_language_translation_json};
+
+impl ShellSession {
+    fn agent_progress(&self, message: &str) {
+        if self.live_output && self.verbosity != Verbosity::Quiet {
+            let _ = writeln!(std::io::stdout(), "  -> {message}");
+            let _ = std::io::stdout().flush();
+        }
+    }
+}

@@ -24,19 +24,33 @@ configuration (`config.yml`, `fleet.yml`, `capabilities.yml`, `vault/`, and
 curl -fsSL https://raw.githubusercontent.com/R4yHarris/github-agent-roster/main/install.sh | bash
 ```
 
-**Windows PowerShell:**
+**Windows x64 or ARM64 (PowerShell 7, Git and matching MSVC C++ tools):**
 
 ```powershell
 irm https://raw.githubusercontent.com/R4yHarris/github-agent-roster/main/install.ps1 | iex
 ```
 
-*(Or run `./install.sh` / `.\install.ps1` directly from a local checkout.)*
+*(Or run `bash ./install.sh` / `.\install.ps1` from a local checkout.)*
 
-What the single-command installer does automatically:
-1. Installs any missing OS and toolchain prerequisites (`build-essential`, `pkg-config`, `libssl-dev`, `git`, `curl`, `rustup`, and Node 20 via `nvm` on Linux/WSL 2/macOS; Rust toolchain and Node 20 detection on Windows).
-2. Clones `github-agent-roster` (with the pinned `vendor/github-agent-contracts` submodule and `core.autocrlf=false`) into `~/.roster/installation` and compiles the native release `roster` binary into `~/.local/bin/roster` and `~/.roster/bin/roster` (plus `%USERPROFILE%\.dotnet\tools\roster.exe` on Windows).
-3. Initializes machine-scoped configuration in `~/.roster/` (`config.yml`, `fleet.yml`, `capabilities.yml`, `vault/`) with owner-only (`0700`/`0600` or Windows ACL) permissions and persists `ROSTER_MACHINE_HOME`, `ROSTER_INSTALLATION_ROOT`, `ROSTER_GIT`, `ROSTER_NODE20`, and `ROSTER_CARGO` in `~/.roster/env.sh` (sourced by `~/.bashrc`/`~/.zshrc`) or Windows `HKCU:\Environment`.
-4. Runs `roster doctor` and `roster fleet list` to confirm readiness.
+The installer asks before installing missing Rust or Debian/Ubuntu build
+prerequisites. On macOS, install Xcode Command Line Tools first. Node 20 is
+optional for consumer checks and the contracts SDK, not a CLI prerequisite.
+The installer builds the pinned source and contracts checkout, sets up your
+user PATH and private configuration, then runs `roster doctor` and `roster fleet list`.
+See [installation and update recovery](docs/INSTALL.md).
+
+Open a new terminal, change to your project and try:
+
+```text
+roster --version
+roster onboard --discover
+roster
+```
+
+At `roster>`, type a task, `/question` with a question, or `/plan` with a task
+to review before coding. Use `/status`, `/usage`, `/queue` and `/steer` while
+working. See the [operator guide and CLI research](docs/CLI_UX.md) for
+examples, including a local-only WSL to Windows repository copy.
 
 ### Machine-Scoped `~/.roster/` Configuration
 
@@ -52,16 +66,16 @@ belong to your **machine**, not to individual repositories:
 Because these live in `~/.roster/`, you can `cd` into **any** repository or
 workspace on your machine and immediately run `roster`, `roster fleet list`,
 `roster doctor`, or `roster run` without copying `.roster/fleet.yml` or
-re-running `roster onboard` in each workspace. (If a workspace explicitly
-creates its own `<repo>/.roster/config.yml` or `<repo>/.roster/fleet.yml`,
-that workspace file overrides the machine default for that repository only.)
+re-running `roster onboard` in each workspace. Private settings in the
+canonical repository override machine defaults. Linked worktrees share the
+canonical configuration; use `/config path` to check which file is active.
 
 Run `roster` with no arguments in an interactive terminal to open the
 **Interactive Roster Shell**:
 
 ```text
 github-agent-roster  v0.2.1
-node 20 · powershell · D:\oss\github-agent-roster · main
+native windows-x86_64 · powershell · D:\oss\github-agent-roster · main
 endpoint configured · qwen3.8-27b · 127.0.0.1:8000
 contracts v0.2.1-6-g0050ada · update skipped · warnings none
 ───────────────────────────────────────────────────────────────────────────────
@@ -93,12 +107,14 @@ All CLI subcommands below are implemented in the native Rust `roster` binary
 | Command | Status | Description & How to Use |
 | --- | --- | --- |
 | `roster` / `roster shell` | **Working (Native Rust)** | Open the interactive Roster shell in a TTY with banner, pinned status rail, history, and `/`-command dispatcher. |
+| `roster -i "TEXT"` / `--interactive` | **Working (Native Rust)** | Start with a local Ask, then stay in the interactive shell. |
+| `roster -p "TEXT"` / `--prompt` | **Working (Native Rust)** | Run one local Ask without the shell banner or rail. Use `-p -` for piped UTF-8. Input from a pipe cannot approve actions. |
 | `roster --debug [COMMAND]` | **Working (Native Rust)** | Enable process-only redacted debug JSONL logging (`.roster/logs/debug-<session>.jsonl`) for the shell or command. |
 | `roster --help` / `-h` | **Working (Native Rust)** | Print CLI usage and command summary (also printed when `roster` is invoked with non-TTY stdin and no arguments). |
 | `roster init` | **Working (Native Rust)** | Exclusively create `roster.config.example.yml` and `ROSTER-POLICY-NOTE.md` without overwriting existing files or `agent-policy.yml`. |
 | `roster update [--check]` | **Working (Native Rust)** | Check for or install the latest Roster release from `origin/main` in `~/.roster/installation`, update the pinned contracts submodule, rebuild the native binary, and safely replace installed binaries on Windows and Unix/WSL. |
 | `roster onboard [--discover]` | **Working (Native Rust)** | Interactive 5-step terminal wizard (`Platform`, `LLM endpoint`, `Permissions`, `Review`, `Doctor`) that probes `/v1/models` and writes `.roster/config.yml` and `.roster/fleet.yml`. |
-| `roster ask "TEXT"` | **Working (Native Rust)** | Classify an Ask (`clarify`, `slice`, `feature`, `initiative`). Creates a GitHub issue when `gh` is available (deriving a concise $\le 240$-char title for long single-line prompts while keeping the full Ask in the body), saves an offline draft when `gh` is unavailable, or saves a private clarification checkpoint when scope is missing. |
+| `roster ask "TEXT"` | **Working (Native Rust)** | Issue intake, offline draft or clarification checkpoint. Recognized local repository copies go to the permission menu instead of issue intake. |
 | `roster ask --pending` | **Working (Native Rust)** | Inspect the pending private clarification checkpoint (`.roster/asks/clarification.json`), including assumptions and clarifying questions. |
 | `roster ask --resume ["TEXT"]` | **Working (Native Rust)** | Merge follow-up scope/Allowed Files into the pending clarification checkpoint and resubmit. |
 | `roster ask --cancel` | **Working (Native Rust)** | Atomically remove the pending clarification checkpoint without starting execution. |
@@ -123,14 +139,16 @@ All CLI subcommands below are implemented in the native Rust `roster` binary
 | `roster recipe validate PATH` | **Working (Native Rust)** | Validate strict v0 `RECIPE.yml` seat definitions, read/write roots, and tool allowlists. |
 | `roster catalog parse ROOT FIELD...` | **Working (Native Rust)** | Parse and format restricted YAML catalogs from stdin. |
 | `roster arguments split` | **Working (Native Rust)** | Split shell-quoted argument strings into a JSON array. |
-| `roster run --publish` / `--resume` / `--parallel` / `--attempts` | **Planned / Library-Ready** | Helper logic is implemented in [`rust/run.rs`](rust/run.rs) and [`rust/start.rs`](rust/start.rs); top-level CLI flags fail closed until full end-to-end App publication/resume cutover. Use `/publish` in the shell or `agent-pr.mjs` directly. |
+| `roster run --publish` / `--resume` / `--parallel` / `--attempts` | **Unavailable** | These flags fail closed. Shell `/publish` prints a command for a separate, reviewed GitHub App handoff; it does not execute it. |
 
 ---
 
 ## Interactive Shell (`/`) Command Inventory & Status
 
-Inside `roster` (or `roster shell`), all 38 slash commands across 6 groups are
-available ([`rust/shell.rs`](rust/shell.rs)):
+Inside `roster` or `roster shell`, use `/help` for the six command groups
+and `/help COMMAND` for syntax and examples. The [command catalog](rust/shell/commands/catalog.rs)
+drives help and completion. The [shell guide](docs/REPL.md) covers the
+[native handlers](rust/shell/commands) and their limits.
 
 ### 1. Session Commands
 
@@ -146,7 +164,7 @@ available ([`rust/shell.rs`](rust/shell.rs)):
 | `/copy [code\|N]` | — | **Working** | Copy the last assistant response, last fenced code block (`/copy code`), or Nth turn (`/copy N`) to the system clipboard (with OSC 52 fallback for remote terminals). |
 | `/export [PATH]` | — | **Working** | Export the current multi-turn session conversation, attachments, and routing telemetry to a redacted Markdown file (`ROSTER_SESSION_EXPORT.md`). |
 | `/voice [SECONDS\|file PATH\|ask ...\|status]` | — | **Working** | Capture live microphone speech-to-text (`/voice [SECONDS]`) or transcribe an audio file (`/voice file <PATH>`) and optionally dispatch it directly (`/voice ask ...`). |
-| `!<command>` | — | **Working** | Execute a local shell command in the current working directory and record its redacted output in session context. |
+| `!<command>` | — | **Working** | Review a local command and its working directory, then deny or allow it once. Executed commands return redacted output. |
 | `/clear` | — | **Working** | Clear the terminal screen, reset loaded subdirectory context-hint tracking, and redraw the pinned status rail. |
 | `/redraw` | — | **Working** | Repaint the status rail and prompt at the current terminal width. |
 | `/quit` | `/q`, `exit` | **Working** | Exit the interactive shell cleanly. |
@@ -159,19 +177,24 @@ available ([`rust/shell.rs`](rust/shell.rs)):
 | `/question [--files P --] TEXT` | — | **Working** | Answer a read-only scoped repository question without creating a worktree or writing files. |
 | `/btw QUESTION` | — | **Working** | Ask a single-turn, tool-free side question about the active task (`TASK.md`, `PLAN.md`, `REVIEW.md`). |
 | `/clarify [show\|cancel\|continue\|TEXT]` | — | **Working** | Inspect, cancel, or resume a pending private clarification checkpoint with explicit Allowed Files. |
-| `/plan TEXT` | — | **Working** | Stream planner drafting for `TEXT` (`TASK.md` / `RECIPE.md` / `PLAN.md`) and pause for `Enter` to accept and continue or `/stop` to keep the plan without coding. |
-| `/queue [TEXT\|list\|drop N\|clear]` | `/qs` | **Working** | Manage the 8-slot session Ask queue (displayed above the top status rule). Pressing Enter on an empty line pops and runs the next queued Ask. |
+| `/plan TEXT` | — | **Working** | Preview a private draft (`TASK.md` and `RECIPE.yml` for slices, `PLAN.md` for larger work). Enter accepts a bounded slice; `/stop` keeps the draft without application writes. |
+| `/queue [TEXT\|list\|next N\|move FROM TO\|drop N\|pause\|resume\|run\|clear]` | `/qs` | **Working** | Manage 16 session Asks. Enter starts the next ready Ask; `/queue run` explicitly starts one even while paused. |
+| `/copyrepo SOURCE DESTINATION` | | **Working** | Copy a standalone local Git repository into a new directory with one-time approval and byte verification. |
+| `/permissions` | `/permission` | **Working** | Show the approval policy. No blanket approvals or automatic privilege elevation. |
+| `/verbosity [quiet\|normal\|verbose]` | | **Working** | Choose results, progress, or detailed tools and streaming output for this session. |
 | `/remediate [TEST ...]` | — | **Working** | Build a test-only remediation task and select the largest-context fleet profile. |
-| `/publish [SUBJECT] [--model ID] [--skip-review]` | — | **Working** | Format the exact `AI_*` metadata environment and `agent-pr.mjs --merge-when-green` publication command for the reviewed worktree. |
+| `/publish [SUBJECT] [--model ID]` | — | **Preview only** | Print publication metadata and the App SDK command. Does not verify, stage, commit, push or open a PR. |
 | `/map` | — | **Working** | Generate a bounded ($\le 80$ lines) filename-only `.roster/map.md` in the active worktree and register it in `.git/info/exclude`. |
 | `/checkpoints` | — | **Working** | List recorded product checkpoints (`number \| seat \| status \| time`) in the active worktree. |
-| `/rewind N` | `/undo` | **Working / Scoped** | Rewind product files to checkpoint `N` (or latest with `/undo`) when an active task scope is loaded. |
-| `/resume [N] [--green]` | — | **Working** | Inspect and attach to a local issue worktree (`.worktrees/issue-N`) and load its assignment/review state. |
+| `/rewind N` | `/undo` | **Unavailable** | Checkpoint restoration requires native prepare/confirm approval. Use `/checkpoints` to inspect records. |
+| `/resume [N]` | — | **Inspection only** | List or attach to an existing `.worktrees/issue-N` for inspection. Does not restart a seat. `--green` cannot yet restore files. |
 | `/recap` | — | **Working** | Print a one-line recap (`Outcome \| Files \| Last test \| Review \| Finish reason`) from the active worktree's artifacts. |
 | `/worktrees` | — | **Working** | List registered issue worktrees (`path \| branch \| seat \| status`) from `git worktree list`. |
 | `/stop` | — | **Working** | Cancel an active run or pending confirmation. |
-| `/steer TEXT` | — | **Scoped** | Interrupt an in-flight drafting coder model call with additional instructions within current `TASK.md` scope. |
-| `/run` / `/retry` | — | **Working** | Execute or retry local Ask delivery (`delivery::Driver::run_local` with live streaming `phase`, `tool`, `delta`, `wait`, `verdict`) for the active planned Ask; `/run N` / `/review` bridge to `roster run` for issue worktrees. |
+| `/steer TEXT` | — | **Scoped** | Add a note for the next coder turn without interrupting a request or widening `TASK.md` scope. |
+| `/run [N]` | — | **Working** | Run a saved Ask or use open issue `N` as local input. Verified consumer outputs are applied locally by default. Use `--review-before-post` with an issue to retain them only in its worktree. |
+| `/retry` | — | **Working** | Retry the saved Ask, or the last Ask text if no draft exists. Does not accept a pending plan or guarantee worktree reuse. |
+| `/review` | — | **Inspection** | Show repository contribution requirements and any saved reviewer report. Does not run a fresh reviewer. |
 | `/batch` | — | **Refused by Design** | Always refuses (`One seat at a time. Worktrees are isolated.`). |
 
 ### 3. Model & Fleet Commands
@@ -190,9 +213,10 @@ available ([`rust/shell.rs`](rust/shell.rs)):
 | Command | Aliases | Status | Description & Example |
 | --- | --- | --- | --- |
 | `/issues` | — | **Working** | List up to 100 open GitHub issues (`#N title`) for the `origin` repository. |
+| `/board [N]` | `/kanban` | **Working** | Inspect GitHub Projects. `/board run N` processes pending cards; local verification leaves the issue open and the card In Progress. |
 | `/issue N` | — | **Working** | Show cached or live `Issue`, `State`, `Branch`, and `PR` summary for issue `#N`. |
 | `/diff` | — | **Working** | Print tracked filenames changed relative to `HEAD` in the active worktree. |
-| `/waves [open]` | — | **Working** | Read and display child wave drafts (`wave:N \| title \| state`) from `PLAN.md`. |
+| `/waves` | — | **Working** | Read and display child wave drafts (`wave:N \| title \| state`) from `PLAN.md`. No child issues are created. |
 | `/log N\|debug` | — | **Working** | Tail redacted per-worktree seat logs for issue `#N` or the process debug JSONL log (`/log debug`). |
 
 ### 5. Human Feedback & Learning Commands
@@ -209,6 +233,8 @@ available ([`rust/shell.rs`](rust/shell.rs)):
 | --- | --- | --- | --- |
 | `/statusbar on\|off` | — | **Working** | Toggle the pinned status rail and rules for the current shell process. |
 | `/debug on\|off\|status` | — | **Working** | Toggle or inspect process-only debug JSONL logging (adds `*` and `thinking · max_tokens` detail to the rail). |
+| `/update [--check]` | — | **Working** | Check the source checkout or rebuild and replace the installed native executable. Restart the shell to use the new binary. |
+| `/auth status` | — | **Working** | Inspect credential availability without printing secrets. Presence does not grant permissions. |
 | `/doctor [warm\|copilot\|openshell [FLAGS]]` | — | **Working** | Run offline prerequisite checks (`/doctor`), probe `/v1/models` with the configured request timeout (`/doctor warm`), or run offline Copilot/OpenShell diagnostics (`/doctor copilot`, `/doctor openshell`). |
 | `/config [path\|set KEY VALUE]` | — | **Working** | Display redacted `.roster/config.yml`, print its path (`/config path`), or update `effort`, `context.budget`, `statusbar`, or `debug`. |
 | `/vault [list\|get NAME\|set NAME]` | — | **Working** | List stored secret names, verify presence without printing the secret (`/vault get NAME`), or prompt with hidden input (`/vault set NAME`). |
@@ -301,7 +327,7 @@ source "$HOME/.roster/env.sh"
 curl -LsSf https://raw.githubusercontent.com/NVIDIA/OpenShell/main/install.sh | sh
 ```
 
-**Inside Windows PowerShell:**
+**Inside PowerShell 7 on Windows x64 or ARM64:**
 
 ```powershell
 irm https://raw.githubusercontent.com/R4yHarris/github-agent-roster/main/install.ps1 | iex
@@ -309,7 +335,7 @@ irm https://raw.githubusercontent.com/R4yHarris/github-agent-roster/main/install
 
 ### Step 2: Configure Your Machine Fleet & Vault Once (`~/.roster/`)
 
-Run the interactive onboarding wizard (or `roster fleet add` / `roster vault set`)
+Run the interactive onboarding wizard and use `roster vault set` for credentials
 once on the machine. Everything is saved under `~/.roster/` (`config.yml`,
 `fleet.yml`, `capabilities.yml`, and `vault/`), so every repository on the
 machine inherits your setup automatically:
@@ -318,9 +344,8 @@ machine inherits your setup automatically:
 # Run the interactive 5-step onboarding wizard (Platform -> LLM endpoint -> Permissions -> Review -> Doctor)
 roster onboard --discover
 
-# Or add/manage machine-wide fleet profiles and encrypted API keys directly:
+# Inspect configured profiles and store a key through the hidden prompt:
 roster fleet list
-roster fleet discover --wsl --save
 roster vault set APERTURE_API_KEY
 ```
 
