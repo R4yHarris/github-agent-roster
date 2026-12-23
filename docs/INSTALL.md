@@ -31,7 +31,7 @@ configuration (`config.yml`, `fleet.yml`, `capabilities.yml`, `vault/`, and
 curl -fsSL https://raw.githubusercontent.com/R4yHarris/github-agent-roster/main/install.sh | bash
 ```
 
-**Windows PowerShell:**
+**Windows x64 and ARM64 (PowerShell 7):**
 
 ```powershell
 irm https://raw.githubusercontent.com/R4yHarris/github-agent-roster/main/install.ps1 | iex
@@ -43,12 +43,57 @@ native `roster` binary (`~/.local/bin/roster` on Unix/WSL;
 `%USERPROFILE%\.roster\bin\roster.exe` and `%USERPROFILE%\.dotnet\tools\roster.exe`
 on Windows), initializes machine-scoped `~/.roster/{config.yml,fleet.yml,capabilities.yml,vault}`,
 and configures `ROSTER_MACHINE_HOME`, `ROSTER_INSTALLATION_ROOT`, `ROSTER_GIT`,
-`ROSTER_NODE20`, and `ROSTER_CARGO`.
+and available `ROSTER_NODE20` and `ROSTER_CARGO` tools. It does not install
+Node or NVM. The installer leaves existing configuration files in place.
+Running `bash ./install.sh` or `.\install.ps1` from a development checkout
+also installs published `main`, not an outdated local branch or uncommitted
+edits. To deliberately clone a local `main` on first install, set
+`ROSTER_INSTALL_SOURCE` to its checkout. Updates use the published remote.
 
-After installing, run `roster onboard --discover` once on your machine to
-populate `~/.roster/config.yml` and `~/.roster/fleet.yml`. All workspaces on
-the machine inherit `~/.roster/` automatically unless a workspace explicitly
-defines its own `<repo>/.roster/` override.
+Before building:
+
+- Windows: install Git for Windows, Visual Studio C++ Build Tools for your
+  architecture and the Windows SDK. Use native PowerShell 7. Missing Rust
+  prompts for the x64 or ARM64 MSVC toolchain matching Windows.
+- Linux and WSL: install inside the Linux distribution. Debian and Ubuntu
+  offer an explicit apt approval before using root or sudo. Other distributions
+  need the equivalent compiler, OpenSSL development files, pkg-config, curl and Git.
+  Keep Linux private state on a filesystem that enforces owner-only modes.
+- macOS: run `xcode-select --install` if the developer tools are missing.
+  Use a native terminal for your architecture.
+
+Rust setup needs an interactive decision when Cargo is missing. A declined
+step stops setup; install the prerequisites manually and rerun. The OS, not
+Roster, handles any administrator authentication. To avoid modifying your
+shell startup files or Windows user registry, set `ROSTER_NO_PROFILE=1`.
+For a custom machine home, `ROSTER_MACHINE_HOME` names the parent of `.roster`.
+
+Open a new terminal, or run `source ~/.roster/env.sh` on Unix. Verify
+`Get-Command roster` (PowerShell) or `command -v roster` (Bash/zsh), then run
+`roster --version` and `roster doctor`. Check PATH order if another copy wins.
+
+After installing, run `roster onboard` in a terminal outside any project
+with private settings to configure your machine. Use `--discover` to also
+probe the URLs in `ROSTER_DISCOVER_HOSTS`. Check both destinations in the
+[wizard](ONBOARDING.md) before confirming. A canonical repository's private
+settings take precedence over machine defaults, including in linked worktrees.
+
+## Update and recovery
+
+`roster update --check` fetches `origin/main` and compares the **source
+checkout**, without installing. A failed fetch or a checkout that cannot
+fast-forward is an error, not evidence that an update is ready. Use
+`roster update` (or `/update` in the shell)
+to fast-forward a clean standalone `main`, initialize the pinned contracts,
+build the locked release and verify its version before replacing executables.
+Re-running the installer is also supported. Do not reset a dirty checkout:
+preserve your work and install into a separate `ROSTER_INSTALLATION_ROOT`.
+
+If compilation fails, the checkout can be newer than the running binary.
+Fix the reported error and rerun `roster update` even when `--check` reports
+the source is current. A running shell keeps its old code until restarted.
+On Windows, if the old executable is still locked, exit and remove only the
+specific backup named in the update message.
 
 ## Manual Source Build
 

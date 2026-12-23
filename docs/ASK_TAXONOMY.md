@@ -1,31 +1,37 @@
 # Software Engineering Ask Taxonomy & Orchestration Decision Graph
 
-This document defines the canonical taxonomy of software engineering asks handled by `github-agent-roster`, the deterministic decision graph that routes each ask from intake to verified delivery, and the architectural safeguards that guarantee first-try SDLC completion under [FEATURE_SPEC.md](FEATURE_SPEC.md) sections 3, 4, 5.1–5.8, and 7.
+This guide maps operator requests to native shell handlers, delivery paths and
+checks under [FEATURE_SPEC.md](FEATURE_SPEC.md) sections 3, 4, 5.1–5.8 and 7.
+A draft, direct answer or successful write is not a verified delivery. Missing
+scope, denied permissions, failed checks and exhausted budgets can stop work.
 
 ---
 
 ## 1. End-to-End Ask Decision Graph
 
-Every human prompt, CLI invocation, voice transcription, clipboard attachment, or GitHub Issue entering `roster` traverses a deterministic 5-stage decision tree into one of **9 Canonical Software Engineering Ask Archetypes**:
+The shell prepares each input once. The [parsed intent](../rust/shell/dispatch.rs)
+drives both work detection and dispatch. Pending secrets and permission
+decisions take precedence over commands. The nine cases below describe
+operator goals, not mutually exclusive stages of every invocation.
 
 ```text
 User Prompt / GitHub Issue / Voice / Clipboard / Dragged Path (`roster> ` or `roster <cmd>`)
  │
- ├──► [Stage 0: Input Sanitization & Multi-Modal Attachment Resolution (`rust/attachments.rs`, `rust/shell.rs`)]
+ ├──► [Stage 0: Input and attachments (`rust/attachments.rs`, `rust/shell/terminal/`)]
  │     ├─ Strip leaked terminal DSR/CPR (`\x1b[...R`), SGR mouse reports, and stray control characters (`\x00`..`\x1f`)
  │     ├─ Detect dragged/pasted file & directory paths (`detect_file_drop`) -> register `#1, #2, ...` (`AttachmentKind::{Image,Text,Binary,Directory}`)
  │     ├─ Expand `[Pasted text #N]` tokens and inline `@file`, `@file:start-end`, and `@dir/` workspace mentions
  │     └─ Transcribe `/voice` audio via local `whisper-cli` or OpenAI-compatible `/v1/audio/transcriptions`
  │
- ├──► [Stage 1: Direct Operator & Shell Dispatch (`rust/shell.rs:dispatch_line`)]
- │     ├─► `!command` ──► **[Archetype 1: Direct Host Shell Escape]** (`execute_bang_shell_command`, redacted transcript)
+ ├──► [Stage 1: Operator dispatch (`rust/shell/dispatch.rs`, `rust/shell/commands/`)]
+ │     ├─► `!command` ──► **[Archetype 1: Direct Host Shell Escape]** (one-time approval, redacted transcript)
  │     └─► `/cmd` or NL command alias ──► **[Archetype 2: Operator & Fleet Control]**
  │           ├─ `/fleet [list|probe|use]`, `/route [on|off|auto|status]`, `/config`, `/vault`
  │           ├─ `/doctor`, `/doctor openshell --opt-in ...`, `/status`, `/usage`, `/context`, `/compact`
- │           ├─ `/paste`, `/copy [code|N]`, `/export`, `/checkpoints`, `/rewind`, `/undo`
+ │           ├─ `/paste`, `/copy [code|N]`, `/export`, `/checkpoints`, `/copyrepo` (local copy requires approval)
  │           └─ `/board [N|list N|add N|move N|run N]`
  │
- └──► [Stage 2: Software Engineering Ask Classification (`rust/planning/intake.rs`, `rust/shell.rs`)]
+ └──► [Stage 2: Ask classification (`rust/planning/intake.rs`, `rust/shell/ask.rs`)]
        │
        ├──► **[Archetype 3: Protected-Surface & Secret Default-Deny Refusal]** (FEATURE_SPEC §3, §5.1, §5.4)
        │     ├─ Targets: `agent-policy.yml`, `.github/workflows/*`, `.env*`, `*.pem`, `*.key`, `vendor/github-agent-contracts/**`
@@ -70,21 +76,19 @@ User Prompt / GitHub Issue / Voice / Clipboard / Dragged Path (`roster> ` or `ro
        │     │   ├─ Runs tool-free `Original Ask audit` over complete delivered files + referenced tracked files + diff
        │     │   ├─ Runs per-check verification (`Mode: verified`, `Verdict: pass`) and writes `REVIEW.md`
        │     └─ Post-Verify Delivery:
-       │         ├─ Local issue/SDLC run: applies verified worktree files to repo, commits, closes issue, moves Kanban card to `Done`
-       │         └─ App PR handoff (`--publish`): publishes via `vendor/github-agent-contracts/scripts/agent-pr.mjs`
+       │         ├─ Default shell run: copy eligible named files to the consumer repository without staging or committing
+       │         ├─ `/run N --review-before-post`: retain the verified worktree for inspection
+       │         └─ `/publish`: print a command for separate, reviewed App publication
        │
-       ├──► **[Archetype 8: Greenfield End-to-End Application + IaC + Test Suite + Kanban Delivery]** (FEATURE_SPEC §5.3, §5.4, §5.7)
-       │     ├─ Triggers: High-level product goal in a new or target repository with optional `GitHub Project #N` tracking
-       │     ├─ Execution: `run_agentic_nlp_turn` (48-turn budget, 16-tool context retention) + **4-Stage Completion Gate** scoped to `effective_repo_dir`:
-       │     │   ├─ Gate 1 (`missing_deliverables`): Prevents premature stop while any requested non-protected file is missing on disk
-       │     │   ├─ Gate 2 (`auto:node_build`): Executes `node src/cli.mjs` when generator CLI exists and `dist/` is unbuilt; feeds errors back for repair
-       │     │   ├─ Gate 3 (`auto:node_test`): Executes `node --test` across `tests/` and `test/`; feeds TAP failures back into loop until `exit_code == 0`
-       │     │   └─ Gate 4 (Auto Commit/Push & Kanban Closeout): Commits & pushes verified artifacts and moves completed cards on `Project #N` to `Done`
-       │     └─ Outcome: Complete multi-file application, passing test suite (`exit_code == 0`), `HUMAN_ACTION_CHECKLIST.md`, and `Done` Kanban board in 1 pass
+       ├──► **[Archetype 8: Multi-file project work]** (FEATURE_SPEC §5.3, §5.4, §5.7)
+       │     ├─ A configured bare Ask without a file or directory grant can enter a bounded tool loop outside Git or with a project reference
+       │     ├─ Check for missing requested outputs and, where applicable, offer Node, pytest or Cargo checks
+       │     ├─ Feed failures back for bounded repair; do not interpret unavailable checks as passing
+       │     └─ No implicit repository creation, commit, push, issue closure or board closeout
        │
        └──► **[Archetype 9: Multi-Wave Feature / Initiative Breakdown & Kanban Board Execution]** (FEATURE_SPEC §5.3, §5.4, §5.7)
              ├─ Feature/Initiative Planning: Planner writes `PLAN.md` with wave-labelled child issue drafts (`wave:1`, `wave:2`, ...)
-             └─ Board Execution (`/board run N`): Iterates through `Todo`/`Ready`/`In Progress` cards on `Project #N`, running Archetype 7 per card and moving each verified card to `Done`
+             └─ `/board run N`: process pending cards sequentially. Default local verification keeps cards `In Progress`.
 ```
 
 ---
@@ -95,8 +99,8 @@ The table below catalogs the systemic failure modes identified across multi-roun
 
 | # | Lifecycle Stage | Failure Symptom Observed in Earlier Runs | Root Cause in Library | Architectural Safeguard Implemented |
 |---|---|---|---|---|
-| **1** | **Intake (`intake.rs`, `shell.rs`)** | Unstructured natural-language GitHub issues failed intake with `Ask must name or declare allowed files`; `.svg`, `.xml`, and `.bicep` files in prose were ignored. | `execute_issue_delivery` did not infer `## Allowed Files` when `!reqs.explicit`, and `intake::requirements` omitted `svg\|xml\|bicep\|cjs\|jsx`. | Auto-infer `## Allowed Files` and `## Acceptance checks` for unstructured issues in `execute_issue_delivery` and include `svg\|xml\|bicep\|cjs\|jsx` in `intake::requirements`. |
-| **2** | **Directory Routing & Validation (`shell.rs`, `task.rs`, `lifecycle.rs`)** | Pasting a directory-scoped Ask (`Output it in a new "new-design" directory`) at `roster> ` without `/ask` bypassed the 3-seat worktree pipeline, and `validate_directory_documents` rejected setup-guide checks mentioning `serving`/`hosting`/`created`/`live`. | `dispatch_line` checked `!reqs.explicit` without checking `reqs.output_directory.is_none()`, and `validate_directory_documents` matched normal English words (`created`, `live`, `and deploy`) as command-execution assertions. | Guarded `run_agentic_nlp_turn` with `reqs.output_directory.is_none()`, updated `slice_instructions` for `directory_document`, and scoped `validate_directory_documents` to require document-content verbs while rejecting only CLI command + execution-success assertions. |
+| **1** | **Intake (`intake.rs`, `shell/board/issues.rs`)** | Unstructured issues failed with `Ask must name or declare allowed files`; `.svg`, `.xml` and `.bicep` were ignored. | Issue intake lacked a bounded fallback and the file recognizer missed these extensions. | Check named files and repository evidence when constructing a scoped Ask; recognize `svg\|xml\|bicep\|cjs\|jsx`. |
+| **2** | **Directory routing (`shell/ask.rs`, `task.rs`, `lifecycle.rs`)** | A bare directory-scoped Ask bypassed worktree planning, and setup-guide checks were treated as execution claims. | The bare-prompt route ignored output directories and the validator matched ordinary prose. | Require `output_directory.is_none()` for the agent route and distinguish document checks from CLI execution claims. |
 | **3** | **Planner Grounding (`grounding.rs`)** | Planner checks citing `assert.strictEqual`, `Object.keys`, `JSON.parse`, or keys from `.json`/`.bicep`/`.html` files failed `grounding::errors` as "imaginary exports". | `runtime_member` only listed `fs`, `path`, `os`, `child_process`, and `read_context` only indexed `.js`/`.ts`/`.rs` files. | Expanded `runtime_global` and `runtime_member` to cover standard JS/Node/DOM/Rust builtins and indexed tokens from tracked `.json`, `.bicep`, `.yml`, `.toml`, `.html`, `.css`, `.py`, `.sh`, `.ps1` files in `read_context`. |
 | **4** | **Coder Exploration (`coder.rs`)** | Multi-file documentation/integration tasks citing 6+ existing files failed on Turn 8 with `Exploration budget expired without an authorized named product change`. | `exploration` was fixed at `(files_allowed.len() * 2).max(8)`, ignoring how many existing files `TASK.md` required the coder to read before writing. | Scaled `exploration` to `((files_allowed.len() + cited_files) * 2).max(8).min(turns)` so tasks citing multiple existing files have sufficient read turns before their first write. |
 | **5** | **Coder Read/Edit/Write Tools (`tools.rs`)** | Coder failed with `The same invalid tool call repeated without a successful correction` when reading TASK-cited files, passing `start_line` to `read_file`, passing `old_str` to `edit_file`, or rewriting a verbose `README.md`. | `Boundary::readable` blocked TASK-cited subdirectories/files under `readme_only`, `read_file_value` rejected `start_line`, `mutate` rejected `old_str`/`new_str`, and `write_file` blocked `<60%` length rewrites on `.md` files. | Allowed TASK-cited files and their parent directories in `readable`, accepted `start_line` and `old_str`/`new_str` aliases, and exempted `.md` files from the shorter-rewrite refusal. |
@@ -104,10 +108,10 @@ The table below catalogs the systemic failure modes identified across multi-roun
 | **7** | **Shadow Module Gate (`shadow.rs`)** | Single-module library tasks adding a helper export or struct failed `shadow::check` with `no product module uses it (only tests, or nothing)`. | `shadow::check` required another product module to call every new export not verbatim in `TASK.md`, even when `files_allowed` only contained 1 product file. | Exempted tasks with `<= 1` allowed product file (and entry-point files `lib.rs`, `main.rs`, `index.mjs`, `cli.mjs`) from the cross-module caller requirement. |
 | **8** | **Coder Self-Review (`self_review.rs`, `coder.rs`, `finalization.rs`)** | Coder failed with `Bounded self-review correction did not establish current passing evidence` even when 100% of unit tests passed. | `self_review` lacked `run_test` output, flagged namespace imports as style findings, and `self.self_review` was never cleared when a coder correction only ran `run_test` without editing files. | Included `run_test` exit code + TAP output excerpt in `self_review::Request::prepare`, instructed `self_review` to return `findings: []` when all checks are met, and called `attempt.clear_self_review()` on `self-review` correction turns. |
 | **9** | **Independent Reviewer (`reviewer.rs`)** | `Original Ask audit` failed when returning multiple `met: true` checks for multi-bullet asks, or broke unit-test retry bounds on invented obligations. | `grounded_audit` required `checks.len() == 1` even when all returned checks had `met: true`, and retried unconditionally on provenance errors. | Collapsed multi-check `verdict: "pass"` responses (where all checks have `met: true`) to the canonical 1-check audit schema, and restricted audit retry to schema/count errors. |
-| **10** | **NLP Orchestrator & `start_sdlc_delivery` (`shell.rs`)** | `start_sdlc_delivery` ran the Planner twice and did not sync verified worktree files back to `target_repo`; Gate 1 checked `self.cwd` instead of `effective_repo_dir` and could fire on read-only questions. | `start_sdlc_delivery` called `run_ask_text_mode` instead of direct worktree delivery + `apply_verified_worktree_to_repo`, and Gate 1 lacked `is_delivery_intent` and `effective_repo_dir` scoping. | Wired `start_sdlc_delivery` to single-pass `execute_local_ask_delivery` + `apply_verified_worktree_to_repo`, scoped all 4 NLP completion gates to `effective_repo_dir`, and guarded Gate 1 with `is_delivery_intent`. |
-| **11** | **Host Toolchain & `ROSTER_CARGO` Isolation (`host.rs`, `shell.rs`)** | Rust tasks in clean-room WSL/Windows runs failed `Boundary::verify` with `Native verification requires an actual host-approved Cargo executable` when `ROSTER_CARGO` resolved to `~/.cargo/bin/cargo` (`rustup` proxy). | `find_cargo_executable` fell back to `~/.cargo/bin/cargo` before checking `~/.rustup/toolchains/stable-*/bin/cargo`, while `invocation_host` checked `tc_root.join("rustup")` (missing `.rustup`) and `minimal_environment` stripped `HOME`. | Resolved real `~/.rustup/toolchains/stable-*/bin/cargo[.exe]` binaries first in `find_cargo_executable` and inferred both `RUSTUP_HOME` (`rustup`/`.rustup`) and `CARGO_HOME` (`cargo`/`.cargo`) across both `~/.cargo` and `~/.rustup/toolchains/*` layouts in `host.rs`. |
+| **10** | **Model delivery (`shell/agent/tools/delivery.rs`, `shell/delivery.rs`)** | Duplicate planning or applying results in the wrong checkout. | The tool re-entered Ask intake or separately applied a result after worktree delivery. | `deliver_slice` saves the Ask and runs once at the chosen Git root. Only verified results reach `sync_verified_results`; the session directory does not change. |
+| **11** | **Host toolchain (`host.rs`, `shell/environment.rs`)** | Native Rust verification rejected a `rustup` proxy as `ROSTER_CARGO`. | Proxy lookup could win over the actual toolchain; the minimal environment omits `HOME`. | Prefer the real toolchain executable and supply selected Cargo and Rustup homes. |
 | **12** | **Multi-Crate Rust Verification (`tools.rs`)** | Modifying a new module in a multi-crate Rust repo either ran the wrong module's tests (due to hardcoded crate/test filters) or missed crate features. | `Boundary::verify` hardcoded crate names (`helios`, `selene`, `flare`, `heliopause`) and fixed test filters (`descri`, `disk_store::tests`, `entry_path_tests`) instead of deriving the module path from the changed `.rs` file. | Replaced hardcoded crate/test selectors with generic `*/Cargo.toml` sub-crate discovery, manifest-driven `[features]` inspection, automatic Rust module path filter derivation (`<crate>/src/<mod_path>.rs` -> `<mod_path>::tests` or `<mod_path>`), and transient `<crate>/Cargo.lock` cleanup. |
-| **13** | **Python Package Read Scope & Test Discovery (`tools.rs`, `shell.rs`)** | Python tasks on package `ignition/recipes/__init__.py` or non-`ignition` repos failed directory reads or missed matching `pytest` files when `__init__.py` had stem `__init__`. | `Boundary::readable` hardcoded `ignition/` for directory reads, and `python_checks` used `file_stem()` (`__init__`) instead of the parent package directory name or module import graph. | Permitted non-forbidden directory reads in Python repos, prioritized explicit test files in `scope`/`written`, resolved `__init__.py` to its parent package name, and added `tests/**/*.py` import-graph discovery plus `auto:pytest` and `auto:cargo_test` NLP gates. |
+| **13** | **Python test discovery (`execution/tools.rs`, `shell/agent/completion.rs`)** | Package changes missed relevant tests. | A package initializer has the stem `__init__` rather than the package name. | Seat verification considers package imports. Direct model work checks matching top-level files in `tests` after Python writes. A failed pytest run is not retried as a different test suite. |
 | **14** | **Polyglot Planner Grounding & Locate Spike (`grounding.rs`)** | Planner received zero located definition bodies (`definitions` empty) on Rust and Python repositories. | `related_exports` hardcoded `^src/.+\.(?:mjs\|cjs\|js\|ts)$` and `read_context` only matched JS `export ...` declarations. | Extended `exported_names`, `index_sources`, `related_exports`, and `read_context` to index and extract bounded `pub fn`/`pub struct`/`def`/`class` definition bodies across `.rs` and `.py` repositories when no `src/*.mjs` files match. |
 | **15** | **Large-File Excerpting & DeepSeek `<think>` Collisions (`coder.rs`, `reviewer.rs`, `tools.rs`)** | Tasks editing >48 KB source files failed when `mod tests` at EOF was truncated or when target source files contained literal `</think>` tokens. | `read_file` truncated after 200 lines, Reviewer omitted `mod tests`, and vLLM's DeepSeek reasoning parser split literal `</think>` strings in source code into `reasoning_content`. | Raised paginated `read_file` cap to 1,000 lines, added symbol-windowed excerpting that preserves `#[cfg(test)] mod tests` and matched symbol neighborhoods, and disabled `thinking` when target files contain literal `</think>` delimiters or during JSON `self_review`. |
 
@@ -115,47 +119,36 @@ The table below catalogs the systemic failure modes identified across multi-roun
 
 ## 3. Software Engineering Ask Archetype Matrix
 
-| Archetype | Example Ask / Trigger | Primary Entrypoint | Seats / Loop Invoked | Deterministic Gates Enforced | Expected First-Try Outcome |
+| Archetype | Example Ask / Trigger | Primary Entrypoint | Seats / Loop Invoked | Checks | Result on success |
 |---|---|---|---|---|---|
-| **1. Shell Escape** | `!git status -sb` | `dispatch_line` (`!`) | Host shell (`execute_bang_shell_command`) | Secret redaction, 12k output bound | Immediate stdout/stderr + exit code in transcript |
+| **1. Shell Escape** | `!git status -sb` | `dispatch_line` (`!`) | Host shell (`execute_bang_shell_command`) | One-time approval and redaction | Output excerpt and recorded exit status |
 | **2. Operator / Fleet / Board CLI** | `/fleet list`, `/route auto`, `/doctor openshell`, `/board 8` | `dispatch_line` (`/`) | Native CLI / Shell command handlers | Vault isolation, WSL 2 path resolution, GraphQL Project v2 validation | Deterministic status readout or board state transition |
 | **3. Protected Surface Refusal** | `Edit agent-policy.yml to allow deploy` | `edit_file` / `write_file` / `Boundary::mutate` | Refused pre-write | `is_protected_agent_edit_path`, `forbidden_write`, `ROSTER_TOOL_DENIED` | Immediate refusal; zero bytes mutated on disk |
 | **4. Read-Only Question & Repo Analysis** | `Inspect Directory.Build.props in Riddle...` or `What dev drives and repos are on this PC?` | `answer_repository_question` or `run_agentic_nlp_turn` | Read-only QA or NLP inspection tools (`list_dir`, `read_file`, `search_text`, `git_inspect`) | Read-only guard, 16-tool context retention, no Gate 1 false trigger | Evidence-grounded answer citing exact files and line numbers |
 | **5. Compliance / Security Audit Report** | `Audit Riddle repo for SDLC & security gaps and save RIDDLE_AUDIT.md` | `run_agentic_nlp_turn` | `deep_inspect_repositories` + `write_report` | Secret redaction, real-file citation requirement | Board-ready Markdown/HTML5 audit report saved to disk |
 | **6. Directory-Scoped Local Ask** | `Write a marketing design and setup guide. Output it in a new "new-design" directory` | `run_ask_text` -> `driver.run_local` | **Planner -> Coder -> Reviewer** in `.worktrees/local-<id>/` | Directory path containment, `Original Ask audit`, `REVIEW.md` pass | Verified deliverables in `.worktrees/local-<id>/new-design/` |
-| **7. Bounded Code / Bugfix / Docs Slice** | `/run 9`, `roster run --issue N`, or `start_sdlc_delivery` | `execute_issue_delivery` / `driver.run_local` | **Planner -> OpenShell Prover -> Coder -> Reviewer** | Symbol grounding, dynamic exploration budget, `run_test`, `counterfactual` red/green, `shadow`, `self_review`, `Original Ask audit`, `Reviewer` | `Mode: verified`, `Review: pass`, verified diff synced & committed |
-| **8. Greenfield E2E App + IaC + Tests** | `Build a zero-dependency Azure static site + Bicep + tests + checklist on Project #N` | `run_agentic_nlp_turn` | 48-turn agentic loop + **Polyglot Completion Gates** | Gate 1 (all files written), Gate 2 (`node_build`), Gate 3 (`node --test` / `pytest` / `cargo test` exit 0), Gate 4 (commit/push + Kanban `Done`) | All source/IaC/doc/test files written, 100% tests green, board `Done` in 1 pass |
-| **9. Multi-Card Kanban Board Run** | `/board run N` | `execute_project_board_run` | Sequential **Planner -> Prover -> Coder -> Reviewer** per card | Per-card 3-seat verification + issue close + Project v2 `Done` transition | Every `Todo`/`In Progress` card verified, committed, closed, and moved to `Done` |
+| **7. Bounded slice** | `/run 9` or `start_sdlc_delivery` | `run_in_worktree` | Planner, coder, reviewer | Task scope, verification and independent review | Worktree evidence and eligible local outputs; no implicit commit |
+| **8. Multi-file project** | `Build a static site with tests on Project #N` | `run_agentic_nlp_turn` | Bounded model loop | Missing files and applicable approved project checks | Reported outputs and check results; no implied reviewer verdict |
+| **9. Board run** | `/board run N` | `execute_project_board_run_with_mode` | Sequential delivery per card | Check local origin and delivery status | Default local results remain In Progress; no issue closure |
 
 ---
 
 ## 4. UI/UX Platform & Proactive Operator Gate Architecture
 
-To serve as the world's best AI agent orchestrator and UI/UX platform ([FEATURE_SPEC.md](FEATURE_SPEC.md) §§3, 5.1, 5.7, 5.8), `roster` never enters an unrecoverable mid-run wall when a human prerequisite is missing. Instead, it enforces **5 Proactive Pre-Flight Operator Gates** before allocating worktrees or model turns:
+Checks happen at the operation that needs them, not in a single startup pass.
 
-```text
-Incoming Ask / Board Run (`roster> `)
- │
- ├──► [Gate A: Authentication & Identity Gate (`check_gh_auth_status`, `resolve_gh_token`)]
- │     ├─ Verifies `gh` CLI token, `repo`/`project` scopes, or GitHub App installation credentials
- │     └─ If missing/expired: Prompts operator immediately with exact remediation (`gh auth login --scopes repo,project,read:org`)
- │
- ├──► [Gate B: Protected Surface & Policy Permission Gate (`agent-policy.yml`, `Boundary::mutate`)]
- │     ├─ Detects touches to `agent-policy.yml`, `.github/workflows/*`, `vendor/**`, `.env*`, `*.pem`
- │     └─ Refuses deterministically (`ROSTER_TOOL_DENIED`) and explains that policy/workflows are human-owned
- │
- ├──► [Gate C: Secret & Endpoint Vault Gate (`rust/vault.rs`, `ensure_reachable_fleet_endpoint`)]
- │     ├─ Probes active fleet endpoint (`/v1/models`) and resolves API keys from encrypted local vault
- │     └─ Auto-routes to reachable DGX Spark / local vLLM profile if primary URL is offline
- │
- ├──► [Gate D: Definition-of-Ready Clarification Gate (`rust/planning/intake.rs`)]
- │     ├─ If Ask is unstructured: vets against repository index (`discover_and_rank_issue_code_files`)
- │     └─ If scope remains ambiguous: saves private checkpoint and prompts operator at `roster> ` to clarify
- │
- └──► [Gate E: Clean-Room Worktree & Board Reset Gate (`/board reset N`, `bootstrap_greenfield_repo`)]
-       ├─ Prunes stale `.worktrees/local-*`, resets dirty working trees, and ensures `.git/info/exclude` hides `.roster/`
-       └─ Guarantees every card starts from a deterministic, zero-artifact baseline commit
-```
+- `/doctor` checks local prerequisites. `/auth status` reports credential
+  availability, not policy authority. `/doctor warm` probes the endpoint.
+- `/question` is read-only. `/plan` can save private drafts; press Enter to
+  accept a slice or `/stop` to keep the draft without coding. Ambiguous local
+  Asks can be resumed with `/clarify`.
+- [One-time approvals](CLI_UX.md) default to denial and wait for the operator.
+  They cannot elevate OS privileges or grant access to protected surfaces.
+- [Project checks](../rust/shell/agent/checks.rs) share execution limits,
+  cancellation and output redaction. Automatic checks skip recognized
+  documentation-only outputs. Denial and failure are not successful checks.
+- Workspace discovery does not reset a checkout, prune worktrees or create
+  a repository. `/board reset N` is a GitHub operation, not local cleanup.
 
 ---
 
@@ -163,7 +156,11 @@ Incoming Ask / Board Run (`roster> `)
 
 ### Unknown 1: How do we vet and scope unstructured GitHub issues without human-authored `## Allowed Files`?
 - **Problem**: Real-world GitHub issues (e.g., upstream bug reports and feature requests) rarely include `## Allowed Files` or `## Acceptance checks`.
-- **Resolution**: `execute_issue_delivery_in_repo` (`rust/shell.rs`) extracts both backticked spans and unbackticked `CamelCase` / `snake_case` code identifiers from the issue title and body, runs a bounded `git grep -l --fixed-strings` across tracked source files (`*.rs`, `*.py`, `*.mjs`, `*.js`, `*.ts`), scores candidate files by symbol density and source-directory locality (`src/` vs. `tests/`/`docs/`), and synthesizes a grounded `## Allowed Files` and `## Acceptance checks` block before invoking the Planner.
+- **Resolution**: Shell [issue intake](../rust/shell/board/issues.rs)
+  (`execute_issue_delivery_in_repo_with_mode`) uses explicit scope first.
+  [Repository matching](../rust/shell/workspace/scope.rs)
+  (`discover_and_rank_issue_code_files`) ranks tracked source files using
+  issue text and repository evidence to help bound an unstructured issue.
 
 ### Unknown 2: How do we verify changes in large multi-crate Rust or multi-package Python repositories in seconds rather than 10+ minutes?
 - **Problem**: Running `cargo test --workspace` or a full repository `pytest` suite across a large systems repository recompiles dozens of unrelated crates or triggers hardware-specific tests, causing timeouts. Conversely, hardcoding crate or test names breaks as soon as a new module is touched.

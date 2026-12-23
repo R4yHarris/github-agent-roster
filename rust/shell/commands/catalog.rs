@@ -1,0 +1,647 @@
+pub const COMMAND_GROUPS: &[&str] = &["Session", "Ask", "Model", "Board", "Human", "Settings"];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandPage {
+    pub name: &'static str,
+    pub group: &'static str,
+    pub usage: &'static str,
+    pub description: &'static str,
+    pub example: &'static str,
+    pub flags: &'static [&'static str],
+    pub aliases: &'static [&'static str],
+}
+
+pub fn commands() -> &'static [CommandPage] {
+    &[
+        CommandPage {
+            name: "help",
+            group: "Session",
+            usage: "/help [GROUP|COMMAND]",
+            description: "Show command groups or a complete command page.",
+            example: "/help run",
+            flags: &[],
+            aliases: &[],
+        },
+        CommandPage {
+            name: "learn",
+            group: "Human",
+            usage: "/learn --recurring",
+            description: "Draft improvement proposals from three recurring slice failures; never installs skills, principals or routing changes.",
+            example: "/learn --recurring",
+            flags: &[],
+            aliases: &[],
+        },
+        CommandPage {
+            name: "status",
+            group: "Session",
+            usage: "/status [N] [--offline]",
+            description: "Show cached session fields without a model or GitHub request.",
+            example: "/status",
+            flags: &["--offline: use local cached evidence only"],
+            aliases: &[],
+        },
+        CommandPage {
+            name: "history",
+            group: "Session",
+            usage: "/history",
+            description: "Show the last 20 stored safe commands.",
+            example: "/history",
+            flags: &[],
+            aliases: &[],
+        },
+        CommandPage {
+            name: "resume",
+            group: "Session",
+            usage: "/resume [N] [--green]",
+            description: "List local issue runs or attach to one for inspection. --green is blocked until native restore approval is available.",
+            example: "/resume 108",
+            flags: &[],
+            aliases: &[],
+        },
+        CommandPage {
+            name: "worktrees",
+            group: "Session",
+            usage: "/worktrees",
+            description: "List registered issue worktree path, isolated branch, last known seat and dirty/clean Git state.",
+            example: "/worktrees",
+            flags: &[],
+            aliases: &[],
+        },
+        CommandPage {
+            name: "batch",
+            group: "Session",
+            usage: "/batch",
+            description: "Refused: One seat at a time. Worktrees are isolated. No parallel execution is started.",
+            example: "/batch",
+            flags: &[],
+            aliases: &[],
+        },
+        CommandPage {
+            name: "recap",
+            group: "Session",
+            usage: "/recap",
+            description: "Print one human metadata line: outcome, files, last test, review and finish reason. No completion body.",
+            example: "/recap",
+            flags: &[],
+            aliases: &[],
+        },
+        CommandPage {
+            name: "btw",
+            group: "Session",
+            usage: "/btw QUESTION",
+            description: "Ask one read-only model question about current task metadata; no tools, tests, writes, memory or publication changes.",
+            example: "/btw Which acceptance check covers this edge case?",
+            flags: &[],
+            aliases: &[],
+        },
+        CommandPage {
+            name: "context",
+            group: "Session",
+            usage: "/context",
+            description: "Show last measured seat provider, model, effort, input, output, context max, finish reason, character pack budget and prior-feedback inclusion. Missing counts are -.",
+            example: "/context",
+            flags: &[],
+            aliases: &[],
+        },
+        CommandPage {
+            name: "copyrepo",
+            group: "Session",
+            usage: "/copyrepo SOURCE DESTINATION",
+            description: "Copy a standalone local Git repository into a new directory after one-time approval. Quote paths with spaces. No models, network clone, or overwrite.",
+            example: r#"/copyrepo "\\wsl.localhost\Ubuntu\home\me\project" "D:\dev\project""#,
+            flags: &[],
+            aliases: &[],
+        },
+        CommandPage {
+            name: "auth",
+            group: "Settings",
+            usage: "/auth [status|scopes|token NAME]",
+            description: "Check GitHub and model credential availability. Use token NAME to enter a value at the hidden prompt.",
+            example: "/auth status",
+            flags: &[],
+            aliases: &[],
+        },
+        CommandPage {
+            name: "permissions",
+            group: "Settings",
+            usage: "/permissions [status|prompt]",
+            description: "Inspect the local approval policy. Decisions apply once and never replace operating-system or GitHub permissions.",
+            example: "/permissions status",
+            flags: &[],
+            aliases: &["permission"],
+        },
+        CommandPage {
+            name: "verbosity",
+            group: "Settings",
+            usage: "/verbosity [quiet|normal|verbose]",
+            description: "Choose results only, phases and waits, or detailed tool and streaming output for this session.",
+            example: "/verbosity verbose",
+            flags: &[],
+            aliases: &[],
+        },
+        CommandPage {
+            name: "usage",
+            group: "Session",
+            usage: "/usage",
+            description: "Show one panel for the current session: model, endpoint, prompt and completion tokens, context max, effort, finish reason, tool calls, elapsed, thinking and the outbound completion cap. Missing values are -.",
+            example: "/usage",
+            flags: &[],
+            aliases: &[],
+        },
+        CommandPage {
+            name: "map",
+            group: "Session",
+            usage: "/map",
+            description: "Write a filename-only repo map: top two directory levels plus TASK paths, capped at 80 lines. Coder reads require non-docs difficulty4+.",
+            example: "/map",
+            flags: &[],
+            aliases: &[],
+        },
+        CommandPage {
+            name: "checkpoints",
+            group: "Session",
+            usage: "/checkpoints",
+            description: "List current-task checkpoint number, seat, short status and time.",
+            example: "/checkpoints",
+            flags: &[],
+            aliases: &[],
+        },
+        CommandPage {
+            name: "rewind",
+            group: "Session",
+            usage: "/rewind N",
+            description: "Request a checkpoint restore (/undo means latest). Native restore is not yet available; use /checkpoints to inspect.",
+            example: "/rewind 1",
+            flags: &[],
+            aliases: &["undo"],
+        },
+        CommandPage {
+            name: "redraw",
+            group: "Session",
+            usage: "/redraw",
+            description: "Repaint the tray without clearing scrollback.",
+            example: "/redraw",
+            flags: &[],
+            aliases: &[],
+        },
+        CommandPage {
+            name: "compact",
+            group: "Session",
+            usage: "/compact [--aggressive]",
+            description: "Compact multi-turn NLP conversation history and prune bulky tool outputs while preserving byte-stable system prompt caching.",
+            example: "/compact --aggressive",
+            flags: &["--aggressive: condense all prior turns into a single rolling digest"],
+            aliases: &[],
+        },
+        CommandPage {
+            name: "paste",
+            group: "Session",
+            usage: "/paste [list|clear|drop N|PATH ...]",
+            description: "Attach a clipboard image/text or one or more local file paths (or drag-and-drop directly into the prompt), or list/clear active attachments.",
+            example: "/attach src/lib.rs tests/api.rs",
+            flags: &[],
+            aliases: &["attach"],
+        },
+        CommandPage {
+            name: "copy",
+            group: "Session",
+            usage: "/copy [code|N]",
+            description: "Copy the last assistant response, last fenced code block (/copy code), or Nth turn (/copy N) to the clipboard.",
+            example: "/copy code",
+            flags: &[],
+            aliases: &[],
+        },
+        CommandPage {
+            name: "export",
+            group: "Session",
+            usage: "/export [PATH]",
+            description: "Export the current multi-turn session conversation, attachments, and route telemetry to a Markdown file.",
+            example: "/export SESSION_TRANSCRIPT.md",
+            flags: &[],
+            aliases: &[],
+        },
+        CommandPage {
+            name: "voice",
+            group: "Session",
+            usage: "/voice [SECONDS|file PATH|ask [SECONDS|file PATH]|status]",
+            description: "Capture microphone speech-to-text or transcribe an audio file into a prompt or Ask.",
+            example: "/voice file prompt.wav",
+            flags: &[],
+            aliases: &[],
+        },
+        CommandPage {
+            name: "clear",
+            group: "Session",
+            usage: "/clear",
+            description: "Clear the screen and repaint the tray.",
+            example: "/clear",
+            flags: &[],
+            aliases: &[],
+        },
+        CommandPage {
+            name: "quit",
+            group: "Session",
+            usage: "/quit",
+            description: "Exit with code 0; bare exit is also accepted.",
+            example: "/q",
+            flags: &[],
+            aliases: &["q", "exit"],
+        },
+        CommandPage {
+            name: "question",
+            group: "Ask",
+            usage: "/question [--files PATH,PATH --] TEXT",
+            description: "Answer a bounded repository question from explicitly scoped public source excerpts; no task, tools, tests, writes or publication.",
+            example: "/question --files src/api.mjs -- How does this work?",
+            flags: &[],
+            aliases: &[],
+        },
+        CommandPage {
+            name: "ask",
+            group: "Ask",
+            usage: "/ask TEXT",
+            description: "Run a local Ask through planner, coder and reviewer without creating a GitHub issue.",
+            example: "/ask Add a Status section to README.md.",
+            flags: &[],
+            aliases: &[],
+        },
+        CommandPage {
+            name: "clarify",
+            group: "Ask",
+            usage: "/clarify [show|cancel|continue|TEXT]",
+            description: "Inspect private pending intake after a restart; resume with explicit Allowed Files or a relative output directory. Never infers scope.",
+            example: "/clarify show",
+            flags: &[],
+            aliases: &[],
+        },
+        CommandPage {
+            name: "plan",
+            group: "Ask",
+            usage: "/plan TEXT",
+            description: "Preview a private draft. Enter accepts a bounded slice; /stop keeps the draft without executing it.",
+            example: "/plan Add a Status section to README.md.",
+            flags: &[],
+            aliases: &[],
+        },
+        CommandPage {
+            name: "run",
+            group: "Ask",
+            usage: "/run [N [--review-before-post|--pr|--draft-pr]]",
+            description: "Run the saved local Ask or an existing issue. For a preview instead, use /plan TEXT.",
+            example: "/run 108 --review-before-post",
+            flags: &[
+                "--review-before-post: retain the verified issue worktree for review",
+                "--pr or --draft-pr: request a fork pull request after verification",
+            ],
+            aliases: &[],
+        },
+        CommandPage {
+            name: "retry",
+            group: "Ask",
+            usage: "/retry",
+            description: "Run the saved Ask again, or resubmit the last Ask text if there is no saved draft.",
+            example: "/retry",
+            flags: &[],
+            aliases: &[],
+        },
+        CommandPage {
+            name: "stop",
+            group: "Ask",
+            usage: "/stop",
+            description: "Cancel the active seat or confirmed task, like one Ctrl+C.",
+            example: "/stop",
+            flags: &[],
+            aliases: &[],
+        },
+        CommandPage {
+            name: "steer",
+            group: "Ask",
+            usage: "/steer [TEXT|list|clear]",
+            description: "Add a live steering note for the active or next coder turn without widening Allowed Files or editing TASK.md. Type /steer TEXT or a bare line while running; Ctrl+C cancels without steering.",
+            example: "/steer Keep the public API unchanged.",
+            flags: &[],
+            aliases: &[],
+        },
+        CommandPage {
+            name: "queue",
+            group: "Ask",
+            usage: "/queue [TEXT|list|next N|move FROM TO|drop N|pause|resume|run|clear]",
+            description: "Queue up to 16 Asks FIFO (even while a seat is running). Supports reorder (move), pause/resume auto-drain, immediate run, drop N, and clear. /q remains quit.",
+            example: "/queue Add a Status section to README.md.",
+            flags: &[],
+            aliases: &["qs"],
+        },
+        CommandPage {
+            name: "remediate",
+            group: "Ask",
+            usage: "/remediate [TEST ...]",
+            description: "Prepare a test-only remediation task and select a profile. Does not start a separate agent or edit files.",
+            example: "/remediate tests/repl.test.mjs",
+            flags: &[],
+            aliases: &[],
+        },
+        CommandPage {
+            name: "publish",
+            group: "Ask",
+            usage: "/publish [SUBJECT] [--model MODEL]",
+            description: "Print the GitHub App SDK command and metadata for a separate, reviewed publication. Does not publish.",
+            example: "/publish feat: add status --model GPT-6.1-Sol",
+            flags: &["--model MODEL: declare the actual model for the printed command"],
+            aliases: &[],
+        },
+        CommandPage {
+            name: "review",
+            group: "Ask",
+            usage: "/review [--again|--compliance|--pr|--draft-pr]",
+            description: "Inspect the saved reviewer verdict and consumer-repo compliance, or request a reviewed fork PR.",
+            example: "/review --compliance",
+            flags: &[
+                "--again: require a saved TASK.md and show the existing report; does not run a reviewer",
+                "--compliance: audit AI_POLICY.md, CONTRIBUTING.md, rustfmt.toml, and PR requirements",
+                "--pr / --draft-pr: open a reviewed Pull Request (or Draft PR) on the fork from the verified worktree",
+            ],
+            aliases: &[],
+        },
+        CommandPage {
+            name: "model",
+            group: "Model",
+            usage: "/model [ID|clear] [--save]",
+            description: "Show model and host; select for this session unless --save is explicit.",
+            example: "/model deepseek-v4.1-flash --save",
+            flags: &["--save: write the private model setting"],
+            aliases: &[],
+        },
+        CommandPage {
+            name: "effort",
+            group: "Model",
+            usage: "/effort [l|m|h|x|none|status]",
+            description: "Select session effort without writing config; docs cap at high and length retries drop reasoning.",
+            example: "/effort l",
+            flags: &[],
+            aliases: &[],
+        },
+        CommandPage {
+            name: "provider",
+            group: "Model",
+            usage: "/provider",
+            description: "Show session profile name and host, never a key.",
+            example: "/provider",
+            flags: &[],
+            aliases: &[],
+        },
+        CommandPage {
+            name: "fleet",
+            group: "Model",
+            usage: "/fleet [list|use ID|probe [ID] [--set-model [MODEL]]|add FLAGS|discover [--save]]",
+            description: "List or use session profiles, probe models, discover endpoints, or add a profile.",
+            example: "/fleet use spark-4",
+            flags: &[
+                "--set-model [MODEL]: explicitly save a listed model to private config",
+                "--id, --base-url, --model, --context, --concurrency, --hardware, --task-class: existing fleet add flags",
+                "discover: probe loopback and ROSTER_DISCOVER_HOSTS; --save adds discovered profiles without changing the default",
+            ],
+            aliases: &[],
+        },
+        CommandPage {
+            name: "route",
+            group: "Model",
+            usage: "/route [on|off|auto|status]",
+            description: "Inspect or configure hardware-aware NLP complexity classification and automatic fleet routing.",
+            example: "/route auto",
+            flags: &[],
+            aliases: &[],
+        },
+        CommandPage {
+            name: "stats",
+            group: "Model",
+            usage: "/stats [REF] | /stats --delivery [--json]",
+            description: "Read model or delivery metrics without selecting a model.",
+            example: "/stats --delivery",
+            flags: &[],
+            aliases: &[],
+        },
+        CommandPage {
+            name: "issues",
+            group: "Board",
+            usage: "/issues",
+            description: "List up to 100 open issue numbers and titles only; never bodies.",
+            example: "/issues",
+            flags: &[],
+            aliases: &[],
+        },
+        CommandPage {
+            name: "waves",
+            group: "Board",
+            usage: "/waves",
+            description: "List wave-labelled drafts from the active PLAN.md. This command does not open issues.",
+            example: "/waves",
+            flags: &[],
+            aliases: &[],
+        },
+        CommandPage {
+            name: "board",
+            group: "Board",
+            usage: "/board [N|list N|add N TITLE --body BODY|move N ISSUE STATUS|run N [--pr|--draft-pr|--review-before-post|--merge]]",
+            description: "Inspect a GitHub Project v2 Kanban board, manage cards, or run pending issues. Local verification leaves cards In Progress without publication.",
+            example: "/board list 6",
+            flags: &[
+                "list N: list Project v2 Kanban board #N columns and cards",
+                "add N TITLE --body BODY: create a GitHub issue and add it to Project #N",
+                "move N ISSUE STATUS: move issue #ISSUE on Project #N to Todo, In Progress, or Done",
+                "run N: run pending cards; --review-before-post retains worktrees, --pr or --draft-pr requests a fork PR, --merge requires a PR",
+            ],
+            aliases: &["kanban"],
+        },
+        CommandPage {
+            name: "issue",
+            group: "Board",
+            usage: "/issue N",
+            description: "Show cached title/state/branch/PR metadata; query GitHub only on a cache miss.",
+            example: "/issue 108",
+            flags: &[],
+            aliases: &[],
+        },
+        CommandPage {
+            name: "diff",
+            group: "Board",
+            usage: "/diff",
+            description: "Print tracked git diff filenames in the current issue worktree, never file bodies.",
+            example: "/diff",
+            flags: &[],
+            aliases: &[],
+        },
+        CommandPage {
+            name: "log",
+            group: "Board",
+            usage: "/log N|debug",
+            description: "Tail local seat logs; debug tail is refused while debug is off.",
+            example: "/log 108",
+            flags: &[],
+            aliases: &[],
+        },
+        CommandPage {
+            name: "eval",
+            group: "Human",
+            usage: "/eval TARGET accept|reject|rework --minutes N --difficulty 1-5 \"TEXT\"",
+            description: "Record a human evaluation; agents cannot call it. Legacy positional difficulty and again remain accepted.",
+            example: "/eval roster-108-coder accept --minutes 15 --difficulty 2 \"Meets the checks.\"",
+            flags: &[
+                "--minutes N: actual human elapsed minutes",
+                "--difficulty 1-5: human task difficulty",
+            ],
+            aliases: &[],
+        },
+        CommandPage {
+            name: "recommend",
+            group: "Human",
+            usage: "/recommend [feat|fix|docs|test] [--difficulty 1-5]",
+            description: "Read a route for the last task or default feat/difficulty2 without changing the model.",
+            example: "/recommend",
+            flags: &["--difficulty 1-5: required task capacity"],
+            aliases: &[],
+        },
+        CommandPage {
+            name: "statusbar",
+            group: "Settings",
+            usage: "/statusbar on|off",
+            description: "Toggle both tray bars for this process.",
+            example: "/statusbar off",
+            flags: &[],
+            aliases: &[],
+        },
+        CommandPage {
+            name: "debug",
+            group: "Settings",
+            usage: "/debug on|off|status",
+            description: "Toggle or show metadata-only debug logging for this process.",
+            example: "/debug status",
+            flags: &[],
+            aliases: &[],
+        },
+        CommandPage {
+            name: "doctor",
+            group: "Settings",
+            usage: "/doctor [warm|copilot [--opt-in] [--runtime PATH] [--model ID]|openshell [--opt-in] [--approve-live] [--runtime PATH] [--gateway URL] [--policy PATH] [--provider ID]]",
+            description: "Run existing prerequisite checks, a read-only warm probe, or blocked offline Copilot/OpenShell diagnostics; never enables a worker or starts login.",
+            example: "/doctor openshell --opt-in",
+            flags: &[],
+            aliases: &[],
+        },
+        CommandPage {
+            name: "config",
+            group: "Settings",
+            usage: "/config [path|set KEY VALUE]",
+            description: "Show redacted private config or its path. Set only effort/context budget; statusbar/debug are process-only. Endpoints, PEM paths and policy are refused.",
+            example: "/config set context.budget 12000",
+            flags: &[],
+            aliases: &[],
+        },
+        CommandPage {
+            name: "vault",
+            group: "Settings",
+            usage: "/vault [list]|get NAME|set NAME",
+            description: "Manage named secrets without showing values.",
+            example: "/vault set ROSTER_API_KEY",
+            flags: &[],
+            aliases: &[],
+        },
+        CommandPage {
+            name: "update",
+            group: "Settings",
+            usage: "/update [--check]",
+            description: "Check for or install the latest Roster release from origin/main into ~/.roster.",
+            example: "/update --check",
+            flags: &["--check"],
+            aliases: &[],
+        },
+    ]
+}
+
+pub fn canonical_command(name: &str) -> &str {
+    commands()
+        .iter()
+        .find(|cmd| cmd.name == name || cmd.aliases.contains(&name))
+        .map_or(name, |cmd| cmd.name)
+}
+
+pub fn complete_command(line: &str) -> (Vec<String>, String) {
+    if !line.starts_with('/') || !line[1..].bytes().all(|b| b.is_ascii_lowercase()) {
+        return (Vec::new(), line.to_owned());
+    }
+    let mut matches = commands()
+        .iter()
+        .flat_map(|cmd| std::iter::once(cmd.name).chain(cmd.aliases.iter().copied()))
+        .filter(|name| name.starts_with(&line[1..]))
+        .map(|name| format!("/{name}"))
+        .collect::<Vec<_>>();
+    matches.sort();
+    (matches, line.to_owned())
+}
+
+pub fn format_help(target: &str) -> Option<String> {
+    let trimmed = target.trim();
+    let selected = trimmed.strip_prefix('/').unwrap_or(trimmed).to_lowercase();
+    let command = commands()
+        .iter()
+        .find(|entry| entry.name == selected || entry.aliases.contains(&selected.as_str()));
+    let group = (!trimmed.starts_with('/'))
+        .then(|| {
+            COMMAND_GROUPS
+                .iter()
+                .copied()
+                .find(|name| name.eq_ignore_ascii_case(&selected))
+        })
+        .flatten();
+    if let Some(command) = command.filter(|_| group.is_none()) {
+        let aliases = if command.aliases.is_empty() {
+            "(none)".to_owned()
+        } else {
+            command
+                .aliases
+                .iter()
+                .map(|alias| format!("/{alias}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let quit_suffix = if command.name == "quit" {
+            "; bare exit"
+        } else {
+            ""
+        };
+        let flags = if command.flags.is_empty() {
+            "  (none)".to_owned()
+        } else {
+            command
+                .flags
+                .iter()
+                .map(|flag| format!("  {flag}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        return Some(format!(
+            "Usage: {}\n{}\nAliases: {aliases}{quit_suffix}\nFlags:\n{flags}\nExample: {}\n",
+            command.usage, command.description, command.example
+        ));
+    }
+    if !selected.is_empty() && group.is_none() {
+        return None;
+    }
+    let groups = match group {
+        Some(group) => vec![group],
+        None => COMMAND_GROUPS.to_vec(),
+    };
+    let sections = groups
+        .into_iter()
+        .map(|group_name| {
+            let items = commands()
+                .iter()
+                .filter(|entry| entry.group == group_name)
+                .map(|entry| format!("  {}", entry.usage))
+                .collect::<Vec<_>>()
+                .join("\n");
+            format!("{group_name}\n{items}")
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    Some(format!("Commands:\n{sections}\n"))
+}

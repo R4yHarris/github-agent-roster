@@ -1,0 +1,332 @@
+use crate::json::Value;
+use crate::shell::banner::banner_for_branch;
+use crate::shell::dispatch::ParsedLine;
+use crate::shell::permissions::settle_permission;
+use crate::shell::session::Verbosity;
+use crate::shell::terminal::{
+    LiveRunInputGuard, permission_menu, read_interactive_line, terminal_columns,
+};
+use crate::shell::{
+    ShellAction, ShellSession, clean_display, format_banner, format_operator_badges, local_copy,
+    render_tray_block,
+};
+use crate::{Error, domain};
+use std::io::Write;
+use std::path::Path;
+
+async fn submit_line(
+    session: &mut ShellSession,
+    raw: &str,
+    interactive: bool,
+) -> Result<(ShellAction, bool), Error> {
+    let text = session.input_text(raw);
+    let line = session.parse_line(&text)?;
+    let work = line.starts_work(session);
+    let action = if work {
+        dispatch_work(session, line, interactive).await?
+    } else {
+        session.dispatch_parsed(line).await?
+    };
+    Ok((action, work))
+}
+
+async fn dispatch_work(
+    session: &mut ShellSession,
+    line: ParsedLine<'_>,
+    interactive: bool,
+) -> Result<ShellAction, Error> {
+    session.cancellation = crate::cancel::CancellationSource::default();
+    let source = session.cancellation.clone();
+    domain::put(&mut session.display, "state", Value::string("running"))?;
+    domain::put(&mut session.display, "seat", Value::Null)?;
+    let live_queue = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    session.live_reader = if interactive {
+        LiveRunInputGuard::enter(session, live_queue.clone())?
+    } else {
+        None
+    };
+    let result = {
+        let operation = session.dispatch_parsed(line);
+        tokio::pin!(operation);
+        tokio::select! {
+            result = &mut operation => result,
+            signal = tokio::signal::ctrl_c() => {
+                if let Err(e) = signal {
+                    eprintln!("Cannot listen for Ctrl+C: {e}");
+                }
+                let cancelled = source.cancel(crate::cancel::Reason::Cancelled);
+                let result = operation.await;
+                cancelled.and(result)
+            }
+        }
+    };
+    drop(session.live_reader.take());
+    session.cancellation = crate::cancel::CancellationSource::default();
+    session
+        .ask_queue
+        .append(&mut live_queue.lock().unwrap_or_else(|e| e.into_inner()));
+    if result.is_err() || source.token().reason()?.is_some() {
+        domain::put(&mut session.display, "state", Value::string("failed"))?;
+    } else if domain::is_text(session.display.get("state"), "running") {
+        domain::put(&mut session.display, "state", Value::string("idle"))?;
+    }
+    source.token().check()?;
+    result
+}
+
+pub fn is_local_copy_prompt(text: &str) -> Result<bool, Error> {
+    let cwd = std::env::current_dir().map_err(|e| Error::new("Error", e.to_string()))?;
+    Ok(local_copy::Request::parse(&cwd, text.trim())?.is_some())
+}
+
+pub async fn run_prompt(
+    cwd: &Path,
+    installation: &Path,
+    environment: &Value,
+    prompt: &str,
+    debug: bool,
+) -> Result<String, Error> {
+    if prompt.trim().is_empty() {
+        return Err(Error::type_error("Supply a nonempty local prompt."));
+    }
+
+    let mut session = ShellSession::new(cwd, installation, environment, debug)?;
+    session.live_output = true;
+    session.verbosity = Verbosity::Quiet;
+    session.statusbar = false;
+    session.color = false;
+    let (ShellAction::Continue(output), _) =
+        submit_line(&mut session, &format!("/ask {prompt}"), false).await?
+    else {
+        return Err(Error::type_error(
+            "This prompt requires an interactive roster session.",
+        ));
+    };
+    if session.pending_permission.is_some() {
+        print!("{output}");
+        if !permission_menu()? {
+            return Err(Error::type_error("Denied. No action taken."));
+        }
+        return session.decide_permission(true).await;
+    }
+    if session.pending_clarification.is_some() || !session.can_drain_queue() {
+        return Err(Error::new("Incomplete", output));
+    }
+    Ok(output)
+}
+
+pub async fn start_repl(
+    cwd: &Path,
+    installation: &Path,
+    environment: &Value,
+    debug_enabled: bool,
+) -> Result<u8, Error> {
+    start_repl_with_prompt(cwd, installation, environment, debug_enabled, None).await
+}
+
+pub async fn start_repl_with_prompt(
+    cwd: &Path,
+    installation: &Path,
+    environment: &Value,
+    debug_enabled: bool,
+    initial: Option<&str>,
+) -> Result<u8, Error> {
+    use std::io::IsTerminal;
+    let mut session = ShellSession::new(cwd, installation, environment, debug_enabled)?;
+    let color = std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
+    session.live_output = true;
+    session.color = color;
+    let branch = clean_display(session.display.get("branch"), "-");
+    let facts = banner_for_branch(cwd, installation, environment, &session.config, &branch);
+    let banner = format_banner(&facts, color);
+    let mut stdout = std::io::stdout();
+    stdout
+        .write_all(banner.as_bytes())
+        .and_then(|()| stdout.flush())
+        .map_err(|e| Error::new("Error", e.to_string()))?;
+
+    if std::io::stdout().is_terminal() {
+        println!(
+            "Describe a task or use /help.  /question read-only  /plan preview  /status progress"
+        );
+        println!(
+            "During work: /steer NOTE  /queue ASK  /stop   |   /verbosity quiet|normal|verbose"
+        );
+    }
+    let mut initial = initial.map(|text| format!("/ask {text}"));
+    let mut current_prompt = String::from("roster> ");
+    loop {
+        let cols = terminal_columns();
+        if !session.tray_visible {
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0.0, |d| d.as_secs_f64() * 1000.0);
+            let (tray_block, prompt, bar_lines) = render_tray_block(
+                &session.display,
+                &session.ask_queue,
+                session.statusbar,
+                session.debug.enabled(),
+                cols,
+                color,
+                now_ms,
+            );
+            let steer_count = match session.steering_inbox.lock() {
+                Ok(guard) => guard.len(),
+                Err(poisoned) => poisoned.into_inner().len(),
+            };
+            let badge_line = format_operator_badges(
+                session.attachments.len(),
+                steer_count,
+                session.ask_queue.len(),
+                session.queue_paused,
+                color,
+            );
+            current_prompt = prompt.clone();
+            session.bar_lines = bar_lines + usize::from(badge_line.is_some());
+            session.tray_visible = true;
+            let prefix = match badge_line {
+                Some(line) => format!("{line}\n{tray_block}{prompt}"),
+                None => format!("{tray_block}{prompt}"),
+            };
+            stdout
+                .write_all(prefix.as_bytes())
+                .and_then(|()| stdout.flush())
+                .map_err(|e| Error::new("Error", e.to_string()))?;
+        }
+
+        let pastes_dir = session.session_storage_root().join("pastes");
+        let Some(trimmed_line) = (if initial.is_some() {
+            initial.take()
+        } else {
+            read_interactive_line(
+                &mut stdout,
+                &current_prompt,
+                &session.history,
+                session.pending_secret.is_some(),
+                cols,
+                &session.cwd,
+                Some(&pastes_dir),
+            )?
+        }) else {
+            break;
+        };
+        session.tray_visible = false;
+        if session.pending_secret.is_some() && color {
+            let _ = stdout.write_all(b"\x1b[1A\r\x1b[2KSecret (input hidden): ********\n");
+            let _ = stdout.flush();
+        }
+        let mut completed_work = false;
+        match submit_line(&mut session, &trimmed_line, true).await {
+            Ok((ShellAction::Continue(out), work)) => {
+                completed_work = work;
+                if !out.is_empty() {
+                    if session.tray_visible {
+                        let _ = stdout.write_all(b"\r\x1b[2K");
+                        if session.bar_lines > 0 {
+                            let _ = stdout.write_all(
+                                format!("\x1b[{}A\r\x1b[J", session.bar_lines).as_bytes(),
+                            );
+                        }
+                        session.tray_visible = false;
+                    }
+                    stdout
+                        .write_all(out.as_bytes())
+                        .and_then(|()| stdout.flush())
+                        .map_err(|e| Error::new("Error", e.to_string()))?;
+                }
+            }
+            Ok((ShellAction::ClearScreen, _)) => {
+                session.tray_visible = false;
+                stdout
+                    .write_all(b"\x1b[2J\x1b[H")
+                    .and_then(|()| stdout.flush())
+                    .map_err(|e| Error::new("Error", e.to_string()))?;
+            }
+            Ok((ShellAction::Redraw, _)) => {
+                if session.tray_visible {
+                    let _ = stdout.write_all(b"\r\x1b[2K");
+                    if session.bar_lines > 0 {
+                        let _ = stdout
+                            .write_all(format!("\x1b[{}A\r\x1b[J", session.bar_lines).as_bytes());
+                    }
+                    session.tray_visible = false;
+                }
+            }
+            Ok((ShellAction::PromptSecret(prompt_str), _)) => {
+                session.tray_visible = false;
+                stdout
+                    .write_all(prompt_str.as_bytes())
+                    .and_then(|()| stdout.flush())
+                    .map_err(|e| Error::new("Error", e.to_string()))?;
+                let Some(sec_trimmed) = read_interactive_line(
+                    &mut stdout,
+                    &prompt_str,
+                    &session.history,
+                    true,
+                    cols,
+                    &session.cwd,
+                    None,
+                )?
+                else {
+                    break;
+                };
+                match session.dispatch_line(&sec_trimmed).await {
+                    Ok(ShellAction::Continue(out)) => stdout
+                        .write_all(out.as_bytes())
+                        .and_then(|()| stdout.flush())
+                        .map_err(|e| Error::new("Error", e.to_string()))?,
+                    Ok(_) => return Err(Error::type_error("Expected a secret response.")),
+                    Err(error) => eprintln!("{}", session.redact_text(&error.message)?),
+                }
+            }
+            Ok((ShellAction::Exit, _)) => break,
+            Err(err) => {
+                if session.tray_visible {
+                    let _ = stdout.write_all(b"\r\x1b[2K");
+                    if session.bar_lines > 0 {
+                        let _ = stdout
+                            .write_all(format!("\x1b[{}A\r\x1b[J", session.bar_lines).as_bytes());
+                    }
+                    session.tray_visible = false;
+                }
+                let mut stderr = std::io::stderr();
+                let _ = stderr.write_all(format!("{}\n", err.message).as_bytes());
+                let _ = stderr.flush();
+            }
+        }
+        if !settle_permission(&mut session).await? {
+            continue;
+        }
+        while completed_work && session.can_drain_queue() && !session.ask_queue.is_empty() {
+            let next_ask = session.ask_queue.remove(0);
+            let remaining = session.ask_queue.len();
+            let banner =
+                format!("\n[Queue] Running next queued Ask ({remaining} remaining): {next_ask}\n");
+            let _ = stdout.write_all(banner.as_bytes());
+            let _ = stdout.flush();
+            let q_res = submit_line(&mut session, &format!("/ask {next_ask}"), true).await;
+            match q_res {
+                Ok((ShellAction::Continue(out), _)) => {
+                    if !out.is_empty() {
+                        let _ = stdout.write_all(out.as_bytes());
+                        let _ = stdout.flush();
+                    }
+                    if !settle_permission(&mut session).await? {
+                        break;
+                    }
+                }
+                Ok((ShellAction::Exit, _)) => {
+                    return Ok(0);
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    let mut stderr = std::io::stderr();
+                    let _ = stderr.write_all(format!("{}\n", err.message).as_bytes());
+                    let _ = stderr.flush();
+                    break;
+                }
+            }
+        }
+    }
+    Ok(0)
+}

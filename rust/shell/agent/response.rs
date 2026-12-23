@@ -1,0 +1,231 @@
+use super::input::{Report, TurnInput};
+use super::tools::ToolActivity;
+use crate::json::Value;
+use crate::shell::workspace::in_requested_directory;
+use crate::shell::{
+    ConversationTurn, ShellSession, render_markdown_as_html_report, resolve_inventory_target_path,
+};
+use crate::state::secure;
+use crate::{Error, domain};
+use std::fs;
+use std::path::PathBuf;
+
+pub(super) fn synthesis_request(user_context: &str, messages: &[Value]) -> Value {
+    let mut collected_tool_evidence = String::new();
+    for msg in messages {
+        if domain::is_text(msg.get("role"), "tool") {
+            let tname = msg
+                .get("name")
+                .and_then(Value::as_string)
+                .and_then(|t| t.to_utf8().ok())
+                .unwrap_or_else(|| "tool".to_owned());
+            let tcontent = msg
+                .get("content")
+                .and_then(Value::as_string)
+                .and_then(|t| t.to_utf8().ok())
+                .unwrap_or_default();
+            if !tcontent.is_empty() && collected_tool_evidence.len() < 48_000 {
+                let snip: String = tcontent.chars().take(6000).collect();
+                collected_tool_evidence
+                    .push_str(&format!("\n### Tool Output (`{tname}`)\n{snip}\n"));
+            }
+        }
+    }
+    let synth_user = format!(
+        "{user_context}\n\nAdditional Tool Inspection Evidence:\n{collected_tool_evidence}\n\nWrite the complete, self-contained, deeply technical Markdown report fulfilling the user's request in a single response (covering repository structure, supported features & functionality, outstanding items, and quality, security & maintainability evaluations and numeric scores out of 100). Output ONLY the Markdown document; do not emit <tool_call> tags, function calls, or raw HTML tags."
+    );
+    let grace_messages = vec![
+        Value::object(vec![
+            ("role", Value::string("system")),
+            (
+                "content",
+                Value::string(
+                    "You are Roster, a Principal Software Architect, Application Security Auditor, and SDLC Compliance Engineer. Author a thorough, board-ready, evidence-grounded Markdown report based strictly on the supplied repository inspection evidence and tool outputs. Cite real file paths, configurations, workflows, and policies found in the repository. Output only pure Markdown without any <tool_call> tags or tool invocations.",
+                ),
+            ),
+        ]),
+        Value::object(vec![
+            ("role", Value::string("user")),
+            ("content", Value::string(&synth_user)),
+        ]),
+    ];
+    Value::object(vec![
+        ("messages", Value::Array(grace_messages)),
+        ("max_tokens", Value::Number(4096.0)),
+    ])
+}
+
+impl ShellSession {
+    pub(super) fn finish_agent_turn(
+        &mut self,
+        input: &TurnInput<'_>,
+        activity: ToolActivity,
+        mut final_text: Option<String>,
+    ) -> Result<Option<String>, Error> {
+        let ToolActivity {
+            files: mut wrote_files,
+            trace: tool_trace,
+            outputs: command_outputs,
+            ..
+        } = activity;
+        if let Some(first_written) = wrote_files.first().filter(|_| final_text.is_none()) {
+            if let Ok(written_body) = fs::read_to_string(first_written) {
+                final_text = Some(written_body.trim().to_owned());
+            }
+        }
+        if final_text.is_none() && !input.evidence.is_empty() {
+            final_text = Some(input.evidence.clone());
+        }
+
+        domain::put(&mut self.display, "lastTestName", Value::Null)?;
+        let Some(reply) = final_text else {
+            if !command_outputs.is_empty() {
+                let joined = command_outputs.join("\n");
+                domain::put(&mut self.display, "state", Value::string("passed"))?;
+                return self.redact_text(&joined).map(Some);
+            }
+            return Ok(None);
+        };
+        let reply = self.finish_report(input, &mut wrote_files, reply)?;
+        let mut header = String::new();
+        if !tool_trace.is_empty() {
+            header.push_str(&format!(
+                "Agent tools executed ({}): {}\n",
+                tool_trace.len(),
+                tool_trace.join(" -> ")
+            ));
+        }
+        for wf in &wrote_files {
+            header.push_str(&format!("Wrote file: {}\n", wf.display()));
+        }
+        for cmd_out in &command_outputs {
+            header.push_str(cmd_out);
+            if !header.ends_with('\n') {
+                header.push('\n');
+            }
+        }
+        if !header.is_empty() {
+            header.push('\n');
+        }
+
+        let summary_snip: String = reply.chars().take(4000).collect();
+        self.conversation_turns.push(ConversationTurn {
+            user: input.user_text.to_owned(),
+            tool_summary: tool_trace.join(", "),
+            assistant: summary_snip,
+            target_repo: input.matched_repos.first().map(|repo| repo.name.clone()),
+        });
+        if self.conversation_turns.len() > 8 {
+            let drain_count = self.conversation_turns.len() - 8;
+            self.conversation_turns.drain(0..drain_count);
+        }
+
+        domain::put(&mut self.display, "state", Value::string("passed"))?;
+        let combined = format!("{header}{reply}\n");
+        Ok(Some(self.redact_text(&combined)?))
+    }
+
+    fn finish_report(
+        &mut self,
+        input: &TurnInput<'_>,
+        wrote_files: &mut Vec<PathBuf>,
+        mut reply: String,
+    ) -> Result<String, Error> {
+        let user_text = input.user_text;
+        let matched_repos = &input.matched_repos;
+        let deep_initial_evidence = input.evidence.as_str();
+        if input.report == Report::None {
+            return Ok(reply);
+        }
+        let wants_html_report = input.report == Report::Html;
+        let repo_label = matched_repos
+            .first()
+            .map_or("Repository", |repo| repo.name.as_str());
+        let mut has_html_written = false;
+        if wants_html_report {
+            for wf in wrote_files.iter() {
+                if wf
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_none_or(|e| !e.eq_ignore_ascii_case("html"))
+                {
+                    continue;
+                }
+                has_html_written = true;
+                let existing =
+                    fs::read_to_string(wf).map_err(|e| secure::io_error("Read report", wf, e))?;
+                let trimmed = existing.trim_start();
+                if !trimmed.starts_with("<!DOCTYPE")
+                    && !trimmed.starts_with("<!doctype")
+                    && !trimmed.starts_with("<html")
+                {
+                    let upgraded = render_markdown_as_html_report(
+                        repo_label,
+                        &existing,
+                        deep_initial_evidence,
+                    );
+                    self.write_text_output(wf, &upgraded)?;
+                }
+            }
+        }
+
+        if wrote_files.is_empty() || (wants_html_report && !has_html_written) {
+            let default_name = if let Some(first) = matched_repos.first() {
+                let stem = first
+                    .name
+                    .split('-')
+                    .next()
+                    .unwrap_or(&first.name)
+                    .to_ascii_uppercase();
+                if wants_html_report {
+                    format!("{stem}_REPORT.html")
+                } else {
+                    format!("{stem}_COMPLIANCE_REPORT.md")
+                }
+            } else if wants_html_report {
+                "REPOSITORY_REPORT.html".to_owned()
+            } else {
+                "COMPLIANCE_REPORT.md".to_owned()
+            };
+            let mut target_path =
+                resolve_inventory_target_path(user_text, &self.cwd, &self.environment);
+            if target_path.file_name().and_then(|n| n.to_str())
+                == Some("DEV_DRIVES_AND_REPOSITORIES.md")
+                && !user_text
+                    .to_lowercase()
+                    .contains("dev_drives_and_repositories.md")
+            {
+                if let Some(parent) = target_path.parent() {
+                    target_path = parent.join(&default_name);
+                }
+            }
+            if wants_html_report
+                && target_path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_none_or(|e| !e.eq_ignore_ascii_case("html"))
+            {
+                if let Some(parent) = target_path.parent() {
+                    target_path = parent.join(&default_name);
+                }
+            }
+            let target_path =
+                in_requested_directory(target_path, user_text, matched_repos, &default_name);
+            if wants_html_report {
+                let html =
+                    render_markdown_as_html_report(repo_label, &reply, deep_initial_evidence);
+                self.write_text_output(&target_path, html.trim_end())?;
+            } else {
+                if !deep_initial_evidence.is_empty() && !reply.contains("## Appendix:") {
+                    reply.push_str(
+                        "\n\n---\n\n## Appendix: Automated Repository Inspection Evidence\n\n",
+                    );
+                    reply.push_str(deep_initial_evidence);
+                }
+                self.write_text_output(&target_path, reply.trim_end())?;
+            }
+            wrote_files.push(target_path);
+        }
+        Ok(reply)
+    }
+}

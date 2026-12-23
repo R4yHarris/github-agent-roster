@@ -1,57 +1,28 @@
 # Onboarding wizard
 
-**Native Rust status:** Roster is a native Rust executable (`roster` /
-`roster.exe`) with zero runtime npm dependencies and a locked offline Cargo
-dependency graph (`Cargo.toml`, Rust 2024, MSRV 1.85). Both `roster onboard
-[--discover]` and interactive `/onboard` are implemented in native Rust
-([`rust/shell.rs`](../rust/shell.rs)), and onboarded `.roster/fleet.yml`
-profiles bridge directly into NVIDIA OpenShell inference provider profiles via
-[`rust/openshell.rs`](../rust/openshell.rs).
+After [installing the native executable](INSTALL.md), run these commands in
+your OS terminal, not at the `roster>` prompt:
 
-Install from a persistent clone with its contracts submodule, then run
-the wizard in the project you want to configure. Git and `gh` are needed
-for the issue and PR workflow; the wizard never installs App credentials,
-policy, or workflows.
-
-## Windows PowerShell (Native — WSL Not Required)
-
-Install Rust 1.85+, Git, and GitHub CLI for Windows, then in PowerShell:
-
-```powershell
-git clone --recurse-submodules https://github.com/R4yHarris/github-agent-roster.git
-cd github-agent-roster
-cargo build --release --locked --offline
+```text
+roster --version
+roster onboard
+roster doctor
+roster
 ```
 
-For a first run in this clone:
+The [Rust wizard](../rust/onboard.rs) configures an OpenAI-compatible
+endpoint, fleet and local preferences. It does not install App credentials,
+policy or workflows. There is no `/onboard` slash command or npm install step.
 
-```powershell
-.\target\release\roster.exe --help
-.\target\release\roster.exe onboard
-.\target\release\roster.exe doctor
-.\target\release\roster.exe
-```
+## Choosing a terminal
 
-`roster.exe` runs natively on Windows using Win32 Job Objects (`process-wrap` +
-`win32job`) and Windows ACLs; **WSL is not required** to install Roster, run
-`roster onboard`, open `roster shell`, execute builtin `planner -> coder ->
-reviewer` slices, or run `roster doctor --openshell`.
-
-## WSL (Optional for WSL-Hosted Models or Live OpenShell Landlock Sandboxes)
-
-If you choose to run Roster inside WSL, or use WSL 2 to host NVIDIA OpenShell's
-Linux Landlock (ABI v3+) kernel sandbox on a Windows machine, build the native
-Linux binary inside WSL:
-
-```sh
-git clone --recurse-submodules https://github.com/R4yHarris/github-agent-roster.git
-cd github-agent-roster
-cargo build --release --locked --offline
-./target/release/roster --help
-./target/release/roster onboard
-./target/release/roster doctor
-./target/release/roster
-```
+- **Windows x64 or ARM64:** use native PowerShell 7 and `roster.exe`. WSL
+  is not required. Check `Get-Command roster` if the wrong binary starts.
+- **Linux and macOS:** use `command -v roster` in the terminal where you
+  installed it. If needed, run `source ~/.roster/env.sh`. Do not run the
+  wizard as root to work around PATH or file permissions.
+- **WSL:** install the Linux binary inside the distribution. Keep private
+  settings on the Linux filesystem. Windows and WSL have separate homes.
 
 vLLM may run inside WSL, on Windows, or on a DGX host. Its default API port
 is **8000**, with base URL `http://127.0.0.1:8000/v1` when loopback reaches
@@ -61,54 +32,22 @@ reach a Windows-hosted server. Paste the reachable Windows host IP
 Roster does not guess that address, modify the network, or open firewall
 ports. Use a secured endpoint or tunnel for access beyond loopback.
 
-## Linux
-
-Use a user-managed Node 20+ installation, Git, and GitHub CLI:
-
-```sh
-git clone --recurse-submodules https://github.com/R4yHarris/github-agent-roster.git
-cd github-agent-roster
-npm install -g .
-roster --help
-roster onboard
-roster doctor
-roster
-```
-
-Run onboarding from the target project if it differs from this clone.
-A local or DGX vLLM endpoint uses the same prompts and `/v1/models`
-discovery; configure a reachable secured host if it is not on loopback.
-
 ## Local and WSL discovery
 
-On every supported platform, ordinary onboarding discovers local and registered
-endpoints before selecting a default. `onboard --discover` additionally includes
-bounded LAN candidates and `ROSTER_DISCOVER_HOSTS`; Windows asks before inspecting
-running WSL distributions. Discovery never supplies publishing or inference
-credentials to candidate servers. Confirmed onboarding adds discovered models
-with reported context limits while retaining existing profiles; missing limits
-are reported rather than guessed. For discovery without reconfiguring the
-default or permissions, use `fleet discover --wsl --save` on Windows.
+`roster onboard` probes loopback addresses. `roster onboard --discover`
+also checks comma-separated base URLs in `ROSTER_DISCOVER_HOSTS`. Neither
+scans a subnet nor enumerates WSL distributions. These discovery requests
+are unauthenticated model metadata probes with a two-second limit per URL.
+Check the suggested URL carefully: the subsequent probe of the **selected**
+endpoint can use the configured inference key. Use only a trusted server.
 
-## macOS
+To discover additional models without changing the default, use
+`/fleet discover` in the shell, adding `--save` to store eligible profiles.
+Supply a reachable URL for hosts outside loopback, including WSL.
 
-Use a user-managed Node 20+ installation, Git, and GitHub CLI:
+## Optional diagnostics
 
-```sh
-git clone --recurse-submodules https://github.com/R4yHarris/github-agent-roster.git
-cd github-agent-roster
-npm install -g .
-roster --help
-roster onboard
-roster doctor
-roster
-```
-
-The same numbered prompts work in the macOS terminal. The server can be
-on another secured host; use its actual reachable vLLM URL and model.
-Do not run onboarding with `sudo` to work around global-bin PATH setup.
-
-## Wizard steps
+Skip to the [wizard steps](#wizard-steps) for ordinary setup.
 
 ### Optional Copilot offline diagnostics
 
@@ -164,8 +103,7 @@ in their own terminal. Roster does not log in, collect codes, extract/display/
 copy/delete credentials or start logout. Logout alone does not remove an
 environment-token override; the human must review its source separately.
 The [official install guide](https://docs.github.com/en/copilot/how-tos/copilot-cli/set-up-copilot-cli/install-copilot-cli)
-describes separate installation; npm CLI requires Node 22+, whereas Roster
-remains Node 20 ESM with zero runtime dependencies.
+describes separate installation. Roster itself is a native Rust executable.
 
 License, account/model policy, external repository-data disclosure, retention,
 finite budget and spend authorization are unknown. No live setup, provider
@@ -199,11 +137,11 @@ local loopback endpoints (`127.0.0.1`/`localhost`) to `host.openshell.internal`
 and emits `placeholder_only: true` for `api_key_env` secrets while rejecting
 `GITHUB_APP_*` credentials.
 
-### Existing local wizard
+## Wizard steps
 
 1. Run `roster onboard` in a terminal. The wizard displays the platform.
    Non-TTY input or output prints `roster onboard needs a terminal` and
-   exits 2 without writing files.
+   exits 1 before discovery or writing files.
 2. Choose the LLM endpoint and an actual model. Prompts show defaults in
    brackets; Enter (including whitespace-only input) accepts that displayed
    value without asking you to retype it. This also applies to `[yes]` and
@@ -216,8 +154,8 @@ and emits `placeholder_only: true` for `api_key_env` secrets while rejecting
    rule is written. Existing config also requires explicit overwrite
    consent; declining either confirmation preserves it. Changed private files
    keep timestamped ignored `.bak` copies of their previous bytes.
-5. After a confirmed atomic write, read the doctor result. Ctrl+C before
-   write confirmation exits 0 without a half-finished config.
+5. After the confirmed write, read the doctor result. Declining the final
+   confirmation exits without changing configuration or fleet settings.
 
 Pressing Enter at `Continue? [yes]` proceeds with the default profile.
 The profile and config are written only after the final write confirmation;
@@ -225,36 +163,30 @@ Enter at `Confirm write .roster/config.yml? [yes]` accepts that confirmation.
 `Show advanced settings? [no]` stays off on Enter. Invalid nonempty yes/no
 answers still ask again; `[required]` marks missing input, not a default value.
 
-For installation commands, see [INSTALL.md](INSTALL.md). The implementation
-is [src/onboard/wizard.mjs](../src/onboard/wizard.mjs); neither the wizard nor
-its local preferences changes App policy, vendor sources, or workflows.
 `roster init` remains non-interactive: it copies examples without
 overwriting existing files. It is not a substitute for confirming the
-private config in the wizard.
-After onboarding, `roster fleet assist` uses that configured default vLLM
-model to interview additional endpoints one at a time. It previews
-validated YAML and appends only after explicit yes at
-`Write this profile? [no]`; failure of the model leaves template questions
-available. See [Assisted setup](FLEET.md#assisted-setup).
+private config in the wizard. To add another endpoint, use the shell's
+`/fleet add --id NAME --base-url URL --model ID --context N`. Use the
+actual served ID and token capacity; `--context` is optional if reported.
 
-The saved `.roster/config.yml` is at the current Git worktree root
-(even when launched from a nested directory), or the current directory
-outside Git. Roster ensures private config is ignored and refuses a
-tracked config. Commands prefer the project's saved settings, then
-installation settings. Nothing changes the installed package's config
-when onboarding a different project.
+Review **Config** and **Fleet** before saving. An existing private config
+in the canonical repository wins, including when launched from a linked
+worktree. Otherwise Roster checks machine settings and then the installation.
+With no existing config, it uses the machine home when available, otherwise
+the installation. `ROSTER_MACHINE_HOME` names the parent of `.roster`.
+The wizard writes both private documents at the selected root and checks
+ignore rules in a Git repository. See [configuration resolution](../rust/config.rs).
 
 ## Probing /v1/models
 
-The endpoint step defaults to `http://127.0.0.1:8000/v1`. WSL talking to a
-Windows-hosted server may need the Windows host IP instead of localhost.
+The suggested URL is the first discovered endpoint, the configured URL,
+or `http://127.0.0.1:8000/v1` if neither is available.
 Enter the API base URL, not the full models or chat-completions endpoint.
 
 The wizard GETs `<base_url>/models` with a five-second total deadline,
 including JSON parsing. It reads the OpenAI list shape `data[].id`,
 prints the actual IDs, and defaults to the first one. A failed probe prints
-only a safe class (`timeout`, `refused`, `HTTP <status>`, `network`, or
-`invalid response`) before asking for the actual served model ID.
+`Model probe failed: unavailable` before asking for the actual served model ID.
 It never displays an upstream body or error details, invents an ID, or
 uses `unknown` as a fallback.
 
@@ -283,15 +215,14 @@ Seat HTTP requests to local/private-IP endpoints default to 20 minutes for
 Spark/SGLang cold starts, while cloud hosts use 120s. Optional
 `llm.request_timeout_ms` overrides that deadline and is preserved by onboarding
 and model/effort updates. Discovery during the wizard remains a quick probe;
-use `roster doctor --warm` for an explicit long `/v1/models` readiness check.
+use `/doctor warm` inside the shell for a longer `/v1/models` readiness check.
 It logs only warming host/status/elapsed metadata. See
 [local cold starts](REPL.md#local-llm-cold-starts).
-The wizard also seeds ignored `.roster/fleet.yml` with that single
+The wizard also seeds ignored `.roster/fleet.yml` with the selected
 `default` endpoint/model, concurrency 1, and a reported or supplied token context limit
-or `0` for unknown. Other registered endpoints are kept. It asks
-`Add more endpoints later with roster fleet add. Continue? [yes]`;
-the [fleet catalog guide](FLEET.md) describes the schema. This does not turn
-onboarding into a multi-endpoint setup or invent model capacity.
+or `0` for unknown. It keeps other registered profiles and merges discovered
+models with reported context limits. The [fleet catalog guide](FLEET.md)
+describes the schema.
 
 ## Permissions and Advanced
 
@@ -310,11 +241,10 @@ the reviewer or permit merging by a model.
 
 Only Advanced displays internet/search preference, `Max tool turns [12]`,
 and `Context char budget [8000]`. When entered, internet defaults yes but
-only stores a flag; no network tool is implemented. When skipped,
-`tools.internet` is **omitted** from the written YAML. The parser's existing
-fallback remains false; there is no implicit permission to access the web.
+only stores a flag; no network tool is implemented. Skipping Advanced
+leaves the existing internet preference unchanged.
 
-`loop.turns` controls the coder turn limit (1-64), and `context.budget`
+`loop.turns` controls the coder turn limit (the wizard accepts 1-64), and `context.budget`
 controls the positive context-character budget. New onboarding starts with
 12 turns and 8000 characters; skipping Advanced preserves an existing
 saved loop/context budget. Legacy `reviewer.required`, `seat.turn_budget`,
@@ -352,27 +282,19 @@ grants. Humans still own policy, workflows, and the external private key.
 
 ## Doctor after confirmation
 
-After a successful confirmed write, onboarding calls doctor in the **same
-Node process**. It makes no network requests and prints no secret values.
-It checks Node major >=20, the vendor publisher, opted-in App environment
-and key-file presence, the human-owned policy and trailer workflow when
-publishing is enabled, and a real model in the project's `.roster/config.yml`
-when run or publish is expected. `AI_MODEL` cannot substitute for the saved
-vLLM model.
-
-Publishing disabled means App/policy/workflow checks are shown as `SKIP`,
-not failures; a configured run-only endpoint still requires its saved model.
-An offline nonpublishing stub does not require a model. Invalid private
-config is an explicit failure, never a successful default.
+After a confirmed write, onboarding runs [doctor](../rust/local_cli.rs)
+in the native process. It validates the settings, installed Git image and
+contracts pin, and reports the selected consumer Node and Cargo images.
+Missing optional consumer tools limit the tasks that can run; they do not
+by themselves prevent shell startup. Doctor is offline and does not verify
+GitHub permissions, the vault or model availability.
 
 Onboarding exits 0 only when the required checks pass. A failed doctor
 exits 1 **after retaining the confirmed config**; fix the listed blocker:
 
-- Use Node 20+ on PATH for a runtime failure.
+- Set `ROSTER_GIT` to the absolute path of an approved Git executable.
 - Initialize the contracts submodule for a missing vendor publisher.
-- Set the App environment and an existing external PEM for App failures.
-- Ask a human to provision policy or workflows; the wizard never writes them.
-- Rerun onboarding or fix the saved private model/config for a model failure.
+- Correct an invalid selected tool path or private configuration.
 
 Then run `roster doctor` again from the project. These are local preflight
 checks, not GitHub policy grants, authentication, chat, or internet-tool probes.

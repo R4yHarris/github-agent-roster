@@ -1,0 +1,299 @@
+use crate::Error;
+use crate::attachments::{self, FileDropMatch};
+use crate::shell::ask::AskMode;
+use crate::shell::commands::{Command, unknown_command};
+use crate::shell::permissions::PendingPermission;
+use crate::shell::{ShellAction, ShellSession, format_help, local_copy, translation};
+use std::borrow::Cow;
+use std::path::Path;
+
+enum Intent<'a> {
+    Secret,
+    Copy(local_copy::Request),
+    Clarification,
+    Empty,
+    Exit,
+    Help,
+    Shell(&'a str),
+    Attach(Vec<FileDropMatch>),
+    Command(Command<'a>),
+    UnknownCommand,
+    Translated(String),
+    Ask,
+}
+
+pub(super) struct ParsedLine<'a> {
+    text: &'a str,
+    intent: Intent<'a>,
+}
+
+impl ParsedLine<'_> {
+    pub(super) fn starts_work(&self, session: &ShellSession) -> bool {
+        match &self.intent {
+            Intent::Empty => {
+                session.pending_confirm
+                    || (!session.ask_queue.is_empty() && session.can_drain_queue())
+            }
+            Intent::Command(command) => command.starts_work(),
+            Intent::Copy(_) => !self.text.starts_with("/copyrepo"),
+            Intent::Attach(_) => !self.text.starts_with('/'),
+            Intent::Clarification | Intent::Ask => true,
+            Intent::Secret
+            | Intent::Exit
+            | Intent::Help
+            | Intent::Shell(_)
+            | Intent::UnknownCommand
+            | Intent::Translated(_) => false,
+        }
+    }
+}
+
+impl ShellSession {
+    pub(super) fn input_text<'a>(&self, raw: &'a str) -> Cow<'a, str> {
+        if self.pending_permission.is_some()
+            || self.pending_secret.is_some()
+            || !raw.contains(['[', '<'])
+        {
+            return Cow::Borrowed(raw);
+        }
+        let clean = attachments::strip_leaked_terminal_sequences(raw);
+        if clean.contains("[Pasted text #") {
+            Cow::Owned(attachments::expand_paste_references(&clean))
+        } else {
+            Cow::Owned(clean)
+        }
+    }
+
+    pub(super) fn parse_line<'a>(&self, line: &'a str) -> Result<ParsedLine<'a>, Error> {
+        if self.pending_permission.is_some() {
+            return Err(Error::type_error(
+                "Use the terminal permission menu. Commands cannot grant approval.",
+            ));
+        }
+        if self.pending_secret.is_some() {
+            return Ok(ParsedLine {
+                text: line,
+                intent: Intent::Secret,
+            });
+        }
+        let text = line.trim();
+        let command = Command::parse(text);
+        let copy_text = command.as_ref().and_then(Command::ask_text).unwrap_or(text);
+        let intent = if text.is_empty() {
+            Intent::Empty
+        } else if let Some(request) = local_copy::Request::parse(&self.cwd, copy_text)? {
+            Intent::Copy(request)
+        } else if self.pending_clarification.is_some()
+            && !text.starts_with(['/', '!'])
+            && !matches!(text.to_lowercase().as_str(), "exit" | "cancel" | "quit")
+        {
+            Intent::Clarification
+        } else if text == "exit" {
+            Intent::Exit
+        } else if text == "/" {
+            Intent::Help
+        } else if let Some(cmd) = text.strip_prefix('!') {
+            Intent::Shell(cmd.trim())
+        } else if let Some(command) = command {
+            Intent::Command(command)
+        } else {
+            let drops = attachments::detect_file_drops(text, &self.cwd, &self.environment);
+            if !drops.is_empty() {
+                Intent::Attach(drops)
+            } else if text.starts_with('/') {
+                Intent::UnknownCommand
+            } else if let Some(command) = translation::recognize(text)? {
+                Intent::Translated(command)
+            } else {
+                Intent::Ask
+            }
+        };
+        Ok(ParsedLine { text, intent })
+    }
+
+    pub async fn dispatch_line(&mut self, raw: &str) -> Result<ShellAction, Error> {
+        let line = self.input_text(raw);
+        self.dispatch_parsed(self.parse_line(&line)?).await
+    }
+
+    pub(super) async fn dispatch_parsed(
+        &mut self,
+        line: ParsedLine<'_>,
+    ) -> Result<ShellAction, Error> {
+        let ParsedLine { text, intent } = line;
+        let recorded = match &intent {
+            Intent::Secret | Intent::Copy(_) | Intent::Clarification | Intent::Empty => Ok(()),
+            Intent::Translated(cmd) => self.history.record_entries(&[text, cmd]),
+            _ => self.history.record(text, false),
+        };
+        if let Err(error) = recorded {
+            eprintln!(
+                "Could not save shell history: {}",
+                self.redact_text(&error.message)?
+            );
+        }
+        match intent {
+            Intent::Secret => self.store_secret(text).await,
+            Intent::Copy(request) => self
+                .request_permission(PendingPermission::Copy(request))
+                .map(ShellAction::Continue),
+            Intent::Clarification => self.reply_to_clarification(text).await,
+            Intent::Empty => self.submit_empty_line().await,
+            Intent::Exit => Ok(ShellAction::Exit),
+            Intent::Help => Ok(ShellAction::Continue(format_help("").unwrap_or_default())),
+            Intent::Shell(cmd) => self.request_shell_command(cmd),
+            Intent::Attach(drops) => self.attach_drops(drops).await,
+            Intent::Command(command) => self.dispatch_command(command).await,
+            Intent::UnknownCommand => Err(unknown_command()),
+            Intent::Translated(cmd) => {
+                self.attach_mentions(text)?;
+                let command = Command::parse(&cmd).ok_or_else(unknown_command)?;
+                match self.dispatch_command(command).await? {
+                    ShellAction::Continue(out) => Ok(ShellAction::Continue(format!(
+                        "Translated natural language -> {cmd}\n{out}"
+                    ))),
+                    other => Ok(other),
+                }
+            }
+            Intent::Ask => {
+                self.attach_mentions(text)?;
+                self.run_ask_text_mode(text, AskMode::Bare)
+                    .await
+                    .map(ShellAction::Continue)
+            }
+        }
+    }
+
+    async fn store_secret(&mut self, line: &str) -> Result<ShellAction, Error> {
+        let secret_name = self
+            .pending_secret
+            .take()
+            .ok_or_else(|| Error::type_error("No pending secret."))?;
+        let value = line.strip_suffix('\r').unwrap_or(line);
+        self.save_session_secret(&secret_name, value)?;
+        if let Some(retry_cmd) = self.pending_retry_command.take() {
+            let act = Box::pin(self.dispatch_line(&retry_cmd)).await?;
+            return match act {
+                ShellAction::Continue(out) => Ok(ShellAction::Continue(format!(
+                    "Stored secret {secret_name}. Retrying `{retry_cmd}`...\n{out}"
+                ))),
+                other => Ok(other),
+            };
+        }
+        Ok(ShellAction::Continue(format!(
+            "Stored secret {secret_name}.\n"
+        )))
+    }
+
+    async fn submit_empty_line(&mut self) -> Result<ShellAction, Error> {
+        if self.pending_confirm {
+            let out = self.accept_plan().await?;
+            return Ok(ShellAction::Continue(format!("Plan accepted.\n{out}")));
+        }
+        if !self.ask_queue.is_empty() && self.can_drain_queue() {
+            let next = self.ask_queue.remove(0);
+            let out = self.run_queued_ask(&next).await?;
+            return Ok(ShellAction::Continue(format!(
+                "Starting queued Ask: {next}\n{out}"
+            )));
+        }
+        Ok(ShellAction::Continue(String::new()))
+    }
+
+    fn request_shell_command(&mut self, cmd: &str) -> Result<ShellAction, Error> {
+        if cmd.is_empty() {
+            return Err(Error::type_error("Use !<command> to run a shell command."));
+        }
+        if cmd.contains(['\r', '\n']) {
+            return Err(Error::type_error("Enter one shell command at a time."));
+        }
+        self.request_permission(PendingPermission::Shell(cmd.to_owned()))
+            .map(ShellAction::Continue)
+    }
+
+    pub(super) fn next_attachment_id(&self) -> Result<usize, Error> {
+        self.attachments
+            .last()
+            .map_or(0, |att| att.id)
+            .checked_add(1)
+            .ok_or_else(|| Error::type_error("Too many attachments. Use /paste clear."))
+    }
+
+    pub(super) fn attach_file(
+        &mut self,
+        path: &Path,
+        range: Option<(usize, usize)>,
+    ) -> Result<&attachments::SessionAttachment, Error> {
+        let mut att = attachments::build_session_attachment_with_range(
+            self.next_attachment_id()?,
+            path,
+            range,
+        )?;
+        if let Some(excerpt) = &att.text_excerpt {
+            att.text_excerpt = Some(self.redact_text(excerpt)?);
+        }
+        self.attachments.push(att);
+        self.attachments
+            .last()
+            .ok_or_else(|| Error::type_error("Attachment was not retained."))
+    }
+
+    async fn attach_drops(&mut self, dropped: Vec<FileDropMatch>) -> Result<ShellAction, Error> {
+        let mut badges = Vec::new();
+        let mut summary_lines = Vec::new();
+        let trailing_prompt = dropped
+            .last()
+            .map(|m| m.remainder.clone())
+            .unwrap_or_default();
+        for drop_match in dropped {
+            let att = self.attach_file(&drop_match.path, None)?;
+            let badge = attachments::format_attachment_badge(att);
+            summary_lines.push(format!(
+                "Attached #{}: {} ({}). Reference it as #{} or by filename in any subsequent prompt.",
+                att.id, att.name, att.path.display(), att.id
+            ));
+            if self.live_output && !trailing_prompt.is_empty() {
+                use std::io::Write;
+                let _ = writeln!(std::io::stdout(), "{badge}");
+                let _ = std::io::stdout().flush();
+            }
+            badges.push(badge);
+        }
+        if trailing_prompt.is_empty() {
+            let mut out = badges.join("\n");
+            out.push('\n');
+            out.push_str(&summary_lines.join("\n"));
+            out.push('\n');
+            return Ok(ShellAction::Continue(out));
+        }
+        let follow = Box::pin(self.dispatch_line(&trailing_prompt)).await?;
+        match follow {
+            ShellAction::Continue(out) => {
+                if self.live_output {
+                    Ok(ShellAction::Continue(out))
+                } else {
+                    Ok(ShellAction::Continue(format!(
+                        "{}\n{out}",
+                        badges.join("\n")
+                    )))
+                }
+            }
+            other => Ok(other),
+        }
+    }
+
+    fn attach_mentions(&mut self, text: &str) -> Result<(), Error> {
+        if !text.contains('@') {
+            return Ok(());
+        }
+        let inline_mentions =
+            crate::attachments::extract_inline_at_mentions(text, &self.cwd, &self.environment);
+        for mention in inline_mentions {
+            let already_attached = self.attachments.iter().any(|a| a.path == mention.path);
+            if !already_attached {
+                self.attach_file(&mention.path, mention.line_range)?;
+            }
+        }
+        Ok(())
+    }
+}

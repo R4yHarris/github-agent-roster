@@ -20,6 +20,7 @@ pub mod learning;
 pub mod llm;
 pub mod local_cli;
 pub mod metrics;
+pub mod onboard;
 pub mod openshell;
 pub mod paths;
 pub mod planning;
@@ -35,6 +36,7 @@ pub mod start;
 pub mod state;
 pub mod status;
 pub mod text;
+pub mod update;
 pub mod vault;
 
 use std::fmt;

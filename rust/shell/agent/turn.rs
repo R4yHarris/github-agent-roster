@@ -1,0 +1,398 @@
+use super::context::compact_nlp_messages;
+use super::response::synthesis_request;
+use super::schema::nlp_agent_tool_definitions;
+use super::tools::ToolActivity;
+use crate::json::Value;
+use crate::shell::ShellSession;
+use crate::shell::chat::shell_chat;
+use crate::{Error, domain};
+
+fn request_messages(request: &mut Value) -> Result<&mut Vec<Value>, Error> {
+    if let Value::Object(fields) = request {
+        for (key, value) in fields {
+            if crate::text::ascii(&key.0, "messages") {
+                if let Value::Array(messages) = value {
+                    return Ok(messages);
+                }
+            }
+        }
+    }
+    Err(Error::type_error(
+        "Agent request requires a messages array.",
+    ))
+}
+
+fn message_text(message: &Value) -> Option<String> {
+    message
+        .get("content")
+        .and_then(Value::as_string)
+        .and_then(|t| t.to_utf8().ok())
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+impl ShellSession {
+    fn update_agent_usage(
+        &mut self,
+        usage: &Value,
+        total_completion_tokens: &mut u64,
+    ) -> Result<(), Error> {
+        if let Some(pt) = domain::safe_integer(usage.get("prompt_tokens")) {
+            domain::put(&mut self.display, "contextUsed", Value::Number(pt as f64))?;
+        }
+        if let Some(ct) = domain::safe_integer(usage.get("completion_tokens")) {
+            *total_completion_tokens = total_completion_tokens.saturating_add(ct);
+            domain::put(
+                &mut self.display,
+                "outputTokens",
+                Value::Number(*total_completion_tokens as f64),
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(in crate::shell) async fn run_agentic_nlp_turn(
+        &mut self,
+        user_text: &str,
+    ) -> Result<Option<String>, Error> {
+        let Some(base_llm) = self.config.get("llm").cloned() else {
+            return Ok(None);
+        };
+        if !base_llm.get("base_url").is_some_and(domain::truthy)
+            || !base_llm.get("model").is_some_and(domain::truthy)
+        {
+            return Ok(None);
+        }
+
+        self.begin_phase("drafting")?;
+        self.last_ask_text = Some(user_text.to_owned());
+
+        let llm = self.select_nlp_fleet_llm(user_text, base_llm);
+        let context_max = domain::safe_integer(llm.get("context_max")).unwrap_or(131_072);
+
+        let history_chars: usize = self
+            .conversation_turns
+            .iter()
+            .map(|t| t.user.len() + t.tool_summary.len() + t.assistant.len())
+            .sum();
+        if self.conversation_turns.len() > 6 || (history_chars as u64 / 4) > (context_max / 2) {
+            let _ = self.compact_conversation_history(false);
+        }
+        let admission = crate::llm::admission::Admission::default();
+        let Some(mut chat) = shell_chat(llm, &admission, 16_384, true)? else {
+            return Ok(None);
+        };
+        let mut transport =
+            crate::llm::http::HttpTransport::new().map_err(|failure| *failure.error)?;
+        let input = self.agent_input(user_text);
+        let mut request = Value::object(vec![
+            (
+                "messages",
+                Value::Array(input.messages(&self.conversation_turns)),
+            ),
+            ("tools", nlp_agent_tool_definitions()),
+        ]);
+        let creds = self.llm_credentials();
+        let mut total_completion_tokens = 0_u64;
+        let mut activity = ToolActivity::default();
+        let mut auto_gate_attempts = 0;
+        let mut final_text = None;
+        let max_turns = input.turn_limit();
+        let token = self.cancellation.token();
+        for turn_index in 0..max_turns {
+            token.check()?;
+            self.agent_progress(&format!("Synthesizing step {} with LLM...", turn_index + 1));
+            compact_nlp_messages(request_messages(&mut request)?, context_max);
+            let mut obs = crate::llm::control::NoObserver;
+            let (res_message, res_usage, res_finish_reason) = match tokio::time::timeout(
+                std::time::Duration::from_secs(180),
+                chat.complete(
+                    &request,
+                    &mut transport,
+                    &mut obs,
+                    &creds,
+                    crate::llm::openai::CallOptions {
+                        signal: Some(&token),
+                        parent: None,
+                        retry_command: None,
+                    },
+                ),
+            )
+            .await
+            {
+                Ok(Ok(res)) => (res.message, res.usage, res.finish_reason),
+                Ok(Err(failure)) if failure.truncated == Some(true) => {
+                    let msg = failure
+                        .partial
+                        .map(|b| *b)
+                        .unwrap_or_else(|| Value::object(Vec::new()));
+                    (
+                        msg,
+                        None,
+                        failure
+                            .finish_reason
+                            .map(Value::String)
+                            .or_else(|| Some(Value::string("length"))),
+                    )
+                }
+                Ok(Err(failure)) => {
+                    token.check()?;
+                    return Err(Error::new(
+                        "ModelError",
+                        self.redact_text(&failure.error.message)?,
+                    ));
+                }
+                Err(_) => {
+                    return Err(Error::new(
+                        "ModelError",
+                        "Model request timed out. Check /status and /doctor before retrying.",
+                    ));
+                }
+            };
+            token.check()?;
+            if let Some(usage) = &res_usage {
+                self.update_agent_usage(usage, &mut total_completion_tokens)?;
+            }
+            let messages = request_messages(&mut request)?;
+            if let Some(calls) = res_message
+                .get("tool_calls")
+                .and_then(domain::items)
+                .filter(|items| !items.is_empty())
+            {
+                self.run_agent_tools(
+                    &input,
+                    &mut activity,
+                    messages,
+                    &res_message,
+                    calls,
+                    turn_index,
+                )
+                .await?;
+                if self.pending_permission.is_some() {
+                    return Ok(Some(activity.outputs.join("\n")));
+                }
+                if activity.repeats >= 6 || turn_index + 1 == max_turns {
+                    if let Some(feedback) = self.completion_feedback(&input, &mut activity).await? {
+                        return Err(Error::new("Incomplete", feedback));
+                    }
+                    break;
+                }
+                continue;
+            }
+            let content_opt = message_text(&res_message);
+            if domain::is_text(res_finish_reason.as_ref(), "length")
+                && turn_index + 1 < max_turns
+                && !(input.deliverables.is_empty()
+                    && content_opt
+                        .as_ref()
+                        .is_some_and(|partial| partial.len() >= 400))
+            {
+                if let Some(partial) = content_opt {
+                    messages.push(Value::object(vec![
+                        ("role", Value::string("assistant")),
+                        ("content", Value::string(&partial)),
+                    ]));
+                }
+                messages.push(Value::object(vec![
+                    ("role", Value::string("user")),
+                    (
+                        "content",
+                        Value::string(
+                            "Your previous response hit the output token limit (finish_reason=length) because it attempted to generate too many large files in one turn. Emit ONLY ONE write_file tool call per turn and continue with the next remaining file.",
+                        ),
+                    ),
+                ]));
+                continue;
+            }
+            if let Some(feedback) = self.completion_feedback(&input, &mut activity).await? {
+                if auto_gate_attempts >= 8 || turn_index + 1 >= max_turns {
+                    return Err(Error::new("Incomplete", feedback));
+                }
+                auto_gate_attempts += 1;
+                activity.seen.clear();
+                if let Some(ref c) = content_opt {
+                    messages.push(Value::object(vec![
+                        ("role", Value::string("assistant")),
+                        ("content", Value::string(c)),
+                    ]));
+                }
+                messages.push(Value::object(vec![
+                    ("role", Value::string("user")),
+                    ("content", Value::string(&feedback)),
+                ]));
+                continue;
+            }
+            final_text = content_opt;
+            break;
+        }
+
+        if final_text.is_none()
+            && (!activity.trace.is_empty()
+                || !activity.files.is_empty()
+                || !input.evidence.is_empty())
+        {
+            self.agent_progress(
+                "Synthesizing final comprehensive report from collected evidence...",
+            );
+            let grace_req = synthesis_request(&input.prompt, request_messages(&mut request)?);
+            let mut obs = crate::llm::control::NoObserver;
+            let grace_out = match tokio::time::timeout(
+                std::time::Duration::from_secs(180),
+                chat.complete(
+                    &grace_req,
+                    &mut transport,
+                    &mut obs,
+                    &creds,
+                    crate::llm::openai::CallOptions {
+                        signal: Some(&token),
+                        parent: None,
+                        retry_command: None,
+                    },
+                ),
+            )
+            .await
+            {
+                Ok(Ok(res)) => Some((res.message, res.usage)),
+                Ok(Err(failure)) if failure.truncated == Some(true) => {
+                    failure.partial.map(|b| (*b, None))
+                }
+                _ => None,
+            };
+            if let Some((grace_msg, grace_usage)) = grace_out {
+                if let Some(usage) = &grace_usage {
+                    self.update_agent_usage(usage, &mut total_completion_tokens)?;
+                }
+                final_text = message_text(&grace_msg);
+            }
+        }
+        token.check()?;
+        self.finish_agent_turn(&input, activity, final_text)
+    }
+}
+
+#[cfg(test)]
+#[tokio::test(flavor = "current_thread")]
+async fn tool_batch_preserves_call_ids_and_rejects_repetition_writes_and_invalid_arguments()
+-> Result<(), Box<dyn std::error::Error>> {
+    use super::input::{Report, TurnInput};
+    use crate::state::files;
+
+    let root = std::env::temp_dir().join(format!("roster-tool-batch-{}", files::nonce()?));
+    files::create_private_directories(&root)?;
+    let mut session = ShellSession::new(&root, &root, &Value::object(vec![]), false)?;
+    session.dispatch_line("/queue Keep this Ask").await?;
+    let input = TurnInput {
+        user_text: "show status",
+        prompt: "show status".to_owned(),
+        repos: Vec::new(),
+        matched_repos: Vec::new(),
+        evidence: String::new(),
+        deliverables: Vec::new(),
+        report: Report::None,
+    };
+    let mut request = Value::object(vec![("messages", Value::Array(Vec::new()))]);
+    let mut activity = ToolActivity::default();
+    let call = |id: &str, args: &str| {
+        Value::object(vec![
+            ("id", Value::string(id)),
+            (
+                "function",
+                Value::object(vec![
+                    ("name", Value::string("run_roster_command")),
+                    ("arguments", Value::string(args)),
+                ]),
+            ),
+        ])
+    };
+    let calls = [
+        call("a", r#"{"command":"/status"}"#),
+        call("", r#"{"command": "/status"}"#),
+        call("b", r#"{"command":"/queue clear"}"#),
+        call("c", "not JSON"),
+        call("d", "[]"),
+        Value::object(vec![
+            ("id", Value::string("e")),
+            (
+                "function",
+                Value::object(vec![("name", Value::string("list_dir"))]),
+            ),
+        ]),
+    ];
+    session
+        .run_agent_tools(
+            &input,
+            &mut activity,
+            request_messages(&mut request)?,
+            &Value::Null,
+            &calls,
+            0,
+        )
+        .await?;
+    let messages = request_messages(&mut request)?;
+    assert_eq!(messages.len(), calls.len() + 1);
+    let normalized = messages[0]
+        .get("tool_calls")
+        .and_then(domain::items)
+        .ok_or("missing calls")?;
+    assert_eq!(normalized.len(), calls.len());
+    for ((call, response), id) in normalized
+        .iter()
+        .zip(&messages[1..])
+        .zip(["a", "call_1_2", "b", "c", "d", "e"])
+    {
+        assert!(domain::is_text(call.get("id"), id));
+        assert!(domain::is_text(response.get("tool_call_id"), id));
+    }
+    assert!(message_text(&messages[1]).is_some_and(|s| s.contains("Queue: 1/16")));
+    assert!(message_text(&messages[2]).is_some_and(|s| s.contains("repetition_guard")));
+    assert!(message_text(&messages[3]).is_some_and(|s| s.contains("Only read-only")));
+    for response in &messages[4..] {
+        assert!(message_text(response).is_some_and(|s| s.contains("JSON object")));
+    }
+    assert_eq!(activity.trace.len(), 2);
+    assert_eq!(activity.outputs.len(), 1);
+    assert_eq!(session.ask_queue, ["Keep this Ask"]);
+    assert!(session.pending_permission.is_none());
+    let rejected = Value::object(vec![(
+        "function",
+        Value::object(vec![
+            ("name", Value::string("start_sdlc_delivery")),
+            (
+                "arguments",
+                Value::string(r#"{"repo":".","files_allowed":["README.md"]}"#),
+            ),
+        ]),
+    )]);
+    session
+        .run_agent_tools(
+            &input,
+            &mut activity,
+            messages,
+            &Value::Null,
+            &[rejected],
+            1,
+        )
+        .await?;
+    assert!(
+        messages
+            .last()
+            .and_then(message_text)
+            .is_some_and(|s| s.contains("existing Git repository"))
+    );
+    assert_eq!(session.cwd, root);
+    assert!(session.last_ask_file.is_none());
+    assert!(!root.join(".roster").join("asks").exists());
+    let message_count = messages.len();
+    session
+        .cancellation
+        .cancel(crate::cancel::Reason::Cancelled)?;
+    assert!(
+        session
+            .run_agent_tools(&input, &mut activity, messages, &Value::Null, &calls, 2)
+            .await
+            .is_err()
+    );
+    assert_eq!(messages.len(), message_count);
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}

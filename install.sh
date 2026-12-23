@@ -1,17 +1,41 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+approve() {
+  local answer
+  if ! { printf '%s [y/N] ' "$1" >/dev/tty && read -r answer </dev/tty; } 2>/dev/null; then
+    echo "No interactive terminal. Install the requested prerequisites manually and retry." >&2
+    return 1
+  fi
+  case "$answer" in y|Y|yes|YES) return 0 ;; *) echo "Declined. No installation attempted for this step." >&2; return 1 ;; esac
+}
+
+resolve_tool() {
+  local path="$1" link count=0
+  while [ -L "$path" ]; do
+    count=$((count + 1))
+    if [ "$count" -gt 32 ]; then echo "Too many symlinks: $1" >&2; return 1; fi
+    link="$(readlink "$path")"
+    case "$link" in /*) path="$link" ;; *) path="$(dirname "$path")/$link" ;; esac
+  done
+  printf '%s/%s\n' "$(cd -P "$(dirname "$path")" && pwd)" "$(basename "$path")"
+}
+
 main() {
+  umask 077
   ROSTER_HOME="${ROSTER_MACHINE_HOME:-$HOME}/.roster"
   INSTALL_DIR="${ROSTER_INSTALLATION_ROOT:-$ROSTER_HOME/installation}"
   BIN_DIR="$HOME/.local/bin"
   ROSTER_BIN_DIR="$ROSTER_HOME/bin"
   REPO_URL="https://github.com/R4yHarris/github-agent-roster.git"
 
-  echo "=== github-agent-roster installer (Linux / WSL 2 / macOS) ==="
-
   OS_NAME="$(uname -s)"
-  if [ "$OS_NAME" = "Linux" ] && command -v apt-get >/dev/null 2>&1; then
+  echo "=== github-agent-roster installer ($OS_NAME $(uname -m)) ==="
+  if [ -n "${ROSTER_PREBUILT_BIN:-}" ] && [ ! -x "$ROSTER_PREBUILT_BIN" ]; then
+    echo "ROSTER_PREBUILT_BIN must name an executable file." >&2
+    return 1
+  fi
+  if [ -z "${ROSTER_PREBUILT_BIN:-}" ] && [ "$OS_NAME" = "Linux" ] && command -v apt-get >/dev/null 2>&1; then
     NEED_APT=0
     command -v pkg-config >/dev/null 2>&1 || NEED_APT=1
     command -v cc >/dev/null 2>&1 || NEED_APT=1
@@ -21,25 +45,18 @@ main() {
       NEED_APT=1
     fi
     if [ "$NEED_APT" -eq 1 ]; then
-      echo "-> Installing Linux build prerequisites (build-essential, pkg-config, libssl-dev, git, curl)..."
+      approve "Install build-essential, pkg-config, libssl-dev, git, curl and ca-certificates using apt with administrator privileges?"
       run_root() {
         if [ "$(id -u)" -eq 0 ]; then
           "$@" </dev/null
-        elif command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
-          sudo "$@" </dev/null
-        elif [ -x /mnt/c/Windows/System32/wsl.exe ]; then
-          /mnt/c/Windows/System32/wsl.exe -d "${WSL_DISTRO_NAME:-Ubuntu}" -u root -- "$@" </dev/null
-        elif command -v sudo >/dev/null 2>&1 && [ -r /dev/tty ]; then
+        elif command -v sudo >/dev/null 2>&1; then
           sudo "$@" </dev/tty
         else
-          sudo "$@"
+          echo "sudo is not installed. Ask your administrator to install the prerequisites." >&2
+          return 1
         fi
       }
-      if ! run_root apt-get update -qq 2>/dev/null; then
-        if [ -f /etc/apt/sources.list.d/ubuntu.sources ]; then
-          run_root apt-get update -o Dir::Etc::sourcelist="sources.list.d/ubuntu.sources" -o Dir::Etc::sourceparts="-" -o APT::Get::List-Cleanup="0" -qq
-        fi
-      fi
+      run_root apt-get update -qq
       run_root env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential pkg-config libssl-dev git curl ca-certificates
     fi
   fi
@@ -48,31 +65,19 @@ main() {
     # shellcheck disable=SC1091
     . "$HOME/.cargo/env"
   fi
-  if ! command -v cargo >/dev/null 2>&1; then
+  if ! command -v git >/dev/null 2>&1; then
+    echo "Install Git first (on macOS run xcode-select --install) and retry." >&2
+    return 1
+  fi
+  if [ -z "${ROSTER_PREBUILT_BIN:-}" ] && ! command -v cargo >/dev/null 2>&1; then
+    approve "Install the native Rust toolchain in your account with rustup?"
     echo "-> Installing Rust toolchain via rustup..."
     curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
     # shellcheck disable=SC1091
     . "$HOME/.cargo/env"
   fi
 
-  export NVM_DIR="${NVM_DIR:-$HOME/.nvm}"
-  if [ -s "$NVM_DIR/nvm.sh" ]; then
-    # shellcheck disable=SC1091
-    . "$NVM_DIR/nvm.sh"
-  elif ! (command -v node >/dev/null 2>&1 && node --version 2>/dev/null | grep -q '^v20\.'); then
-    echo "-> Installing nvm for Node 20 consumer checks and agent-pr.mjs..."
-    curl -fsSL https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.1/install.sh | bash
-    if [ -s "$NVM_DIR/nvm.sh" ]; then
-      # shellcheck disable=SC1091
-      . "$NVM_DIR/nvm.sh"
-    fi
-  fi
-  if command -v nvm >/dev/null 2>&1; then
-    if ! ls "$NVM_DIR/versions/node" 2>/dev/null | grep -q '^v20\.'; then
-      echo "-> Installing Node 20 via nvm for consumer JS checks and agent-pr.mjs..."
-      nvm install 20 >/dev/null </dev/null
-    fi
-  fi
+  NVM_DIR="${NVM_DIR:-$HOME/.nvm}"
 
   mkdir -p "$ROSTER_HOME" "$ROSTER_HOME/vault" "$ROSTER_BIN_DIR" "$BIN_DIR"
   chmod 700 "$ROSTER_HOME" "$ROSTER_HOME/vault"
@@ -88,39 +93,50 @@ main() {
   if [ -n "$SCRIPT_SOURCE_DIR" ] && [ "$SCRIPT_SOURCE_DIR" = "$INSTALL_DIR" ]; then
     echo "-> Using existing installation at $INSTALL_DIR..."
     git -c core.autocrlf=false -C "$INSTALL_DIR" submodule update --init --recursive </dev/null
-  elif [ -d "$INSTALL_DIR/.git" ]; then
+  elif [ -e "$INSTALL_DIR/.git" ]; then
     echo "-> Updating installation at $INSTALL_DIR..."
-    git -c core.autocrlf=false -C "$INSTALL_DIR" fetch --prune origin </dev/null
-    git -c core.autocrlf=false -C "$INSTALL_DIR" checkout -B main origin/main </dev/null
+    branch="$(git -C "$INSTALL_DIR" branch --show-current)"
+    changes="$(git -C "$INSTALL_DIR" status --porcelain --ignore-submodules=none)"
+    if [ "$branch" != main ] || [ -n "$changes" ] || [ ! -d "$INSTALL_DIR/.git" ]; then
+      echo "Expected a clean standalone main installation. Preserve your edits and select a separate ROSTER_INSTALLATION_ROOT." >&2
+      return 1
+    fi
+    git -c core.autocrlf=false -C "$INSTALL_DIR" fetch --prune origin main </dev/null
+    git -C "$INSTALL_DIR" merge-base --is-ancestor HEAD FETCH_HEAD || { echo 'Local commits found; refusing to reset.' >&2; return 1; }
+    git -c core.autocrlf=false -C "$INSTALL_DIR" merge --ff-only FETCH_HEAD </dev/null
     git -c core.autocrlf=false -C "$INSTALL_DIR" submodule update --init --recursive </dev/null
-  elif [ -n "$SCRIPT_SOURCE_DIR" ]; then
+  elif [ -n "${ROSTER_INSTALL_SOURCE:-}" ]; then
     echo "-> Cloning local source checkout $SCRIPT_SOURCE_DIR into $INSTALL_DIR..."
     git -c core.autocrlf=false clone --branch main --recurse-submodules "$SCRIPT_SOURCE_DIR" "$INSTALL_DIR" </dev/null
-    git -C "$INSTALL_DIR" remote set-url origin "$REPO_URL" || true
+    git -C "$INSTALL_DIR" remote set-url origin "$REPO_URL"
   else
     echo "-> Cloning $REPO_URL into $INSTALL_DIR..."
     git -c core.autocrlf=false clone --branch main --recurse-submodules "$REPO_URL" "$INSTALL_DIR" </dev/null
   fi
-  git -C "$INSTALL_DIR" config core.autocrlf false
-  if [ -d "$INSTALL_DIR/vendor/github-agent-contracts" ]; then
-    git -C "$INSTALL_DIR/vendor/github-agent-contracts" config core.autocrlf false
-    git -C "$INSTALL_DIR/vendor/github-agent-contracts" rm --cached -r . >/dev/null 2>&1 || true
-    git -C "$INSTALL_DIR/vendor/github-agent-contracts" reset --hard HEAD >/dev/null 2>&1 || true
+  contracts="$INSTALL_DIR/vendor/github-agent-contracts"
+  expected="$(git -C "$INSTALL_DIR" rev-parse HEAD:vendor/github-agent-contracts)"
+  if [ ! -f "$contracts/scripts/agent-pr.mjs" ] || [ "$(git -C "$contracts" rev-parse HEAD)" != "$expected" ]; then
+    echo "Contracts checkout is incomplete or does not match its pin. Check the submodule and retry." >&2
+    return 1
   fi
 
   if [ -n "${ROSTER_PREBUILT_BIN:-}" ] && [ -f "$ROSTER_PREBUILT_BIN" ]; then
     echo "-> Installing prebuilt binary from $ROSTER_PREBUILT_BIN..."
-    rm -f "$ROSTER_BIN_DIR/roster" "$BIN_DIR/roster"
-    cp "$ROSTER_PREBUILT_BIN" "$ROSTER_BIN_DIR/roster"
-    cp "$ROSTER_PREBUILT_BIN" "$BIN_DIR/roster"
+    built="$ROSTER_PREBUILT_BIN"
   else
     echo "-> Building native Rust release binary (roster)..."
-    (cd "$INSTALL_DIR" && cargo build --release --locked </dev/null)
-    rm -f "$ROSTER_BIN_DIR/roster" "$BIN_DIR/roster"
-    cp "$INSTALL_DIR/target/release/roster" "$ROSTER_BIN_DIR/roster"
-    cp "$INSTALL_DIR/target/release/roster" "$BIN_DIR/roster"
+    (cd "$INSTALL_DIR" && cargo build --release --locked --target-dir target </dev/null)
+    built="$INSTALL_DIR/target/release/roster"
   fi
-  chmod 755 "$ROSTER_BIN_DIR/roster" "$BIN_DIR/roster"
+  "$built" --version | grep -q '^roster ' || { echo 'Binary version check failed.' >&2; return 1; }
+  for dir in "$ROSTER_BIN_DIR" "$BIN_DIR"; do
+    staged="$(mktemp "$dir/.roster.XXXXXXXX")"
+    trap 'rm -f "$staged"' EXIT
+    cp "$built" "$staged"
+    chmod 755 "$staged"
+    mv -f "$staged" "$dir/roster"
+    trap - EXIT
+  done
 
   SEED_SOURCE_DIR="${ROSTER_SEED_DIR:-}"
   if [ -z "$SEED_SOURCE_DIR" ] && [ -n "$SCRIPT_SOURCE_DIR" ] && [ -d "$SCRIPT_SOURCE_DIR/.roster" ]; then
@@ -154,45 +170,46 @@ main() {
   fi
   chmod 600 "$ROSTER_HOME/capabilities.yml"
 
-  GIT_REAL="$(readlink -f "$(command -v git)")"
+  GIT_REAL="$(resolve_tool "$(command -v git)")"
+  CARGO_REAL=""
   if command -v rustup >/dev/null 2>&1 && rustup which cargo >/dev/null 2>&1; then
-    CARGO_REAL="$(readlink -f "$(rustup which cargo)")"
-  else
-    CARGO_REAL="$(readlink -f "$(command -v cargo)")"
+    CARGO_REAL="$(resolve_tool "$(rustup which cargo)")"
+  elif command -v cargo >/dev/null 2>&1; then
+    CARGO_REAL="$(resolve_tool "$(command -v cargo)")"
+    if [ "${CARGO_REAL##*/}" = rustup ]; then CARGO_REAL=""; fi
   fi
   NODE20_REAL=""
   if [ -d "$NVM_DIR/versions/node" ]; then
     V20_DIR="$(ls "$NVM_DIR/versions/node" 2>/dev/null | grep '^v20\.' | tail -n 1 || true)"
     if [ -n "$V20_DIR" ] && [ -x "$NVM_DIR/versions/node/$V20_DIR/bin/node" ]; then
-      NODE20_REAL="$(readlink -f "$NVM_DIR/versions/node/$V20_DIR/bin/node")"
+      NODE20_REAL="$(resolve_tool "$NVM_DIR/versions/node/$V20_DIR/bin/node")"
     fi
   fi
   if [ -z "$NODE20_REAL" ] && command -v node >/dev/null 2>&1; then
     if node --version 2>/dev/null | grep -q '^v20\.'; then
-      NODE20_REAL="$(readlink -f "$(command -v node)")"
+      NODE20_REAL="$(resolve_tool "$(command -v node)")"
     fi
   fi
 
-  cat > "$ROSTER_HOME/env.sh" <<EOF
-export PATH="$BIN_DIR:$ROSTER_BIN_DIR:\$HOME/.cargo/bin:\$PATH"
-export ROSTER_MACHINE_HOME="${ROSTER_MACHINE_HOME:-$HOME}"
-export ROSTER_INSTALLATION_ROOT="$INSTALL_DIR"
-export ROSTER_GIT="$GIT_REAL"
-export ROSTER_CARGO="$CARGO_REAL"
-EOF
-  if [ -n "$NODE20_REAL" ]; then
-    printf 'export ROSTER_NODE20="%s"\n' "$NODE20_REAL" >> "$ROSTER_HOME/env.sh"
-  fi
+  {
+    printf 'export PATH=%q:"$PATH"\n' "$BIN_DIR:$ROSTER_BIN_DIR:$HOME/.cargo/bin"
+    printf 'export ROSTER_MACHINE_HOME=%q\n' "${ROSTER_MACHINE_HOME:-$HOME}"
+    printf 'export ROSTER_INSTALLATION_ROOT=%q\n' "$INSTALL_DIR"
+    printf 'export ROSTER_GIT=%q\n' "$GIT_REAL"
+    if [ -n "$CARGO_REAL" ]; then printf 'export ROSTER_CARGO=%q\n' "$CARGO_REAL"; fi
+    if [ -n "$NODE20_REAL" ]; then printf 'export ROSTER_NODE20=%q\n' "$NODE20_REAL"; fi
+  } > "$ROSTER_HOME/env.sh"
   chmod 600 "$ROSTER_HOME/env.sh"
 
-  SOURCE_LINE='[ -f "$HOME/.roster/env.sh" ] && . "$HOME/.roster/env.sh"'
-  for rc in "$HOME/.bashrc" "$HOME/.profile" "$HOME/.zshrc"; do
-    if [ -f "$rc" ]; then
-      if ! grep -Fq '.roster/env.sh' "$rc"; then
+  printf -v SOURCE_LINE '[ -f %q ] && . %q' "$ROSTER_HOME/env.sh" "$ROSTER_HOME/env.sh"
+  if [ "${ROSTER_NO_PROFILE:-}" != 1 ]; then
+    for rc in "$HOME/.bashrc" "$HOME/.profile" "$HOME/.zshrc" "$HOME/.bash_profile"; do
+      if [ ! -f "$rc" ] && [ "$rc" = "$HOME/.bash_profile" ]; then continue; fi
+      if [ ! -f "$rc" ] || ! grep -Fq '.roster/env.sh' "$rc"; then
         printf '\n%s\n' "$SOURCE_LINE" >> "$rc"
       fi
-    fi
-  done
+    done
+  fi
 
   # shellcheck disable=SC1090
   . "$ROSTER_HOME/env.sh"
@@ -207,11 +224,14 @@ EOF
   echo "  Vault:         $ROSTER_HOME/vault"
   echo "  Environment:   $ROSTER_HOME/env.sh"
   echo ""
-  "$BIN_DIR/roster" doctor || true
+  (
+    cd "$INSTALL_DIR"
+    "$BIN_DIR/roster" doctor
+    echo ""
+    "$BIN_DIR/roster" fleet list
+  )
   echo ""
-  "$BIN_DIR/roster" fleet list || true
-  echo ""
-  echo "Next: run 'source ~/.roster/env.sh' (or open a new shell) and run 'roster onboard --discover' to configure your machine fleet."
+  printf "Next: source %q (or open a new shell), then 'roster onboard --discover', 'roster' or 'roster update --check'.\n" "$ROSTER_HOME/env.sh"
 }
 
 main "$@"

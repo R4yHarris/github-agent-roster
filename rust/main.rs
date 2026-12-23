@@ -465,40 +465,53 @@ async fn native(
 }
 
 fn run(args: &[String]) -> Result<Output, Error> {
-    use std::io::IsTerminal;
+    use std::io::{BufRead, IsTerminal};
     let started = std::time::Instant::now();
     let (debug_flag, effective_args) = match args.first().map(String::as_str) {
         Some("--debug") => (true, &args[1..]),
         _ => (false, args),
     };
     let is_tty = io::stdin().is_terminal() && io::stdout().is_terminal();
-    if (is_tty && effective_args.is_empty()) || effective_args == ["shell"] {
-        let environment = environment()?;
-        let installation = config::default_installation_root(&environment)?;
-        let cwd = env::current_dir()
-            .map_err(|_| Error::new("Error", "Cannot resolve the invocation directory"))?;
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|_| {
-                Error::new(
-                    "RuntimeUnavailable",
-                    "Cannot initialize the native invocation runtime",
-                )
-            })?;
-        let code = runtime.block_on(github_agent_roster::shell::start_repl(
-            &cwd,
-            &installation,
-            &environment,
-            debug_flag,
-        ))?;
-        return Ok(Output {
-            stdout: String::new(),
-            success: code == 0,
-            diagnostic: None,
-        });
+    if effective_args == ["shell"]
+        && !is_tty
+        && (io::stdin().is_terminal()
+            || io::stdin()
+                .lock()
+                .fill_buf()
+                .map_err(|e| Error::new("Error", format!("Cannot read shell input: {e}")))?
+                .is_empty())
+    {
+        return Err(Error::type_error(
+            "Open roster in an interactive terminal, or pipe a prompt to roster -p -.",
+        ));
     }
-    if is_tty && (effective_args == ["onboard"] || effective_args == ["onboard", "--discover"]) {
+    let initial = match effective_args {
+        [cmd, prompt]
+            if cmd == "ask" && github_agent_roster::shell::is_local_copy_prompt(prompt)? =>
+        {
+            Some((false, prompt.as_str()))
+        }
+        [option, prompt]
+            if matches!(option.as_str(), "-i" | "--interactive" | "-p" | "--prompt") =>
+        {
+            Some((
+                matches!(option.as_str(), "-i" | "--interactive"),
+                prompt.as_str(),
+            ))
+        }
+        _ => None,
+    };
+    let onboard = effective_args == ["onboard"] || effective_args == ["onboard", "--discover"];
+    if onboard && !is_tty {
+        return Err(Error::type_error(
+            "roster onboard needs a terminal for both input and output.",
+        ));
+    }
+    if onboard
+        || (is_tty && effective_args.is_empty())
+        || effective_args == ["shell"]
+        || initial.is_some()
+    {
         let environment = environment()?;
         let installation = config::default_installation_root(&environment)?;
         let cwd = env::current_dir()
@@ -512,12 +525,48 @@ fn run(args: &[String]) -> Result<Output, Error> {
                     "Cannot initialize the native invocation runtime",
                 )
             })?;
-        let code = runtime.block_on(github_agent_roster::shell::run_onboard(
-            &cwd,
-            &installation,
-            &environment,
-            effective_args.len() == 2,
-        ))?;
+        if let Some((false, text)) = initial {
+            let prompt = if text == "-" {
+                if io::stdin().is_terminal() {
+                    return Err(Error::type_error(
+                        "Pipe a UTF-8 prompt to roster -p - or use roster -p \"TEXT\".",
+                    ));
+                }
+                read_input()?.to_utf8()?
+            } else {
+                text.to_owned()
+            };
+            return runtime
+                .block_on(github_agent_roster::shell::run_prompt(
+                    &cwd,
+                    &installation,
+                    &environment,
+                    &prompt,
+                    debug_flag,
+                ))
+                .map(Output::success);
+        }
+        if initial.is_some_and(|(_, text)| !is_tty || text.trim().is_empty()) {
+            return Err(Error::type_error(
+                "Use roster -i \"TEXT\" in an interactive terminal, or roster -p \"TEXT\" for scripts.",
+            ));
+        }
+        let code = if onboard {
+            runtime.block_on(github_agent_roster::onboard::run_onboard(
+                &cwd,
+                &installation,
+                &environment,
+                effective_args.len() == 2,
+            ))?
+        } else {
+            runtime.block_on(github_agent_roster::shell::start_repl_with_prompt(
+                &cwd,
+                &installation,
+                &environment,
+                debug_flag,
+                initial.map(|(_, text)| text),
+            ))?
+        };
         return Ok(Output {
             stdout: String::new(),
             success: code == 0,
@@ -544,7 +593,7 @@ fn run(args: &[String]) -> Result<Output, Error> {
         local_cli::Command::Update { check_only } => {
             let environment = environment()?;
             let installation = config::default_installation_root(&environment)?;
-            let out = github_agent_roster::shell::run_self_update(
+            let out = github_agent_roster::update::run_self_update(
                 &installation,
                 &environment,
                 check_only,

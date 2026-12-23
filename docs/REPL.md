@@ -1,23 +1,23 @@
 # Interactive Roster shell
 
-Run `roster` with no arguments from a Git worktree and an interactive terminal
-after [installing it](INSTALL.md). The screen has three regions.
+Run `roster` with no arguments in an interactive terminal
+after [installing it](INSTALL.md). Use `roster -i "TEXT"` to start with an
+Ask, `roster -p "TEXT"` for one local result, or `roster -p -` to read up to
+4 MiB of UTF-8 from a pipe. The [operator guide](CLI_UX.md) covers local
+copies, approval and recovery. The interactive screen has three regions.
 
 The **banner** prints once at startup: the product and its version, then
-`node MAJOR · SHELL · WORKTREE · BRANCH`, then `endpoint STATE · MODEL · HOST`,
+`native OS-ARCH · SHELL · WORKTREE · BRANCH`, then `endpoint STATE · MODEL · HOST`,
 then `contracts VERSION · update STATE · warnings COUNT`. The version comes from
-`package.json` unless it is the `0.0.0` placeholder, in which case the roster
-checkout is described from Git instead. A configured `base_url` prints
-`endpoint configured`, a successful probe prints `endpoint ok` and a failed
-reachability check prints `endpoint down`, never a dash. Each fact is checked
-separately, an unknown fact prints `-` rather than a guess, and every failed
-check adds its own bright-yellow line without stopping startup. The release and
-endpoint probes are opt-in (`ROSTER_BANNER_CHECKS=on`) and time out after one
-second, so an unchecked release prints `update skipped` and the whole banner
-finishes in under two seconds.
+Git describe, falling back to the Cargo package version. A configured `base_url` prints
+`endpoint configured`; it does not prove reachability. The banner reuses
+the active session's branch, shows `-` for missing facts and reports
+contracts warnings. Startup skips network probes (`update skipped`).
+Use `/doctor warm` or `/update --check` for an explicit check.
 
-The **transcript** scrolls above the rail with one short line per step: a phase
-line, a tool line, a model line, a waiting line and a verdict line. Repeated
+The **transcript** scrolls above the rail. `/verbosity normal` shows phases,
+waits and verdicts; `quiet` suppresses narration and `verbose` adds tool
+and streaming details. Decisions and errors remain visible. Repeated
 identical tool calls collapse into one counted line such as `read README.md · 2`,
 and the waiting line is rewritten in place rather than repeated. While a seat
 streams, its model text grows on a single line that is rewritten in place, never
@@ -52,14 +52,10 @@ context field, then the model, keeping the issue and elapsed fields. Values are
 white, waiting and warnings are bright yellow, failures bright red and passes
 bright green; no other colours, dim text or emoji are used. The rail repaints on
 seat, tool and test events without a keypress, and redraws preserve Ctrl+C,
-history keys and Tab. A redraw pauses readline, repaints only the two rules,
-the rail and the debug detail, flushes stdout and calls `prompt(true)` before
-returning. Every transcript append follows the same pause, write, flush and
-prompt sequence. The input row remains owned by readline, so a one-second tick
-needs no key event and never joins the rule to a half-typed command or consumes
-typed characters. On terminal resize, the tray clears from the banner down,
-reprints the cached banner once and paints one rail at the new width; later
-ticks continue using that width.
+history keys and Tab. The native line editor reads idle commands. While a
+model run is active, a separate input reader accepts live controls without
+echoing partial lines. It stops before an approval menu takes over the
+terminal. The next prompt uses the current terminal width.
 `/statusbar off` removes both rules and the rail for this
 process and leaves the plain prompt.
 
@@ -84,9 +80,26 @@ tool events coalesce
 within 200 ms and the rail ticks at most once a second, so painting never waits
 on the network. `/debug on` adds one `thinking … │ max_tokens …` line under the
 rail, never inside the prompt body.
-`--help` still prints the existing CLI usage and exits 0; empty arguments
-with non-TTY stdin print that usage and exit 2. Flags remain available for
-agents and CI.
+`--help` and empty arguments with non-TTY stdin print usage and exit 0.
+Use `roster -p -` for a piped prompt. Empty input to `roster shell` without
+an interactive terminal is an error.
+
+## Native shell structure
+
+The [public shell module](../rust/shell.rs) keeps the library's import paths
+stable. The [REPL](../rust/shell/repl.rs) owns one
+[session](../rust/shell/session.rs) and the active run's input and cancellation.
+[Dispatch](../rust/shell/dispatch.rs) prepares input once. The same parsed
+intent decides whether a line starts work and which handler receives it, so
+even a pasted or translated status query leaves the queue alone.
+
+Add commands to the [catalog](../rust/shell/commands/catalog.rs) for help,
+aliases and completion, then route the typed verb to its
+[command family](../rust/shell/commands/mod.rs). Keep terminal input,
+[permissions](../rust/shell/permissions.rs), [workspace operations](../rust/shell/workspace),
+[model turns](../rust/shell/agent) and [local delivery](../rust/shell/delivery.rs)
+in their respective modules. [Onboarding](../rust/onboard.rs) and
+[updates](../rust/update.rs) also run independently of the shell.
 
 ## Directory-scoped local asks
 
@@ -100,16 +113,15 @@ Write me a one page design of a simple marketing web page for a Security and Ris
 
 The sequential planner chooses concrete paths, such as `new-design/DESIGN.md`
 and `new-design/SETUP.md`, inside the granted directory. It preserves the human
-Ask, including spelling, and declares new files. Public `runBuiltinAsk` preserves
-the captured directory Ask's leading/trailing whitespace and normalizes only
-CRLF line endings. The shell retains its existing command-boundary trimming
-before capture; named-file intake retains its existing trimming contract.
+Ask, including spelling, and declares new files. The shell trims whitespace
+at command boundaries.
 TASK, recipe, estimate, paths
 and acceptance checks validate before coder; the read-only reviewer then checks
 the written documents. The local output lives under
 `<repository>/.worktrees/local-<id>/new-design/`, next to that run's `TASK.md`,
-`RESULT.md` and `REVIEW.md`, **not** in the main checkout or shell launch
-directory. Local asks do not create issues or publish changes.
+`RESULT.md` and `REVIEW.md`. After verification the shell can also copy
+named outputs into a consumer checkout. Check `Worktree:` and `Wrote file:`
+for the actual paths. Local Asks do not create issues or publish changes.
 
 The directory must be relative and unprotected: no absolute paths, traversal,
 dot directories, Git metadata, vendor, secrets, policy, workflows or symlinks.
@@ -132,22 +144,26 @@ Without a configured endpoint the stub does not implement or claim delivery.
 | Command | Behavior |
 | --- | --- |
 | `TEXT` (no slash) | Classify a direct local ask without `gh` or issue creation. In a local Git worktree, slices print the task summary and run planner/coder/reviewer to RESULT.md and REVIEW.md; features and initiatives write PLAN.md and stop. |
-| `/ask TEXT` | Use the same local planner/coder/reviewer path as plain text; never create a GitHub issue. A bounded slice reaches RESULT and REVIEW, while clarify and initiative/feature planning retain their existing boundaries. CLI `roster ask` keeps its separate issue/draft behavior. |
-| `/plan TEXT` or `/run N --plan` | Enter opt-in plan mode: explore with read-only source tools and write only PLAN.md. The rail remains in the plan phase. Enter accepts a bounded slice, validates its original Ask/file scope, creates the normal TASK/recipe handoff and starts coder in the same worktree. `/stop` keeps the plan and starts no coder. Feature/initiative plans remain planning-only. |
+| `/ask TEXT` | Submit a local Ask rather than issue intake. Clarification and planning may stop before coding. CLI `roster ask` keeps its issue/draft behavior except for recognized local copies. |
+| `/copyrepo SOURCE DESTINATION` | Show the local copy scope, then wait for Deny or Allow once. Quote paths containing spaces. |
+| `/permissions [status\|prompt]` | Show the one-time approval policy. Operator approval is not OS or GitHub authorization. |
+| `/verbosity [quiet\|normal\|verbose]` | Inspect or change session narration. |
+| `/queue [TEXT\|list\|next N\|move FROM TO\|drop N\|clear\|pause\|resume\|run]` | Manage the 16-entry session queue. `/qs` is an alias. Positions start at 1. `next` promotes, `run` starts one even when paused. |
+| `/plan TEXT` | Preview a local Ask. The planner may write a private draft. Enter accepts a bounded slice; `/stop` keeps the draft without running it. Features and initiatives remain plans. |
 | `/model [ID\|clear] [--save]` | Show the session model and host, or change only this process. `--save` explicitly writes the private model setting; `clear` lets the next run route. |
-| `/effort [l|m|h|x|none|status]` | Show or select session effort without writing config; docs still cap at high and their truncation retry drops reasoning. |
+| `/effort [l\|m\|h\|x\|none\|status]` | Show or select session effort without writing config; docs still cap at high and their truncation retry drops reasoning. |
 | `/provider` | Show the selected profile name and host, never a key. |
 | `/fleet` or `/fleet list` | List configured profile IDs, hosts, models and context capacities; no endpoint paths or catalog notes. |
 | `/fleet use ID` | Select an endpoint/model/context for this session only; do not write the catalog or saved default. |
 | `/fleet probe [ID] [--set-model [MODEL]]` | Read-only GET of `/v1/models`, listing IDs and reported context. Only explicit `--set-model` saves a listed model to private config; the shell does not rewrite fleet entries. Ambiguous model lists require a supplied ID. |
-| `/fleet add FLAGS` | Use existing non-TTY add flags. Terminal model/context questions use this readline interface and are not recorded as commands or submitted as asks. CLI interactive add behavior is unchanged. |
-| `/run N [--auto-model] [--confirm]` or `/run --issue N [--auto-model] [--confirm]` | Run an existing issue, initializing contracts before tests. Slices print the summary and continue. `--confirm` pauses; Enter resumes the prepared task in its worktree without another issue lookup, while `/stop` cancels. Feature/initiative writes PLAN only; clarify stops. Auto-model does not rewrite the saved default. |
-| `/retry` | Rerun the last plain or slash Ask or issue run in the same registered worktree. Preserve app changes, validate the unchanged assignment and branch, archive managed run artifacts, reuse a valid TASK/recipe, and never call worktree add for a retry. |
-| `/stop` | Immediately cancel an in-flight seat or a confirmed handoff, like one Ctrl+C. |
-| `/steer TEXT` | Interrupt only a drafting coder model call, discard its stale response/tool calls, and send queued lines plus this text as the next human instruction. It cannot modify TASK or widen Allowed Files. Planner/reviewer/test phases cannot be steered. The shell says `Steering the coder.`; Ctrl+C still cancels the run without an instruction. |
+| `/fleet add FLAGS` | Supply `--id NAME --base-url URL --model ID` and, if the endpoint does not report a capacity, `--context N`. |
+| `/run` or `/run N` | Run a saved local Ask or read open issue `N` with `gh` and run it locally. Use `/run N --review-before-post` to keep results in the worktree for inspection. |
+| `/retry` | Rerun the saved Ask, or resubmit the most recent Ask text when no draft exists. This is not a resume operation. |
+| `/stop` | Request cancellation of the active seat and wait for cleanup, or cancel a pending plan handoff. |
+| `/steer TEXT` | Queue scoped guidance for the next coder turn. Does not interrupt an in-flight model response or change TASK or Allowed Files. `/steer list` inspects notes and `/steer clear` removes unsent notes. |
 | `/status [N] [--offline]` | With no number, show cached issue, branch, seat, state, model, host, effort, last finish reason, last test name, and review. Current and previously run issue snapshots use no model/GitHub request. An uncached explicit issue uses the existing status reader; `--offline` prohibits GitHub. |
 | `/history` | Show the last 20 stored safe commands, without vault or secret lines. |
-| `/resume` or `/resume N [--green]` | List registered local issue runs (number, title, last seat/state, branch), or reconstruct the assignment locally and continue in that exact worktree. A valid TASK/recipe skips planner; no new worktree or GitHub issue lookup is required. It attaches local artifacts, not a foreign running process. `--green` explicitly restores the last verified product snapshot, preserves later edits in a checkpoint, and pauses before coding; Enter confirms, `/stop` cancels execution. |
+| `/resume` or `/resume N` | List local issue runs or attach to an existing `.worktrees/issue-N` for inspection. Does not start a seat or restore files. |
 | `/worktrees` | List registered issue worktree path, branch, last known seat and Git dirty/clean state. Duplicate issue branch registration is refused; missing seat evidence stays `-`. Creation initializes contracts recursively before tests. |
 | `/batch` | Refuse with `One seat at a time. Worktrees are isolated.`; no parallel seat or second board is started. |
 | `/recap` | Print one human metadata line with TASK outcome/files, last test exit, review and finish reason. Never print RESULT completion text. |
@@ -156,21 +172,22 @@ Without a configured endpoint the stub does not implement or claim delivery.
 | `/usage` | Print one read-only panel for the current session: full model, endpoint, prompt tokens, the cached share of those prompt tokens, completion tokens, context max, effort, finish reason, tool calls, elapsed time, whether thinking was disabled and the outbound completion cap. Unknown values are `-`, and a zero-price endpoint prints no cost rather than `$0.00`. |
 | `/map` | Write ignored `.roster/map.md` with TASK-named paths and the top two directory levels, capped at 80 filename-only lines (no file bodies). Protected/private paths and symlinks are omitted. Non-docs difficulty4+ coders may load/read it; low difficulty and all docs tasks cannot. It grants no extra product path permissions and coder writes are always refused. |
 | `/checkpoints` | List the current task's pre-write checkpoint number, coder seat, short status and time. |
-| `/rewind N` or `/undo` | Restore checkpoint-covered product files and remove newly created files in that same task scope. Keep PLAN, TASK, recipe, result and logs. Undo selects the latest checkpoint only. Stop the seat first; any open/closed/merged PR on the branch refuses rewind, and unavailable PR verification fails closed. Verification/review are invalidated after restoration. |
+| `/rewind N` or `/undo` | Restore requests are blocked until native prepare/confirm approval is available. Use `/checkpoints` to inspect records. |
 | `/statusbar on\|off` | Toggle the pinned rail and its two rules; the default is on and the setting is process-local. The plain-text prompt remains available while the rail is off. |
 | `/log N` | Tail up to 50 safe metadata lines from each local `.roster/runs/roster-N-*.log`, without network or seat execution. |
 | `/debug on` or `/debug off` or `/debug status` | Enable, stop or show testing metadata logging for this process only; never write config or change environment variables. |
 | `/log debug` | Tail up to 50 validated JSONL events from this process's most recent debug file. Fail closed while debug is off; reenable explicitly before reading. |
 | `/issues` | Print up to 100 current-repository open issue numbers and titles only, with a notice at the retrieval limit. Never print bodies. |
-| `/waves` or `/waves open` | Validate PLAN child drafts and display wave/title with GitHub-derived todo/running/review/done/blocked states. Plain waves is read-only. Explicit human `open`, or a feature issue run, creates missing drafts and their planned wave labels; seats cannot. GitHub body markers link them without another board file or local queue. Repeated open does not duplicate linked drafts. |
+| `/waves` | Show the child drafts in the active worktree's `PLAN.md`. The native handler does not create issues. |
+| `/board [N]` or `/board run N` | Inspect GitHub Projects or run pending cards sequentially. A local result leaves the issue open and the verified card In Progress. |
 | `/issue N` | Print cached title, state, branch and PR URL. Reuse cached metadata from runs/listings/status; use GitHub only when that issue is missing from cache. Unknown cached PR state stays unknown. |
 | `/diff` | Run filename-only Git diff in the current issue worktree; print tracked changed names, never file bodies. |
 | `/eval TARGET accept\|reject\|rework --minutes N --difficulty 1-5 "TEXT"` | Invoke the existing human-only evaluation writer with actual minutes, difficulty and feedback. The compact spelling records `again: n`; legacy positional difficulty/again and `--comment` remain supported. Agent seats cannot invoke the writer. |
-| `/publish [SUBJECT] [--model MODEL] [--skip-review]` | Publish with an unchanged passing REVIEW.md, or explicitly bypass that verdict. After `/run N`, the default subject is `feat: issue N`; a confirmed merge comments on the still-open issue with PR URL and model ID. Local asks default to `feat: local ask`, publish from their worktree, and never comment on an issue. Otherwise supply a conventional subject and declare the GHCP model with `--model` or `AI_MODEL`. Completed seat metadata wins over the flag. |
-| `/review [--again]` | Run only the existing tool-free reviewer on the current coder result and diff. Product files cannot be edited. `--again` archives a previous untracked managed REVIEW and writes a fresh one; tracked reports are refused. Current verification is rechecked, and changed/unverified products still fail rather than inventing green tests. Failed review blocks publication until the existing explicit review bypass. |
+| `/publish [SUBJECT] [--model MODEL]` | Print a GitHub App publication command and metadata. No publication takes place. |
+| `/review [--compliance]` | Inspect repository contribution requirements and the saved `REVIEW.md`, if present. `--again` requires `TASK.md` but does not run another reviewer. |
 | `/stats [REF]` | Summarize contracts and local AI-Run records, optionally at a Git ref. |
 | `/recommend [feat\|fix\|docs\|test] [--difficulty 1-5]` | Read a route without changing any model/default. With no args use the last task class/difficulty, otherwise default to feat/difficulty2. Print its evals/prior reason or insufficient data. |
-| `/doctor` | Run the existing six offline prerequisite checks without printing secret values. |
+| `/doctor` | Check private settings, selected tools and the contracts dependency offline. |
 | `/doctor warm` | Run the existing read-only models warm probe using the session endpoint; print only host and status. Ctrl+C cancels it. |
 | `/doctor copilot [FLAGS]` | Run offline Copilot worker readiness diagnostics (`--opt-in`, `--runtime PATH`, `--model ID`). |
 | `/doctor openshell [FLAGS]` | Run offline NVIDIA OpenShell sandbox, policy, and inference provider readiness diagnostics (`--opt-in`, `--runtime PATH`, `--gateway URL`, `--policy PATH`, `--provider ID`). |
@@ -178,7 +195,9 @@ Without a configured endpoint the stub does not implement or claim delivery.
 | `/config set KEY VALUE` | Save only effort or positive context budget (character budget, not model token capacity). Supported context aliases include `context.budget` and `seat.context_chars`. Debug/statusbar changes are process-only. Endpoint keys, model selection, PEM paths, secrets and policy are refused; use dedicated model/fleet commands for their deliberate actions. |
 | `/vault` or `/vault list` | List vault entry names, never values. |
 | `/vault get NAME` | Check whether an entry exists without revealing its value; use piped `roster vault get NAME` to retrieve it. |
-| `/vault set NAME` | Read the next line with terminal echo and readline history disabled, then store it in the existing file vault. |
+| `/vault set NAME` | Read the next line without terminal echo or history, then store it in the file vault. |
+| `/auth status` | Inspect credential availability, not policy grants. Never paste a token on the command line. |
+| `/update [--check]` | Compare the installation checkout with `origin/main` or rebuild and replace the installed executable. See [update recovery](INSTALL.md#update-and-recovery). |
 | `/help` or `/` | Show the six command groups: Session, Ask, Model, Board, Human, Settings. |
 | `/help GROUP` | List one group's commands, for example `/help Session` or `/help Board`. |
 | `/help COMMAND` | Show usage, aliases, flags and one example, for example `/help run`. Lowercase command names win; `/help Model` selects the Model group. |
@@ -186,19 +205,21 @@ Without a configured endpoint the stub does not implement or claim delivery.
 
 ## Keys and history
 
-Plain text entered while a task seat is active is held locally (up to eight
-lines/4096 characters) and is not automatically sent to the model or started as
-another Ask. Explicit steering sends the held text within the same bounded
-coder/tool scope. Aborted model calls remain counted as actual attempts and
-unknown usage stays unknown; cancelled calls do not consume a completed-turn
-allowance. Unsent input is discarded when the run ends, with a notice on normal
-completion. Steering metadata logs only the phase, never instruction text.
+While a seat is active, plain text and `/steer TEXT` are **coder guidance**
+(16 pending notes, 2048 bytes each). `/queue TEXT`, `/qs TEXT` or `q: TEXT`
+are **separate Asks** (16 pending, 4096 bytes each). Inspect counts with
+`/status` and measurements with `/usage`. Manage queue order while idle.
+After successful work, ready Asks run in order. Pauses, errors, pending
+decisions, clarification and secret input stop automatic draining. Inspecting
+status does not start a queued task. Use Enter to start a ready Ask or
+`/queue run` to deliberately start one. These are session controls, not
+a durable task board. Aborted requests never supply estimated token counts.
 
-Wave-labelled issue runs are gated before worktree creation/coding: any earlier
-open wave blocks a later wave. Explicitly opened plans use their GitHub marker
-to isolate the gate to that plan; manual wave-labelled issues conservatively
-use repository-wide earlier labels. Failed readiness lookup blocks execution.
-Assignments retain wave metadata so local resume cannot bypass this gate.
+`!command`, `/copyrepo` and external output writes require a one-time decision.
+So do project deletion and model requests to run project code or change a board.
+The menu defaults to denial and waits without timing out. Queued input,
+bracketed paste and redirected stdin cannot grant approval. An approval
+does not grant OS privileges or override repository policy.
 
 Before each configured coder write in a Git worktree, the harness snapshots
 task-allowed products (including explicitly granted failing-test repair scope)
@@ -211,32 +232,25 @@ also records a `verified` product checkpoint. This is not reviewer or human
 acceptance. Product bytes must match the checked snapshot. Docs-only/skipped
 checks do not fabricate green evidence.
 
-`/resume N --green` and CLI `roster resume N --green --yes` explicitly restore
-that last-green product state. CLI `--yes` authorizes restoration only: the
-prepared task pauses at confirmation; use the shell to inspect and continue.
-The unchanged task/recipe/assignment, exact scope, branch, HEAD and canonical
-worktree identity must match. A published PR, active issue lock, unavailable
-PR check, malformed/private linked state or absent green record blocks restore.
-Later scoped edits are backed up as a before-write checkpoint, while old
-RESULT/REVIEW and other generated run evidence are archived, not reused as
-publication authority. TASK, recipe, PLAN and estimate remain intact. Resuming
-reruns checks and review through normal policy/dependency gates; there is no
-unattended model-context replay or execution/publication grant.
+`/resume N --green`, `/rewind N` and `/undo` cannot yet restore snapshots.
+The native shell refuses the operation rather than guessing that a branch
+is unpublished. Listing a checkpoint is not authority to apply it.
 
 Standalone filesystem-only seat fixtures have no Git checkpoint capability;
 that unavailable capability is reported without a user-facing Git-failure line.
 
-Plan mode never offers tests or publication and cannot write TASK.md, RECIPE.yml
-or product files before acceptance. Exploration excludes secrets and private
-Roster artifacts. Acceptance preserves PLAN.md and does not widen the human
-Ask's allowed-file scope. `/retry` is not implicit plan acceptance; use Enter.
-CLI `roster run --issue N --plan` returns the PLAN-only handoff.
+`/plan TEXT` may save the Ask and private `TASK.md` and `RECIPE.yml` drafts,
+or a `PLAN.md` for larger work. Application writes, including direct report
+and inventory output, wait for acceptance of a bounded slice. Press Enter
+to continue or `/stop` to abandon execution. `/run`, `/retry` and
+`/queue run` cannot accept the pending plan. `/run N --plan` and
+`/run N --confirm` are rejected **before** issue lookup or execution.
 
 Up/Down recall entered commands without executing them until Enter. History
 keeps the last 200 safe lines in ignored `.roster/history`, written atomically
 with owner-only permissions. Vault commands and their hidden input, PEM paths,
 credential-like values, passwords, and known secret environment values are
-excluded from both saved and readline history. Consumer repositories must
+excluded from both saved and editor history. Consumer repositories must
 ignore `.roster/history` (and its atomic temporary files) before saving history.
 History is a protected harness artifact, not a coder-readable source file.
 
@@ -252,73 +266,56 @@ Unknown commands print `Unknown command. /help lists commands.` and leave the
 prompt open without running a seat. Every registered command has a help page;
 the same registry drives Tab completion. Secrets are never
 accepted as part of `/vault set NAME` itself. The shell dispatches to existing
-library functions in the same Node process; those libraries may still invoke
-Git, GitHub CLI, tests, or the metrics exporter. It does not spawn another
-Roster CLI process or add a queue.
+library functions in the same Rust process; those libraries may still invoke
+Git, GitHub CLI, tests, or the metrics exporter.
 
-`/run N` reuses an existing registered `agents/N` or legacy `issue-N`
-branch in the unchanged `.worktrees/issue-N` directory. Prior
-generated outputs are archived locally in Git metadata, while app changes and
-the assignment/environment are preserved. An existing branch is never passed
-to `git worktree add -b`, and it is not moved; the run logs how far it is behind
-the freshly fetched start base. New issue and Ask worktrees start from fresh
-`origin/<default>` (see [one task loop](ONE_TASK_LOOP.md)). Malformed planner tool output is repaired once; if it
-still cannot be decoded, RECIPE/TASK stubs and a clear error are written, coding
-and publication stay disabled, and `/help`, `/quit`, or a later `/run` still work.
-For a slice, when the existing RECIPE/TASK validate for the issue, `/run N` preserves them
-and skips planner execution entirely. A complete newly written TASK also ends
-planning immediately instead of consuming another turn for confirmation.
-Heading case and the `Original Ask`, `Acceptance Checks`/`acceptance_checks`,
-and `Allowed Files` aliases are accepted by all task consumers. Allowed Files
-must be explicit, and cached recipes must still match the builtin runtime
-schema. A matching task-plan YAML receipt is validated and archived, then
-normalized to that fixed schema by the harness without another model request.
-`planner skipped artifacts valid` confirms the reuse path. Planning artifact
-names in Allowed Files remain write-protected and are excluded from coder scope.
-Cached Ask matching uses the issue title or first substantive body line after
-whitespace/backtick/template normalization. A valid cached handoff makes no
-planner/model request; an empty Original Ask never qualifies.
+## Local delivery and issue input
+
+`/run N` reads an open GitHub issue, saves a private Ask, then runs local
+delivery from the current base without fetching a different branch. This
+is distinct from `roster run --issue N --runtime builtin`, which uses the
+App-authenticated fresh issue workflow. Neither `/run` nor `/retry` promises
+to reuse a previous worktree. Inspect preserved edits before retrying.
+
+After a verified default run, the shell copies eligible, explicitly named
+files from the worktree into the consumer repository without reformatting
+them. Reports can also be copied to the launch directory. Roster's own
+application changes stay in the worktree. Inspect the reported paths.
+Local verification does not stage, commit, push or close an issue.
+`/run N --review-before-post` retains the verified worktree for review
+instead of copying results. Explicit fork PR modes are separate operations,
+not the default. `/board run N` checks the local origin against each card's
+repository before moving it to In Progress.
 
 `Ask kind: clarify | slice | feature | initiative` is determined before seats,
 separately from task class and model/difficulty. A README one-liner is a slice;
 "build an orchestrator" is an initiative, not a README edit. Features write
 2-5 child issue drafts in PLAN.md; initiatives write outcomes, waves, and
 issues in PLAN.md only. Waves are issue labels (`wave:N`), not another queue.
-A feature issue run opens its drafts as linked child issues and continues into
-the first runnable child slice; rerunning the parent reuses that PLAN and moves
-to the next ready child. `--confirm`, local Asks, and initiatives stop at
-PLAN.md with no coder, reviewer, tests, or publisher.
+The shell does not open child issues or start them just because a plan exists.
 
-An ambiguous Ask prints `Ask kind: clarify` with its reason and exactly one
-clarification notice from the builtin run's shared log. The shell returns to
-idle without claiming successful implementation or offering publication;
-`/help` and the next Ask remain available. Direct builtin callers retain that
-log and the structured clarification result, with no completed seat. The same log adds the best-effort reading, assumptions, up to three questions, and a ready-to-fill Ask template (never repeating the notice).
-
-Local shell Ask intake also saves a private pending checkpoint in the project
+An ambiguous local Ask can save a private checkpoint in the project's
 `.roster/asks/clarification.json`. After restarting, `/clarify` shows the original
 redacted Ask and questions. `/clarify Write a Status note. Output it in a new "notes" directory`
-explicitly bounds a follow-up and resumes planning, then pauses at the existing
-confirmation gate before coding. Enter approves; `/stop` keeps the checkpoint.
+explicitly bounds a follow-up. Replies to a `/plan` in the same session
+keep its confirmation step. Successful intake clears the corresponding
+checkpoint; `/stop` keeps the draft, not a pending clarification.
 `/clarify continue` retries a saved validated reply after a restart; `/clarify cancel`
-discards it without running seats or publication. A failed attempt remains pending.
+discards it without running seats or publication. The checkpoint does not
+store a plan-only mode. After restarting, submit `/plan TEXT` again if you
+need a preview before execution.
 The reply supplements rather than overwrites original constraints. CLI equivalents
 are `roster ask --pending`, `roster ask --resume "TEXT"`, `roster ask --resume`,
 and `roster ask --cancel`; CLI resume submits an issue/offline draft, not a coder run.
 This is intake continuity (spec 5.7, 5.8), not another task queue.
 
-The slice senior-team default uses Ask, TASK outcome/scope/checks, two small
-skills, final tests/excellence, read-only review, and a human eval hint.
-Classified slices do not load research/implementation packs, even at
-feat difficulty4+. Whether file scope is declared or inferred from named files,
-the validated TASK summary streams before coder starts and execution continues
-automatically. Use `/run N --confirm` to stop after the summary, then press
-Enter to continue in the same worktree or `/stop` to cancel. CLI
-`roster run --issue N --confirm` still returns a prepared handoff and has the same
-pause; it cannot be combined with `--publish`.
-Multiple Outcomes now take the feature PLAN path instead.
-A planning-only handoff or clarification cannot publish, even with a
-review bypass. No file scope is invented for an Ask that names no files.
+For direct model work, automatic project checks and the model's `run_check`
+tool use the same [check runner](../rust/shell/agent/checks.rs). Git status
+is read-only. Executing consumer code (`node_build`, `node_test`, `pytest`,
+`cargo_test`) requires one-time approval and respects `tools.run_test`.
+The runner bounds captured output, redacts it before returning an excerpt
+and preserves nonzero exits. A missing tool or a denied check is not a pass.
+This feedback is not the independent reviewer verdict.
 
 `/run N` produces one shell line per action event, independently of its final
 summary. The tray is the only writer: the run log keeps every technical record
@@ -414,10 +411,9 @@ llm:
   request_timeout_ms: 1200000
 ```
 
-Long default requests use Node HTTP/HTTPS directly, without npm dependencies,
-so Node 20 fetch's five-minute header/body deadline cannot cut short this
-configured wait. Injected transports remain supported and must honor the
-provided abort signal/deadline themselves.
+The native HTTP transport honors the configured deadline. Injected transports
+must honor the provided cancellation signal and deadline themselves. Model
+deadlines are separate from the terminal permission menu, which has no timeout.
 
 While an HTTP request is in flight, the technical log still records waiting
 every 30s, for example:
@@ -436,12 +432,11 @@ Only seat, host/port, and elapsed time are included in waiting log records: no U
 prompts, completions, or file bodies. The waiting timer stops on completion,
 failure, or timeout. A local timeout says the host may still be warming and
 prints the retry command, for example `roster run --issue 92` (shell `/run 92`).
-Auto-model retries retain `--auto-model`. Timeout is an endpoint failure,
-not a bad TASK: valid TASK/recipe files are preserved and the next run reuses
-them without another planner call. No failed or unverified run may publish.
+Check the endpoint and preserved worktree before retrying. A timeout is not
+evidence that the task passed or that a new run can skip planning.
 
 `roster doctor` remains offline. For an opt-in readiness/warming probe, use
-`roster doctor --warm`; it GETs the configured `/models` (normally
+`/doctor warm` in the shell; it GETs the configured `/models` (normally
 `/v1/models`) with the same timeout policy and logs `warming` host/status
 metadata. It does not write config, Task artifacts, or code. A successful
 models probe does not prove model weights are warm; the first chat may still
@@ -469,102 +464,41 @@ uses the preceding journaled coder effort raised one supported tier (never
 past max/xhigh, or high for docs slices), unless an explicit override exists. The task and minimum
 context are unchanged. No retry/model call is scheduled just by selecting
 effort, and no `reasoning_content` is persisted in seat memory.
-`/model clear` leaves only the session model empty and opts the next run into
-fleet routing; no eligible profile remains a stub, and an absent catalog needs
-onboarding. `/run N --auto-model` explicitly
-selects a registered fleet endpoint/model in memory, even if a saved
-default exists. It prefers at least three qualifying human evaluations,
-otherwise starting priors/class hints; the [routing guide](ROUTING.md)
-defines the bounds. Without the flag, an empty model with a configured
-endpoint is still an explicit error.
+`/model clear` clears the session model. Use `/fleet use ID` for an explicit
+profile or `/route status` to inspect natural-language routing. The native
+issue command rejects `--auto-model` instead of silently ignoring it.
 Running `/model` or `/effort` without a value shows the current setting.
 Do not put API key values in the config; it remains ignored by Git.
 When [onboarding](ONBOARDING.md) saved a project private config, the shell
 loads it; only `/model ID --save` or an explicit probe `--set-model` changes
 the saved model. Plain model/effort/fleet selection never writes that file.
 
-The CLI equivalent is `roster status --issue N [--offline]`. Without an
-explicit number, status uses the current `agents/N` or legacy `issue-N` branch or a single issue
-worktree; multiple candidates require `--issue N`. `--offline` never calls
-GitHub and does not turn unknown PR state into `none`.
-
-The native rewrite implements
-`roster status --issue N [--offline] [--json]`. Offline mode reads bounded
-schema-one logs only; online mode additionally requires complete App credentials
-and the reviewed SDK identity adapter for native issue observations. PR state,
-automatic issue inference and the shell rail described here remain unported;
-see [native status](RUST.md#native-app-scoped-issue-observations).
+Use `/status` for the current shell. The separate CLI command
+`roster status --issue N [--offline] [--json]` requires an explicit number.
+Offline mode reads bounded schema-one logs only; online mode additionally
+requires complete App credentials and the reviewed SDK identity adapter.
+Unknown PR state is not evidence of no PR. See
+[native status](RUST.md#native-app-scoped-issue-observations).
 
 ## Publish
 
-Review the worktree changes before `/publish`. When both `GITHUB_APP_ID` and
-`GITHUB_APP_PRIVATE_KEY_PATH` are set, `/publish` prepares task-allowed files
-from a successful configured `/run` with a passing reviewer verdict,
-initializes that worktree's contracts
-submodule, and invokes the SDK's exported `main` in-process with
-`--model` and `--merge-when-green`. Without a run in this shell, it operates on the
-current feature worktree and requires you to stage reviewed changes first.
-It never commits or pushes with human credentials.
-The [review gate](REVIEW.md) checks that REVIEW.md and the exact task/result
-evidence it reviewed remain unchanged. Without an in-session run, no trusted
-report is available: `/publish` fails unless `--skip-review` is explicit.
-The flag bypasses only the reviewer verdict, not tests, excellence, or App
-policy. A failed review never deletes coder changes.
-Private `publish.enabled: false` blocks `/publish` entirely.
-`review.required: false` (legacy alias `reviewer.required`) makes the review verdict optional without
-disabling the reviewer, tests, excellence, or human-owned policy.
+The native [publish handler](../rust/shell/commands/board.rs) **prints**
+metadata and an App SDK command for the last worktree or current root.
+It does not stage files, run the SDK, validate a review, merge, or comment
+on an issue, even with App credentials. `publish.enabled: false` blocks
+the preview. The separate CLI `roster run --publish` is unavailable.
 
-Without App credentials, `/publish` prints the command instead of executing
-it:
+For a reviewed GHCP change without a completed Roster seat, declare the
+actual model with `--model MODEL` or `AI_MODEL`. Check the printed location,
+subject, test instructions and metadata against the reviewed work. The
+preview is not measured seat evidence. Never substitute GHCP declarations
+for a completed seat's actual model and usage.
 
-```powershell
-node vendor\github-agent-contracts\scripts\agent-pr.mjs --message "<subject plus Model, Summary, and how-to-test sections>" --model GPT-6.1-Sol --merge-when-green
-```
-
-Without a completed seat, publication requires `AI_MODEL` or `/publish --model MODEL`,
-uses `github-copilot`, and omits used/out. Configured LLM model/effort/provider
-are not Copilot declarations. `AI_EFFORT=x` declares Max; `AI_CONTEXT_MAX`
-describes only known capacity. The task is an issue ID, `AI_TASK`, or branch slug,
-and the session uses `ghcp-<date-or-pid>`.
-An absent or invalid ID reports `set model` without invoking the publisher
-or printing a model-free command. A completed run keeps the actual coder
-model/usage rather than a later `/model` setting or explicit publication flag. GHCP sessions use
-`AI_MODEL=GPT-6.1-Sol`; see the [full SDK example](GHCP.md).
-Generated PR bodies include `## Model`, `## Summary`, and `node --test`
-instructions (or an explicit task test waiver); GHCP bodies state that used/out
-are `-`. Printed manual commands include metadata assignments and empty values
-to clear stale counts. After a run, the summary
-comes from the reviewed result; without a run, the conventional subject
-describes the staged changes. Issue-run bodies also list the three seats and
-disclose a bypass.
-
-After a passing reviewer, the run prints its worktree and `git diff --stat`,
-then the exact human evaluation command for `roster-N-coder`. Issue publication
-uses the coder model and token counts from its persisted runs JSONL row, not
-Copilot defaults; a missing/mismatched row refuses publication. Bodies use
-`Refs #N` and the issue remains open. After a confirmed merge, the human runs:
-
-```sh
-roster eval roster-N-coder accept 1 n --minutes M
-```
-
-Replace N with the issue number and M with actual minutes. This is only a hint:
-Roster does not execute it or generate AI-Eval on the human's behalf.
-
-Setting only one App variable is an error. An HTTP 422 response from
-`--merge-when-green` stops the shell and reports that Checks permission is
-not accepted on the installation; there is no human-credential fallback.
-The SDK may report that a PR merged but local cleanup failed when the default
-branch is checked out in another worktree. Inspect the PR and worktrees in
-that case; do not blindly retry publication or create a second commit.
-For an issue run, the PR body includes non-closing `Refs #N`. Only after the
-SDK reports a merge does Roster verify the PR and open issue, comment with
-its URL and real model ID (plus the coder AI-Run if present), and leave the
-issue open for the human to close after AI-Eval. This requires App
-Issues write and Pull requests read permissions; a failed issue operation
-is reported rather than retried with human credentials.
-The separate agent/CI `--publish` flag also requests merge-when-green; unlike
-the REPL, it invokes the SDK through the builtin runner.
+Actual publication requires the reviewed feature worktree, both App
+credentials, and human-owned policy. Follow the [SDK handoff](GHCP.md)
+and [review gate](REVIEW.md). Stop on HTTP 422 from `--merge-when-green`;
+do not fall back to human credentials. Human evaluation and issue closure
+remain separate steps.
 
 See [same-session seats](MULTIAGENT.md), [the contracts dependency](DEPENDENCY.md),
 and [the SDLC](SDLC.md).

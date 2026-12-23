@@ -178,6 +178,17 @@ pub fn normalize_cross_os_git_path(raw: &str) -> PathBuf {
     PathBuf::from(raw)
 }
 
+pub(crate) fn wsl_worktree_git_dir(cwd: &Path) -> Option<PathBuf> {
+    let marker = cwd.join(".git");
+    if cfg!(windows) || !marker.is_file() {
+        return None;
+    }
+    let raw = fs::read_to_string(marker).ok()?;
+    let target = raw.trim().strip_prefix("gitdir:")?.trim();
+    let mapped = normalize_cross_os_git_path(target);
+    (mapped != Path::new(target) && mapped.is_dir()).then_some(mapped)
+}
+
 pub fn resolve_contracts_path(
     repo_root: &Path,
     cwd: &Path,
