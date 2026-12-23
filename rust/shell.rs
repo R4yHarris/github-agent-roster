@@ -2938,9 +2938,16 @@ pub fn format_osc_window_title(title: &str) -> String {
     format!("\x1b]0;{clean}\x07")
 }
 
+pub fn format_fullscreen_enter_seq(title: &str) -> String {
+    format!(
+        "\x1b[?1049h\x1b[2J\x1b[H\x1b[?2004h\x1b[0m{}",
+        format_osc_window_title(title)
+    )
+}
+
 pub fn format_clean_exit_teardown() -> String {
     format!(
-        "\x1b[?2026l\x1b[r\x1b[2J\x1b[H\x1b[?2004l\x1b[?25h\x1b[0m{}",
+        "\x1b[?2026l\x1b[r\x1b[2J\x1b[H\x1b[?1049l\x1b[?2004l\x1b[?25h\x1b[0m{}",
         format_osc_progress(0, None)
     )
 }
@@ -3355,31 +3362,68 @@ fn paint_pinned_thinking_dock_locked(dock: &mut ActiveDockState, footer_override
 
     let rule = RULE_CHAR.repeat(w.saturating_sub(1));
     let prompt_plain = "roster> ";
-    let max_input = w.saturating_sub(prompt_plain.len() + 2).max(8);
-    let safe_typed = sanitize_single_line_for_dock(&dock.typed);
-    let typed_chars: Vec<char> = safe_typed.chars().collect();
-    let cur_idx = dock.cursor_idx.min(typed_chars.len());
-    let skip = cur_idx.saturating_sub(max_input.saturating_sub(1));
-    let vis_raw: String = typed_chars.iter().skip(skip).collect();
-    let vis_typed = truncate_display_width(&vis_raw, max_input);
+    let prompt_w = display_str_width(prompt_plain);
+    let max_input = w.saturating_sub(prompt_w + 2).max(8);
+    let max_steer_rows = composer_max_visible_lines(h)
+        .min(4)
+        .min(h.saturating_sub(tray_rows + 5).max(1));
+    let layout = compute_composer_layout(&dock.typed, dock.cursor_idx, max_input, max_steer_rows);
+    let extra_rows = layout.visible_rows.saturating_sub(1);
+    let eff_dock_top = dock_top.saturating_sub(extra_rows);
+    let eff_scroll_bottom = eff_dock_top.saturating_sub(tray_rows + 1).max(1);
+    if extra_rows > 0 {
+        seq.push_str(&format!("\x1b[1;{eff_scroll_bottom}r"));
+        let eff_tray_start = eff_dock_top.saturating_sub(tray_rows);
+        for (idx, (is_steer, line)) in tray_lines.iter().take(tray_rows).enumerate() {
+            let r = eff_tray_start + idx;
+            let styled = if dock.color {
+                if *is_steer {
+                    format!("\x1b[93m  {line}\x1b[0m")
+                } else {
+                    format!("\x1b[96m  {line}\x1b[0m")
+                }
+            } else {
+                format!("  {line}")
+            };
+            seq.push_str(&format!("\x1b[{r};1H\x1b[2K{styled}"));
+        }
+    }
+    let top_rule = format_composer_top_rule(w, &layout, false);
     let placeholder = truncate_display_width(
         "Type to steer next thought (Enter=steer · Tab=queue · Ctrl+C=cancel)",
         max_input,
     );
-    let input_display = if vis_typed.is_empty() && dock.color {
-        format!("\x1b[90m{placeholder}\x1b[0m")
-    } else if vis_typed.is_empty() {
-        placeholder
-    } else {
-        vis_typed
-    };
-    let before_cursor: String = typed_chars
-        .iter()
-        .skip(skip)
-        .take(cur_idx.saturating_sub(skip))
-        .collect();
-    let cursor_col =
-        (prompt_plain.len() + display_str_width(&before_cursor) + 1).min(w.saturating_sub(1));
+    let cont_gutter = format!("{}│ ", " ".repeat(prompt_w.saturating_sub(2)));
+    let scrolled_gutter = format!("{}▲ │ ", " ".repeat(prompt_w.saturating_sub(4)));
+    seq.push_str(&format!(
+        "\x1b[{eff_dock_top};1H\x1b[2K{}",
+        ansi_paint(&top_rule, "label", dock.color)
+    ));
+    let visible_slice_end = (layout.scroll_top + layout.visible_rows).min(layout.lines.len());
+    for (vis_idx, line_idx) in (layout.scroll_top..visible_slice_end).enumerate() {
+        let row_num = eff_dock_top + 1 + vis_idx;
+        let line_text = &layout.lines[line_idx].text;
+        let gutter = if line_idx == 0 {
+            ansi_paint(prompt_plain, "label", dock.color)
+        } else if vis_idx == 0 && layout.scroll_top > 0 {
+            ansi_paint(&scrolled_gutter, "warn", dock.color)
+        } else {
+            ansi_paint(&cont_gutter, "muted", dock.color)
+        };
+        let rendered = if line_idx == 0 && dock.typed.is_empty() {
+            if dock.color {
+                format!("\x1b[90m{placeholder}\x1b[0m")
+            } else {
+                placeholder.clone()
+            }
+        } else {
+            line_text.clone()
+        };
+        seq.push_str(&format!("\x1b[{row_num};1H\x1b[2K{gutter}{rendered}"));
+    }
+    let cursor_vis_row = layout.cursor_row.saturating_sub(layout.scroll_top);
+    let cursor_row_abs = eff_dock_top + 1 + cursor_vis_row;
+    let cursor_col = (prompt_w + layout.cursor_col_width + 1).min(w.saturating_sub(1));
     let base_footer_plain = strip_vt_only(footer_override.unwrap_or(&dock.last_footer));
     let bg_n = ACTIVE_BG_AGENT_COUNT.load(std::sync::atomic::Ordering::Relaxed);
     let footer_plain = if bg_n > 0 {
@@ -3393,14 +3437,10 @@ fn paint_pinned_thinking_dock_locked(dock: &mut ActiveDockState, footer_override
     let footer_clipped = truncate_display_width(&footer_plain, w.saturating_sub(2));
     let footer = ansi_paint(&footer_clipped, "white", dock.color);
     seq.push_str(&format!(
-        "\x1b[{dock_top};1H\x1b[2K{}\x1b[{};1H\x1b[2K{}{input_display}\x1b[{};1H\x1b[2K{}\x1b[{};1H\x1b[2K{footer}\x1b[{};{cursor_col}H\x1b[?25h\x1b[?2026l",
+        "\x1b[{};1H\x1b[2K{}\x1b[{};1H\x1b[2K{footer}\x1b[{cursor_row_abs};{cursor_col}H\x1b[?25h\x1b[?2026l",
+        h.saturating_sub(1),
         ansi_paint(&rule, "label", dock.color),
-        dock_top + 1,
-        ansi_paint(prompt_plain, "label", dock.color),
-        dock_top + 2,
-        ansi_paint(&rule, "label", dock.color),
-        dock_top + 3,
-        dock_top + 1
+        h
     ));
     let mut out = std::io::stdout();
     let _ = out.write_all(seq.as_bytes()).and_then(|()| out.flush());
@@ -31085,6 +31125,238 @@ pub fn compute_slash_popup(input: &str, fleet_items: &[(String, String)]) -> Vec
     matched.into_iter().take(8).map(|(_, item)| item).collect()
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComposerVisualLine {
+    pub text: String,
+    pub start_char: usize,
+    pub end_char: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComposerLayout {
+    pub lines: Vec<ComposerVisualLine>,
+    pub visible_rows: usize,
+    pub max_rows: usize,
+    pub scroll_top: usize,
+    pub cursor_row: usize,
+    pub cursor_col_width: usize,
+    pub total_chars: usize,
+}
+
+impl ComposerLayout {
+    pub fn lines_above(&self) -> usize {
+        self.scroll_top
+    }
+
+    pub fn lines_below(&self) -> usize {
+        self.lines
+            .len()
+            .saturating_sub(self.scroll_top + self.visible_rows)
+    }
+
+    pub fn char_index_for_row_and_col(&self, target_row: usize, target_col_width: usize) -> usize {
+        if self.lines.is_empty() {
+            return 0;
+        }
+        let line = &self.lines[target_row.min(self.lines.len() - 1)];
+        let mut width = 0_usize;
+        let mut offset = 0_usize;
+        for ch in line.text.chars() {
+            let cw = display_char_width(ch);
+            if width + cw > target_col_width {
+                break;
+            }
+            width += cw;
+            offset += 1;
+        }
+        (line.start_char + offset).min(line.end_char)
+    }
+}
+
+pub fn composer_max_visible_lines(term_rows: usize) -> usize {
+    if term_rows < 12 {
+        2
+    } else if term_rows < 18 {
+        3
+    } else {
+        (term_rows.saturating_sub(8) / 3).clamp(3, 12)
+    }
+}
+
+pub fn compute_composer_layout(
+    input_text: &str,
+    cursor_idx: usize,
+    text_width: usize,
+    max_rows: usize,
+) -> ComposerLayout {
+    let cap_width = text_width.max(8);
+    let max_vis = max_rows.max(1);
+    let raw_chars: Vec<char> = input_text.chars().collect();
+    let total_chars = raw_chars.len();
+    let clamped_cursor = cursor_idx.min(total_chars);
+
+    let mut lines: Vec<ComposerVisualLine> = Vec::new();
+    let mut line_start = 0_usize;
+    let mut cur_text = String::new();
+    let mut cur_width = 0_usize;
+    let mut i = 0_usize;
+
+    while i < total_chars {
+        let ch = raw_chars[i];
+        if ch == '\r' || ch == '\n' {
+            lines.push(ComposerVisualLine {
+                text: std::mem::take(&mut cur_text),
+                start_char: line_start,
+                end_char: i,
+            });
+            if ch == '\r' && i + 1 < total_chars && raw_chars[i + 1] == '\n' {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            line_start = i;
+            cur_width = 0;
+            continue;
+        }
+        let display_ch = if ch == '\t' {
+            ' '
+        } else if ch.is_control() {
+            i += 1;
+            continue;
+        } else {
+            ch
+        };
+        let cw = display_char_width(display_ch);
+        if cur_width + cw > cap_width && !cur_text.is_empty() {
+            let mut break_at = None;
+            let mut scan_width = 0_usize;
+            for (rel_idx, c) in cur_text.chars().enumerate() {
+                scan_width += display_char_width(c);
+                if c.is_whitespace() && scan_width >= cap_width / 2 {
+                    break_at = Some(rel_idx + 1);
+                }
+            }
+            if let Some(split_chars) = break_at {
+                let head: String = cur_text.chars().take(split_chars).collect();
+                let tail: String = cur_text.chars().skip(split_chars).collect();
+                let head_end = line_start + split_chars;
+                lines.push(ComposerVisualLine {
+                    text: head,
+                    start_char: line_start,
+                    end_char: head_end,
+                });
+                line_start = head_end;
+                cur_width = display_str_width(&tail);
+                cur_text = tail;
+            } else {
+                lines.push(ComposerVisualLine {
+                    text: std::mem::take(&mut cur_text),
+                    start_char: line_start,
+                    end_char: i,
+                });
+                line_start = i;
+                cur_width = 0;
+            }
+        }
+        cur_text.push(display_ch);
+        cur_width += cw;
+        i += 1;
+    }
+
+    lines.push(ComposerVisualLine {
+        text: cur_text,
+        start_char: line_start,
+        end_char: total_chars,
+    });
+
+    let mut cursor_row = lines.len().saturating_sub(1);
+    let mut cursor_col_width = 0_usize;
+    for (row_idx, line) in lines.iter().enumerate() {
+        let is_last = row_idx + 1 == lines.len();
+        let next_start = lines.get(row_idx + 1).map(|l| l.start_char);
+        let in_this_row = if is_last {
+            clamped_cursor >= line.start_char
+        } else if next_start == Some(line.end_char) {
+            clamped_cursor >= line.start_char && clamped_cursor < line.end_char
+        } else {
+            clamped_cursor >= line.start_char && clamped_cursor <= line.end_char
+        };
+        if in_this_row {
+            cursor_row = row_idx;
+            let rel = clamped_cursor.saturating_sub(line.start_char);
+            cursor_col_width = line
+                .text
+                .chars()
+                .take(rel)
+                .map(display_char_width)
+                .sum::<usize>()
+                .min(cap_width);
+            break;
+        }
+    }
+
+    let visible_rows = lines.len().clamp(1, max_vis);
+    let max_scroll = lines.len().saturating_sub(visible_rows);
+    let scroll_top = if cursor_row < visible_rows {
+        0
+    } else {
+        cursor_row
+            .saturating_sub(visible_rows.saturating_sub(1))
+            .min(max_scroll)
+    };
+
+    ComposerLayout {
+        lines,
+        visible_rows,
+        max_rows: max_vis,
+        scroll_top,
+        cursor_row,
+        cursor_col_width,
+        total_chars,
+    }
+}
+
+pub fn format_composer_top_rule(width: usize, layout: &ComposerLayout, is_secret: bool) -> String {
+    let target = width.saturating_sub(1).max(16);
+    if is_secret || layout.lines.len() <= 1 {
+        return RULE_CHAR.repeat(target);
+    }
+    let total = layout.lines.len();
+    let first_shown = layout.scroll_top + 1;
+    let last_shown = (layout.scroll_top + layout.visible_rows).min(total);
+    let above = layout.lines_above();
+    let below = layout.lines_below();
+    let meta = if above > 0 || below > 0 {
+        let mut parts = Vec::new();
+        if above > 0 {
+            parts.push(format!("▲ {above} above"));
+        }
+        parts.push(format!(
+            "lines {first_shown}-{last_shown} of {total} ({} chars)",
+            layout.total_chars
+        ));
+        if below > 0 {
+            parts.push(format!("▼ {below} below"));
+        }
+        parts.push("↑/↓ · PgUp/PgDn".to_owned());
+        format!(" {} ", parts.join(" · "))
+    } else {
+        format!(
+            " {total} lines · {} chars · ↑/↓ lines · Shift+Enter newline · Enter send ",
+            layout.total_chars
+        )
+    };
+    let clipped_meta = truncate_display_width(&meta, target.saturating_sub(4));
+    let meta_w = display_str_width(&clipped_meta);
+    let rem = target.saturating_sub(meta_w + 2);
+    format!(
+        "{}{}{}",
+        RULE_CHAR.repeat(2),
+        clipped_meta,
+        RULE_CHAR.repeat(rem)
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn render_bottom_dock_and_popup(
     cols: usize,
@@ -31129,7 +31401,7 @@ pub fn render_bottom_dock_with_accent(
 ) -> (String, usize) {
     let w = cols.max(24);
     let h = rows.max(8);
-    let dock_top = h.saturating_sub(3);
+    let base_dock_top = h.saturating_sub(3);
     let rule = RULE_CHAR.repeat(w.saturating_sub(1));
     let mut out = String::new();
     out.push_str("\x1b[?2026h\x1b[?25l");
@@ -31141,13 +31413,35 @@ pub fn render_bottom_dock_with_accent(
         popup_items
     };
     let cur_popup_rows = if shown.is_empty() { 0 } else { shown.len() + 2 };
-    if prev_popup_rows > cur_popup_rows {
-        let clear_start = dock_top.saturating_sub(prev_popup_rows);
-        let clear_end = dock_top.saturating_sub(cur_popup_rows);
+
+    let is_secret = prompt_plain.starts_with("Secret");
+    let prompt_len = display_str_width(prompt_plain);
+    let max_input = w.saturating_sub(prompt_len + 2).max(8);
+    let max_composer_rows = if is_secret {
+        1
+    } else {
+        composer_max_visible_lines(h).min(h.saturating_sub(cur_popup_rows + 5).max(1))
+    };
+    let layout = if is_secret {
+        let masked = "*".repeat(input_text.chars().count());
+        compute_composer_layout(&masked, cursor_idx, max_input, 1)
+    } else {
+        compute_composer_layout(input_text, cursor_idx, max_input, max_composer_rows)
+    };
+    let extra_composer_rows = layout.visible_rows.saturating_sub(1);
+    let dock_top = base_dock_top.saturating_sub(extra_composer_rows);
+    let total_above = cur_popup_rows + extra_composer_rows;
+
+    if prev_popup_rows > total_above {
+        let clear_start = base_dock_top.saturating_sub(prev_popup_rows);
+        let clear_end = base_dock_top.saturating_sub(total_above);
         for r in clear_start..clear_end {
             out.push_str(&format!("\x1b[{r};1H\x1b[2K"));
         }
     }
+
+    let scroll_bottom = dock_top.saturating_sub(cur_popup_rows + 1).max(1);
+    out.push_str(&format!("\x1b[1;{scroll_bottom}r"));
 
     if !shown.is_empty() {
         let box_w = w.saturating_sub(2).clamp(32, 96);
@@ -31202,34 +31496,9 @@ pub fn render_bottom_dock_with_accent(
         ));
     }
 
-    let prompt_len = display_str_width(prompt_plain);
-    let max_input = w.saturating_sub(prompt_len + 2).max(8);
-    let safe_input = sanitize_single_line_for_dock(input_text);
-    let chars: Vec<char> = safe_input.chars().collect();
-    let clamped_cur = cursor_idx.min(chars.len());
-    let scroll_off = clamped_cur.saturating_sub(max_input.saturating_sub(1));
-    let vis_raw: String = chars.iter().skip(scroll_off).collect();
-    let visible_input = truncate_display_width(&vis_raw, max_input);
-    let before_cur: String = chars
-        .iter()
-        .skip(scroll_off)
-        .take(clamped_cur.saturating_sub(scroll_off))
-        .collect();
-    let cursor_col = (prompt_len + display_str_width(&before_cur) + 1).min(w.saturating_sub(1));
-    let rendered_input = if visible_input.is_empty() && !prompt_plain.starts_with("Secret") {
-        let ph: String = "Ask anything · @file · / cmds · # remember · Shift+Tab mode"
-            .chars()
-            .take(max_input)
-            .collect();
-        if color {
-            format!("\x1b[90m{ph}\x1b[0m")
-        } else {
-            ph
-        }
-    } else {
-        visible_input
-    };
-
+    let top_rule = format_composer_top_rule(w, &layout, is_secret);
+    let cont_gutter = format!("{}│ ", " ".repeat(prompt_len.saturating_sub(2)));
+    let scrolled_gutter = format!("{}▲ │ ", " ".repeat(prompt_len.saturating_sub(4)));
     let status_clipped = truncate_display_width(status_line, w.saturating_sub(2));
     let status_color = match accent {
         "red" => "red",
@@ -31237,30 +31506,54 @@ pub fn render_bottom_dock_with_accent(
         "green" => "green",
         _ => "white",
     };
+
     out.push_str(&format!(
         "\x1b[{dock_top};1H\x1b[2K{}",
+        ansi_paint(&top_rule, accent, color)
+    ));
+    let vis_end = (layout.scroll_top + layout.visible_rows).min(layout.lines.len());
+    for (vis_idx, line_idx) in (layout.scroll_top..vis_end).enumerate() {
+        let row_num = dock_top + 1 + vis_idx;
+        let line_text = &layout.lines[line_idx].text;
+        let gutter = if line_idx == 0 {
+            ansi_paint(prompt_plain, accent, color)
+        } else if vis_idx == 0 && layout.scroll_top > 0 {
+            ansi_paint(&scrolled_gutter, "warn", color)
+        } else {
+            ansi_paint(&cont_gutter, "muted", color)
+        };
+        let rendered_input = if line_idx == 0 && input_text.is_empty() && !is_secret {
+            let ph = truncate_display_width(
+                "Ask anything · @file · / cmds · Shift+Enter newline · Shift+Tab mode",
+                max_input,
+            );
+            if color {
+                format!("\x1b[90m{ph}\x1b[0m")
+            } else {
+                ph
+            }
+        } else {
+            line_text.clone()
+        };
+        out.push_str(&format!("\x1b[{row_num};1H\x1b[2K{gutter}{rendered_input}"));
+    }
+
+    let cursor_vis_row = layout.cursor_row.saturating_sub(layout.scroll_top);
+    let cursor_row_abs = dock_top + 1 + cursor_vis_row;
+    let cursor_col = (prompt_len + layout.cursor_col_width + 1).min(w.saturating_sub(1));
+    out.push_str(&format!(
+        "\x1b[{};1H\x1b[2K{}",
+        h.saturating_sub(1),
         ansi_paint(&rule, accent, color)
     ));
     out.push_str(&format!(
-        "\x1b[{};1H\x1b[2K{}{rendered_input}",
-        dock_top + 1,
-        ansi_paint(prompt_plain, accent, color)
-    ));
-    out.push_str(&format!(
-        "\x1b[{};1H\x1b[2K{}",
-        dock_top + 2,
-        ansi_paint(&rule, accent, color)
-    ));
-    out.push_str(&format!(
-        "\x1b[{};1H\x1b[2K{}",
-        dock_top + 3,
+        "\x1b[{h};1H\x1b[2K{}",
         ansi_paint(&status_clipped, status_color, color)
     ));
     out.push_str(&format!(
-        "\x1b[{};{cursor_col}H\x1b[?25h\x1b[?2026l",
-        dock_top + 1
+        "\x1b[{cursor_row_abs};{cursor_col}H\x1b[?25h\x1b[?2026l"
     ));
-    (out, cur_popup_rows)
+    (out, total_above)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31513,6 +31806,16 @@ impl LineEditor {
 
     pub fn cursor(&self) -> usize {
         self.cursor
+    }
+
+    pub fn set_cursor(&mut self, pos: usize) -> bool {
+        let clamped = pos.min(self.chars.len());
+        if clamped != self.cursor {
+            self.cursor = clamped;
+            true
+        } else {
+            false
+        }
     }
 
     pub fn move_left(&mut self) -> bool {
@@ -32165,8 +32468,9 @@ impl RawTerminalGuard {
 impl Drop for RawTerminalGuard {
     fn drop(&mut self) {
         use std::process::Stdio;
+        let teardown = format_clean_exit_teardown();
         let _ = std::io::stdout()
-            .write_all(b"\x1b[?2004l")
+            .write_all(teardown.as_bytes())
             .and_then(|()| std::io::stdout().flush());
         let _ = StdCommand::new("stty")
             .arg(&self.saved_stty)
@@ -33260,6 +33564,7 @@ pub async fn start_repl(
     environment: &Value,
     debug_enabled: bool,
 ) -> Result<u8, Error> {
+    use std::io::IsTerminal;
     enable_windows_vt_mode();
     let mut session = ShellSession::new(cwd, installation, environment, debug_enabled)?;
     let color = std::env::var_os("NO_COLOR").is_none();
@@ -33267,7 +33572,26 @@ pub async fn start_repl(
     session.color = color;
     let facts = collect_banner_facts(cwd, installation, environment, &session.config);
     let banner = format_banner(&facts, color);
+    let use_alt_screen = std::io::stdout().is_terminal()
+        && config::environment_value(environment, "ROSTER_ALT_SCREEN")
+            .ok()
+            .flatten()
+            .and_then(|t| t.to_utf8().ok())
+            .as_deref()
+            != Some("0");
     let mut stdout = std::io::stdout();
+    let repo_title = cwd
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("workspace");
+    if use_alt_screen {
+        let enter_seq = format_fullscreen_enter_seq(&format!("github-agent-roster · {repo_title}"));
+        stdout
+            .write_all(enter_seq.as_bytes())
+            .and_then(|()| stdout.flush())
+            .map_err(|e| Error::new("Error", e.to_string()))?;
+    }
     stdout
         .write_all(banner.as_bytes())
         .and_then(|()| stdout.flush())
@@ -33278,9 +33602,12 @@ pub async fn start_repl(
     #[cfg(not(unix))]
     let win_stdin = WindowsPersistentStdin::spawn();
     #[cfg(not(unix))]
-    let mut output_cursor_row: usize = 8;
+    let mut output_cursor_row: usize = banner.lines().count().saturating_add(1).max(2);
     #[cfg(not(unix))]
-    let mut transcript_lines: Vec<String> = Vec::new();
+    let mut transcript_lines: Vec<String> = banner
+        .lines()
+        .map(|l| strip_vt_only(l).trim_end().to_owned())
+        .collect();
     #[cfg(not(unix))]
     let mut stashed_draft: Option<(String, usize)> = None;
     #[cfg(not(unix))]
@@ -34059,6 +34386,66 @@ pub async fn start_repl(
                                 .and_then(|()| stdout.flush());
                             continue;
                         }
+                        if !handled_popup_key
+                            && cur_popup.is_empty()
+                            && session.pending_secret.is_none()
+                            && !editor.text().is_empty()
+                            && matches!(
+                                chunk.as_slice(),
+                                b"\x1b[A" | b"\x1b[B" | b"\x1b[5~" | b"\x1b[6~"
+                            )
+                        {
+                            let p_len = display_str_width(prompt_plain);
+                            let max_in = cols.max(24).saturating_sub(p_len + 2).max(8);
+                            let max_rows_cap = composer_max_visible_lines(rows.max(8));
+                            let cur_txt = editor.text();
+                            let layout = compute_composer_layout(
+                                &cur_txt,
+                                editor.cursor(),
+                                max_in,
+                                max_rows_cap,
+                            );
+                            let target_row_opt = match chunk.as_slice() {
+                                b"\x1b[A" if layout.cursor_row > 0 => Some(layout.cursor_row - 1),
+                                b"\x1b[B" if layout.cursor_row + 1 < layout.lines.len() => {
+                                    Some(layout.cursor_row + 1)
+                                }
+                                b"\x1b[5~" if layout.cursor_row > 0 => {
+                                    Some(layout.cursor_row.saturating_sub(layout.visible_rows))
+                                }
+                                b"\x1b[6~" if layout.cursor_row + 1 < layout.lines.len() => Some(
+                                    (layout.cursor_row + layout.visible_rows)
+                                        .min(layout.lines.len().saturating_sub(1)),
+                                ),
+                                _ => None,
+                            };
+                            if let Some(target_row) = target_row_opt {
+                                let next_cur = layout.char_index_for_row_and_col(
+                                    target_row,
+                                    layout.cursor_col_width,
+                                );
+                                let _ = editor.set_cursor(next_cur);
+                                let st = build_status(&session, fleet_popup_items.len());
+                                let (seq, pr) = render_bottom_dock_with_accent(
+                                    cols,
+                                    rows,
+                                    &st,
+                                    prompt_plain,
+                                    &editor.text(),
+                                    editor.cursor(),
+                                    &[],
+                                    0,
+                                    prev_popup_rows,
+                                    color,
+                                    dock_accent,
+                                );
+                                prev_popup_rows = pr;
+                                let _ = stdout
+                                    .write_all(seq.as_bytes())
+                                    .and_then(|()| stdout.flush());
+                                continue;
+                            }
+                        }
                         match editor.feed_bytes(&mut pending_bytes, &chunk) {
                             EditorStep::Continue { .. } => {
                                 popup_dismissed = false;
@@ -34168,21 +34555,49 @@ pub async fn start_repl(
                                 let dock_top = rows.saturating_sub(3);
                                 let scroll_bottom = rows.saturating_sub(4).max(1);
                                 let clear_top = dock_top.saturating_sub(prev_popup_rows);
-                                let mut clear_seq = String::from("\x1b[?25l");
-                                for r in clear_top..dock_top {
+                                let mut clear_seq = String::from("\x1b[?2026h\x1b[?25l");
+                                for r in clear_top..=rows {
                                     clear_seq.push_str(&format!("\x1b[{r};1H\x1b[2K"));
                                 }
                                 let echo_row = output_cursor_row.clamp(1, scroll_bottom);
-                                let echo_line = if session.pending_secret.is_some() {
-                                    "Secret: ********".to_owned()
+                                let echo_lines: Vec<String> = if session.pending_secret.is_some() {
+                                    vec!["Secret: ********".to_owned()]
                                 } else {
-                                    format!("{}{line}", ansi_paint(prompt_plain, "label", color))
+                                    let p_w = display_str_width(prompt_plain);
+                                    let cont_prefix = ansi_paint(
+                                        &format!("{}│ ", " ".repeat(p_w.saturating_sub(2))),
+                                        "muted",
+                                        color,
+                                    );
+                                    let head_prefix = ansi_paint(prompt_plain, "label", color);
+                                    let mut parts: Vec<String> = line
+                                        .replace("\r\n", "\n")
+                                        .split('\n')
+                                        .enumerate()
+                                        .map(|(idx, seg)| {
+                                            if idx == 0 {
+                                                format!("{head_prefix}{seg}")
+                                            } else {
+                                                format!("{cont_prefix}{seg}")
+                                            }
+                                        })
+                                        .collect();
+                                    if parts.is_empty() {
+                                        parts.push(head_prefix);
+                                    }
+                                    parts
                                 };
-                                let plain_echo = strip_vt_only(&echo_line);
-                                let wrapped_rows = count_wrapped_terminal_rows(&plain_echo, cols);
+                                let wrapped_rows: usize = echo_lines
+                                    .iter()
+                                    .map(|l| count_wrapped_terminal_rows(&strip_vt_only(l), cols))
+                                    .sum();
                                 clear_seq.push_str(&format!(
-                                    "\x1b[1;{scroll_bottom}r\x1b[{echo_row};1H\x1b[2K{echo_line}\r\n"
+                                    "\x1b[1;{scroll_bottom}r\x1b[{echo_row};1H"
                                 ));
+                                for l in &echo_lines {
+                                    clear_seq.push_str(&format!("\x1b[2K{l}\r\n"));
+                                }
+                                clear_seq.push_str("\x1b[?2026l");
                                 {
                                     let _guard = stdout_draw_lock().lock();
                                     let _ = stdout
@@ -34196,7 +34611,16 @@ pub async fn start_repl(
                                             Err(p) => p.into_inner().iter().cloned().collect(),
                                         };
                                     if session.pending_secret.is_none() {
-                                        transcript_lines.push(format!("roster> {line}"));
+                                        for (idx, seg) in
+                                            line.replace("\r\n", "\n").split('\n').enumerate()
+                                        {
+                                            let entry = if idx == 0 {
+                                                format!("roster> {seg}")
+                                            } else {
+                                                format!("      │ {seg}")
+                                            };
+                                            transcript_lines.push(entry);
+                                        }
                                         if transcript_lines.len() > 240 {
                                             let drain = transcript_lines.len() - 240;
                                             transcript_lines.drain(0..drain);
@@ -37307,7 +37731,7 @@ mod tests {
             matches!(bc, ShellAction::Continue(ref s) if s.contains("Broadcast steering directive"))
         );
 
-        let (ml_dock, _) = render_bottom_dock_with_accent(
+        let (ml_dock, ml_above) = render_bottom_dock_with_accent(
             100,
             24,
             "● READY │ repo",
@@ -37320,7 +37744,11 @@ mod tests {
             false,
             "label",
         );
-        assert!(ml_dock.contains("line one↵line two↵line three"));
+        assert_eq!(ml_above, 2);
+        assert!(ml_dock.contains("line one"));
+        assert!(ml_dock.contains("line two"));
+        assert!(ml_dock.contains("line three"));
+        assert!(ml_dock.contains("3 lines"));
         assert!(!ml_dock.contains('\n'));
         let tray_ml = format_live_tray_lines(
             &["first line\nsecond line".to_owned()],
@@ -38147,11 +38575,79 @@ mod tests {
         assert_eq!(reloaded.granted_dirs.len(), 1);
         assert_eq!(reloaded.granted_dirs[0].scope, "persistent");
 
+        let enter_seq = format_fullscreen_enter_seq("github-agent-roster · demo");
+        assert!(enter_seq.contains("\x1b[?1049h") && enter_seq.contains("\x1b[2J\x1b[H"));
+        assert!(
+            enter_seq.contains("\x1b[?2004h") && enter_seq.contains("\x1b]0;github-agent-roster")
+        );
+
         let td = format_clean_exit_teardown();
         assert!(
-            td.contains("\x1b[r") && td.contains("\x1b[2J\x1b[H") && td.contains("\x1b[?2004l")
+            td.contains("\x1b[r")
+                && td.contains("\x1b[2J\x1b[H")
+                && td.contains("\x1b[?1049l")
+                && td.contains("\x1b[?2004l")
         );
         assert!(td.contains("\x1b[?25h") && td.contains("\x1b]9;4;0;0\x07"));
+
+        assert_eq!(composer_max_visible_lines(10), 2);
+        assert_eq!(composer_max_visible_lines(16), 3);
+        assert_eq!(composer_max_visible_lines(24), 5);
+        assert_eq!(composer_max_visible_lines(30), 7);
+        assert_eq!(composer_max_visible_lines(48), 12);
+
+        let long_ask = (1..=15)
+            .map(|n| format!("Requirement {n}: preserve strict module seams and zero comments"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let max_lines_24 = composer_max_visible_lines(24);
+        let lay_end =
+            compute_composer_layout(&long_ask, long_ask.chars().count(), 80, max_lines_24);
+        assert_eq!(lay_end.lines.len(), 15);
+        assert_eq!(lay_end.visible_rows, 5);
+        assert_eq!(lay_end.lines_above(), 10);
+        assert_eq!(lay_end.lines_below(), 0);
+        assert_eq!(lay_end.cursor_row, 14);
+
+        let up_idx = lay_end.char_index_for_row_and_col(13, 10);
+        let lay_mid = compute_composer_layout(&long_ask, up_idx, 80, max_lines_24);
+        assert_eq!(lay_mid.cursor_row, 13);
+
+        let (overflow_dock, overflow_above) = render_bottom_dock_with_accent(
+            100,
+            24,
+            "● READY │ Barberlytics",
+            "roster> ",
+            &long_ask,
+            long_ask.chars().count(),
+            &[],
+            0,
+            0,
+            false,
+            "label",
+        );
+        assert_eq!(overflow_above, 4);
+        assert!(overflow_dock.contains("▲ 10 above"));
+        assert!(overflow_dock.contains("lines 11-15 of 15"));
+        assert!(overflow_dock.contains("Requirement 15:"));
+        assert!(!overflow_dock.contains('\n'));
+
+        let (shrunk_dock, shrunk_above) = render_bottom_dock_with_accent(
+            100,
+            24,
+            "● READY │ Barberlytics",
+            "roster> ",
+            "",
+            0,
+            &[],
+            0,
+            overflow_above,
+            false,
+            "label",
+        );
+        assert_eq!(shrunk_above, 0);
+        assert!(shrunk_dock.contains("\x1b[17;1H\x1b[2K"));
+        assert!(shrunk_dock.contains("\x1b[20;1H\x1b[2K"));
 
         let dev_root = root.join("dev-drive");
         fs::create_dir_all(dev_root.join(".cargo").join("bin"))
