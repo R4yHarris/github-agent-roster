@@ -24,7 +24,7 @@ pub const HELP: &str = "Usage:
   roster --help
   roster init
   roster onboard [--discover]
-  roster update [--check]
+  roster update [--check|--force]
   roster ask \"TEXT\"
   roster ask --pending|--cancel|--resume [\"TEXT\"]
   roster question [--files PATH,PATH --] TEXT
@@ -123,7 +123,7 @@ pub enum Command {
     SubcommandHelp(String),
     Version,
     Init,
-    Update { check_only: bool },
+    Update { check_only: bool, force: bool },
     Ask(AskCommand),
     ResumeGreen(u64),
     Question(Vec<String>),
@@ -412,7 +412,7 @@ pub fn subcommand_help(name: &str) -> Option<&'static str> {
             "Usage:\n  roster onboard [--discover]\n\nConfigures a local model endpoint and repository permissions interactively.\n",
         ),
         "update" => Some(
-            "Usage:\n  roster update [--check]\n\nChecks for or applies a native roster binary update.\n",
+            "Usage:\n  roster update [--check|--force]\n\nChecks for or applies a native roster binary update.\n",
         ),
         "resume" => Some(
             "Usage:\n  roster resume N --green --yes\n\nAuthorizes product restore for an existing green issue worktree without running seats.\n",
@@ -536,9 +536,19 @@ pub fn parse(args: &[String]) -> Result<Command, Error> {
         }
         [command, flags @ ..] if command == "run" => Ok(Command::Run(parse_run(flags)?)),
         [command, rest @ ..] if command == "update" => match rest {
-            [] => Ok(Command::Update { check_only: false }),
-            [flag] if flag == "--check" => Ok(Command::Update { check_only: true }),
-            _ => Err(Error::type_error("Use roster update [--check].")),
+            [] => Ok(Command::Update {
+                check_only: false,
+                force: false,
+            }),
+            [flag] if flag == "--check" => Ok(Command::Update {
+                check_only: true,
+                force: false,
+            }),
+            [flag] if flag == "--force" => Ok(Command::Update {
+                check_only: false,
+                force: true,
+            }),
+            _ => Err(Error::type_error("Use roster update [--check|--force].")),
         },
         [command, operation, file] if command == "recipe" && operation == "validate" => {
             Ok(Command::Recipe(PathBuf::from(file)))

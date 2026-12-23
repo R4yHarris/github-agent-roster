@@ -1161,7 +1161,7 @@ pub fn commands() -> &'static [CommandPage] {
         CommandPage {
             name: "update",
             group: "Settings",
-            usage: "/update [--check]",
+            usage: "/update [--check|--force]",
             description: "Check for or install the latest Roster release from origin/main into ~/.roster.",
             example: "/update --check",
             flags: &["--check"],
@@ -7731,11 +7731,15 @@ impl ShellSession {
                 Ok(ShellAction::Continue(self.redact_text(&out)?))
             }
             "update" => {
-                if !raw_args.is_empty() && raw_args != "--check" {
-                    return Err(Error::type_error("Use /update [--check]."));
+                if !raw_args.is_empty() && raw_args != "--check" && raw_args != "--force" {
+                    return Err(Error::type_error("Use /update [--check|--force]."));
                 }
-                let out =
-                    run_self_update(&self.installation, &self.environment, raw_args == "--check")?;
+                let out = run_self_update_with_options(
+                    &self.installation,
+                    &self.environment,
+                    raw_args == "--check",
+                    raw_args == "--force",
+                )?;
                 Ok(ShellAction::Continue(self.redact_text(&out)?))
             }
             "redraw" => {
@@ -28219,10 +28223,72 @@ pub fn parse_natural_language_translation_json(
     }
 }
 
+pub fn infer_cargo_and_rustup_homes(
+    cargo_exe: &Path,
+) -> (Option<PathBuf>, Option<PathBuf>, Option<String>) {
+    let Some(cargo_dir) = cargo_exe.parent().and_then(Path::parent) else {
+        return (None, None, None);
+    };
+    let Some(tc_root) = cargo_dir.parent() else {
+        return (None, None, None);
+    };
+    if tc_root.join(".cargo").is_dir() && tc_root.join(".rustup").is_dir() {
+        return (
+            Some(tc_root.join(".cargo")),
+            Some(tc_root.join(".rustup")),
+            None,
+        );
+    }
+    if tc_root.join("cargo").is_dir() && tc_root.join("rustup").is_dir() {
+        let dlltool = tc_root
+            .join("llvm-dlltool-20261006")
+            .join("llvm-dlltool.exe");
+        let extra_rf = if dlltool.is_file() {
+            Some(format!("-C dlltool={}", dlltool.display()))
+        } else {
+            None
+        };
+        return (
+            Some(tc_root.join("cargo")),
+            Some(tc_root.join("rustup")),
+            extra_rf,
+        );
+    }
+    (None, None, None)
+}
+
+pub fn detect_installed_rustup_toolchain(rustup_home: &Path) -> Option<String> {
+    let toolchains_dir = rustup_home.join("toolchains");
+    let entries = fs::read_dir(&toolchains_dir).ok()?;
+    let mut names: Vec<String> = entries
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|name| !name.is_empty() && !name.starts_with('.'))
+        .collect();
+    names.sort();
+    if let Some(stable) = names.iter().rev().find(|n| n.starts_with("stable-")) {
+        return Some(stable.clone());
+    }
+    if let Some(stable_exact) = names.iter().find(|n| n.as_str() == "stable") {
+        return Some(stable_exact.clone());
+    }
+    names.pop()
+}
+
 pub fn run_self_update(
     installation: &Path,
     environment: &Value,
     check_only: bool,
+) -> Result<String, Error> {
+    run_self_update_with_options(installation, environment, check_only, false)
+}
+
+pub fn run_self_update_with_options(
+    installation: &Path,
+    environment: &Value,
+    check_only: bool,
+    force: bool,
 ) -> Result<String, Error> {
     let install_dir =
         if installation.join("Cargo.toml").is_file() && installation.join(".git").exists() {
@@ -28323,6 +28389,41 @@ pub fn run_self_update(
         ));
     }
 
+    let home = config::environment_value(
+        environment,
+        if cfg!(windows) { "USERPROFILE" } else { "HOME" },
+    )
+    .ok()
+    .flatten()
+    .and_then(|t| t.to_utf8().ok())
+    .map(PathBuf::from)
+    .or_else(|| {
+        std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from)
+    })
+    .unwrap_or_else(|| install_dir.clone());
+
+    let roster_home = config::machine_config_root(Some(environment))?
+        .unwrap_or_else(|| home.clone())
+        .join(".roster");
+    let targets = if cfg!(windows) {
+        vec![
+            roster_home.join("bin").join("roster.exe"),
+            home.join(".dotnet").join("tools").join("roster.exe"),
+        ]
+    } else {
+        vec![
+            home.join(".local").join("bin").join("roster"),
+            roster_home.join("bin").join("roster"),
+        ]
+    };
+
+    if before_full == remote_full && !force && targets[0].is_file() {
+        return Ok(format!(
+            "Roster is already up to date at {before_short} (branch `{target_branch}`, {}). Use `roster update --force` to rebuild.\n",
+            targets[0].display()
+        ));
+    }
+
     if before_full != remote_full
         && run_git(&install_dir, &["merge", "--ff-only", &remote_full]).is_err()
     {
@@ -28344,19 +28445,6 @@ pub fn run_self_update(
         let _ = run_git(&sub_dir, &["reset", "--hard", "HEAD"]);
     }
 
-    let home = config::environment_value(
-        environment,
-        if cfg!(windows) { "USERPROFILE" } else { "HOME" },
-    )
-    .ok()
-    .flatten()
-    .and_then(|t| t.to_utf8().ok())
-    .map(PathBuf::from)
-    .or_else(|| {
-        std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from)
-    })
-    .unwrap_or_else(|| install_dir.clone());
-
     let mut cargo_bin = config::environment_value(environment, "ROSTER_CARGO")
         .ok()
         .flatten()
@@ -28371,6 +28459,18 @@ pub fn run_self_update(
     if cargo_bin.is_none() {
         cargo_bin = find_cargo_executable().map(PathBuf::from);
     }
+    if cargo_bin.is_none() && cfg!(windows) {
+        for drive in ["D:\\", "E:\\", "F:\\"] {
+            let candidate = Path::new(drive)
+                .join(".cargo")
+                .join("bin")
+                .join("cargo.exe");
+            if candidate.is_file() {
+                cargo_bin = Some(candidate);
+                break;
+            }
+        }
+    }
     if cargo_bin.is_none() {
         let user_cargo =
             home.join(".cargo")
@@ -28380,70 +28480,106 @@ pub fn run_self_update(
             cargo_bin = Some(user_cargo);
         }
     }
-    let mut extra_cargo_home = None;
-    let mut extra_rustup_home = None;
-    let mut extra_rustflags = None;
-    if cargo_bin.is_none() && cfg!(windows) {
-        let session_states = home.join(".copilot").join("session-state");
-        if let Ok(rd) = fs::read_dir(&session_states) {
-            for entry in rd.flatten() {
-                let tc_root = entry.path().join("files").join("rust-toolchain");
-                let candidate = tc_root.join("cargo").join("bin").join("cargo.exe");
-                if candidate.is_file() {
-                    cargo_bin = Some(candidate);
-                    break;
-                }
-            }
-        }
-    }
     let cargo_exe = cargo_bin
         .unwrap_or_else(|| PathBuf::from(if cfg!(windows) { "cargo.exe" } else { "cargo" }));
 
-    if let Some(cargo_dir) = cargo_exe.parent().and_then(Path::parent) {
-        if let Some(tc_root) = cargo_dir.parent() {
-            if tc_root.join("cargo").is_dir() && tc_root.join("rustup").is_dir() {
-                extra_cargo_home = Some(tc_root.join("cargo"));
-                extra_rustup_home = Some(tc_root.join("rustup"));
-                let dlltool = tc_root
-                    .join("llvm-dlltool-20261006")
-                    .join("llvm-dlltool.exe");
-                if dlltool.is_file() {
-                    extra_rustflags = Some(format!("-C dlltool={}", dlltool.display()));
+    let (mut extra_cargo_home, mut extra_rustup_home, extra_rustflags) =
+        infer_cargo_and_rustup_homes(&cargo_exe);
+    if extra_rustup_home.is_none() {
+        let env_rustup_valid = config::environment_value(environment, "RUSTUP_HOME")
+            .ok()
+            .flatten()
+            .and_then(|t| t.to_utf8().ok())
+            .filter(|s| !s.trim().is_empty() && Path::new(s).is_dir())
+            .is_some();
+        if !env_rustup_valid {
+            let mut candidates = vec![home.join(".rustup")];
+            if cfg!(windows) {
+                for drive in ["D:\\", "E:\\", "F:\\"] {
+                    candidates.push(Path::new(drive).join(".rustup"));
                 }
+            }
+            if let Some(found) = candidates
+                .into_iter()
+                .find(|p| p.join("toolchains").is_dir())
+            {
+                if extra_cargo_home.is_none() {
+                    if let Some(parent) = found.parent() {
+                        if parent.join(".cargo").is_dir() {
+                            extra_cargo_home = Some(parent.join(".cargo"));
+                        }
+                    }
+                }
+                extra_rustup_home = Some(found);
             }
         }
     }
 
-    let mut build_cmd = StdCommand::new(&cargo_exe);
-    build_cmd
-        .current_dir(&install_dir)
-        .args(["build", "--release", "--locked"]);
-    if let Some(ch) = extra_cargo_home {
-        build_cmd.env("CARGO_HOME", &ch);
+    let apply_cargo_env = |cmd: &mut StdCommand, toolchain: Option<&str>| {
+        if let Some(ch) = &extra_cargo_home {
+            cmd.env("CARGO_HOME", ch);
+        }
         if let Some(bin_parent) = cargo_exe.parent() {
             let cur_path = std::env::var_os("PATH").unwrap_or_default();
             let mut paths = vec![bin_parent.to_path_buf()];
             paths.extend(std::env::split_paths(&cur_path));
             if let Ok(joined) = std::env::join_paths(paths) {
-                build_cmd.env("PATH", joined);
+                cmd.env("PATH", joined);
             }
         }
-    }
-    if let Some(rh) = extra_rustup_home {
-        build_cmd.env("RUSTUP_HOME", rh);
-    }
-    if let Some(rf) = extra_rustflags {
-        build_cmd.env("RUSTFLAGS", rf);
-    }
-    let build_out = build_cmd
+        if let Some(rh) = &extra_rustup_home {
+            cmd.env("RUSTUP_HOME", rh);
+        }
+        if let Some(rf) = &extra_rustflags {
+            cmd.env("RUSTFLAGS", rf);
+        } else if std::env::var("RUSTFLAGS")
+            .ok()
+            .is_some_and(|rf| rf.contains("session-state"))
+        {
+            cmd.env_remove("RUSTFLAGS");
+        }
+        if let Some(tc) = toolchain {
+            cmd.env("RUSTUP_TOOLCHAIN", tc);
+        }
+    };
+
+    let mut chosen_toolchain: Option<String> = None;
+    let mut probe_cmd = StdCommand::new(&cargo_exe);
+    probe_cmd.arg("--version");
+    apply_cargo_env(&mut probe_cmd, None);
+    let probe_ok = probe_cmd
         .output()
-        .map_err(|e| Error::new("Error", format!("cargo build failed: {e}")))?;
-    if !build_out.status.success() {
-        let stderr = String::from_utf8_lossy(&build_out.stderr).trim().to_owned();
-        return Err(Error::new(
-            "Error",
-            format!("cargo build --release --locked failed: {stderr}"),
-        ));
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !probe_ok {
+        let rustup_home_dir = extra_rustup_home
+            .clone()
+            .or_else(|| {
+                config::environment_value(environment, "RUSTUP_HOME")
+                    .ok()
+                    .flatten()
+                    .and_then(|t| t.to_utf8().ok())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(PathBuf::from)
+            })
+            .unwrap_or_else(|| home.join(".rustup"));
+        chosen_toolchain = detect_installed_rustup_toolchain(&rustup_home_dir);
+        if chosen_toolchain.is_none() {
+            if let Some(bin_parent) = cargo_exe.parent() {
+                let rustup_exe = bin_parent.join(if cfg!(windows) {
+                    "rustup.exe"
+                } else {
+                    "rustup"
+                });
+                if rustup_exe.is_file() {
+                    let mut init_cmd = StdCommand::new(&rustup_exe);
+                    init_cmd.args(["default", "stable"]);
+                    apply_cargo_env(&mut init_cmd, None);
+                    let _ = init_cmd.output();
+                    chosen_toolchain = detect_installed_rustup_toolchain(&rustup_home_dir);
+                }
+            }
+        }
     }
 
     let target_root = config::environment_value(environment, "CARGO_TARGET_DIR")
@@ -28454,78 +28590,117 @@ pub fn run_self_update(
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from))
         .unwrap_or_else(|| install_dir.join("target"));
-    let built_bin = target_root.join("release").join(if cfg!(windows) {
+
+    let mut build_cmd = StdCommand::new(&cargo_exe);
+    build_cmd
+        .current_dir(&install_dir)
+        .args(["build", "--release", "--locked"]);
+    apply_cargo_env(&mut build_cmd, chosen_toolchain.as_deref());
+    let build_out = build_cmd
+        .output()
+        .map_err(|e| Error::new("Error", format!("cargo build failed: {e}")))?;
+    let bin_name = if cfg!(windows) {
         "roster.exe"
     } else {
         "roster"
-    });
-    if !built_bin.is_file() {
+    };
+    let mut built_bin = target_root.join("release").join(bin_name);
+    if !build_out.status.success() {
+        let stderr = String::from_utf8_lossy(&build_out.stderr).trim().to_owned();
         return Err(Error::new(
             "Error",
-            format!(
-                "Expected release binary at {} was not produced",
-                built_bin.display()
-            ),
+            format!("cargo build --release --locked failed: {stderr}"),
         ));
     }
 
-    let roster_home = config::machine_config_root(Some(environment))?
-        .unwrap_or_else(|| home.clone())
-        .join(".roster");
-    let targets = if cfg!(windows) {
-        vec![
-            roster_home.join("bin").join("roster.exe"),
-            home.join(".dotnet").join("tools").join("roster.exe"),
-        ]
-    } else {
-        vec![
-            home.join(".local").join("bin").join("roster"),
-            roster_home.join("bin").join("roster"),
-        ]
-    };
-
-    for dest in &targets {
-        if let Some(parent) = dest.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        if cfg!(windows) {
+    let install_binary = |src: &Path| -> Result<(), Error> {
+        for dest in &targets {
             if let Some(parent) = dest.parent() {
-                if let Ok(rd) = fs::read_dir(parent) {
-                    for entry in rd.flatten() {
-                        let p = entry.path();
-                        if p.extension().and_then(|e| e.to_str()) == Some("old") {
-                            let _ = fs::remove_file(&p);
+                let _ = fs::create_dir_all(parent);
+            }
+            if cfg!(windows) {
+                if let Some(parent) = dest.parent() {
+                    if let Ok(rd) = fs::read_dir(parent) {
+                        for entry in rd.flatten() {
+                            let p = entry.path();
+                            if p.extension().and_then(|e| e.to_str()) == Some("old") {
+                                let _ = fs::remove_file(&p);
+                            }
                         }
                     }
                 }
-            }
-            let old_dest = PathBuf::from(format!("{}.{}.old", dest.display(), std::process::id()));
-            if fs::copy(&built_bin, dest).is_err() {
-                let _ = fs::rename(dest, &old_dest);
-                fs::copy(&built_bin, dest)
+                let old_dest =
+                    PathBuf::from(format!("{}.{}.old", dest.display(), std::process::id()));
+                if fs::copy(src, dest).is_err() {
+                    let _ = fs::rename(dest, &old_dest);
+                    fs::copy(src, dest)
+                        .map_err(|e| Error::new("Error", format!("{}: {e}", dest.display())))?;
+                }
+            } else {
+                let _ = fs::remove_file(dest);
+                fs::copy(src, dest)
                     .map_err(|e| Error::new("Error", format!("{}: {e}", dest.display())))?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(dest, fs::Permissions::from_mode(0o755));
+                }
             }
+        }
+        Ok(())
+    };
+
+    let release_install_ok = built_bin.is_file() && install_binary(&built_bin).is_ok();
+    if !release_install_ok {
+        if cfg!(windows) {
+            let mut dev_cmd = StdCommand::new(&cargo_exe);
+            dev_cmd
+                .current_dir(&install_dir)
+                .args(["build", "--locked"]);
+            apply_cargo_env(&mut dev_cmd, chosen_toolchain.as_deref());
+            let dev_out = dev_cmd
+                .output()
+                .map_err(|e| Error::new("Error", format!("cargo build fallback failed: {e}")))?;
+            if !dev_out.status.success() {
+                let stderr = String::from_utf8_lossy(&dev_out.stderr).trim().to_owned();
+                return Err(Error::new(
+                    "Error",
+                    format!("cargo build --locked fallback failed: {stderr}"),
+                ));
+            }
+            built_bin = target_root.join("debug").join(bin_name);
+            if !built_bin.is_file() {
+                return Err(Error::new(
+                    "Error",
+                    format!(
+                        "Expected binary at {} was not produced",
+                        built_bin.display()
+                    ),
+                ));
+            }
+            install_binary(&built_bin)?;
+        } else if !built_bin.is_file() {
+            return Err(Error::new(
+                "Error",
+                format!(
+                    "Expected release binary at {} was not produced",
+                    built_bin.display()
+                ),
+            ));
         } else {
-            let _ = fs::remove_file(dest);
-            fs::copy(&built_bin, dest)
-                .map_err(|e| Error::new("Error", format!("{}: {e}", dest.display())))?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(dest, fs::Permissions::from_mode(0o755));
-            }
+            install_binary(&built_bin)?;
         }
     }
 
     let primary = &targets[0];
     if before_full == remote_full {
         Ok(format!(
-            "Roster is up to date at {remote_short}; verified and refreshed binary at {}.\n",
+            "Roster is up to date at {remote_short} (branch `{target_branch}`); rebuilt and installed {}.\n",
             primary.display()
         ))
     } else {
         Ok(format!(
-            "Updated Roster {before_short} -> {remote_short} and installed {}.\n",
+            "Updated Roster {before_short} -> {remote_short} (branch `{target_branch}`) and installed {}.\n",
             primary.display()
         ))
     }
@@ -37977,6 +38152,25 @@ mod tests {
             td.contains("\x1b[r") && td.contains("\x1b[2J\x1b[H") && td.contains("\x1b[?2004l")
         );
         assert!(td.contains("\x1b[?25h") && td.contains("\x1b]9;4;0;0\x07"));
+
+        let dev_root = root.join("dev-drive");
+        fs::create_dir_all(dev_root.join(".cargo").join("bin"))
+            .map_err(|e| Error::new("Error", e.to_string()))?;
+        fs::create_dir_all(
+            dev_root
+                .join(".rustup")
+                .join("toolchains")
+                .join("stable-x86_64-pc-windows-msvc"),
+        )
+        .map_err(|e| Error::new("Error", e.to_string()))?;
+        let fake_cargo = dev_root.join(".cargo").join("bin").join("cargo.exe");
+        let (ch, rh, _) = infer_cargo_and_rustup_homes(&fake_cargo);
+        assert_eq!(ch, Some(dev_root.join(".cargo")));
+        assert_eq!(rh, Some(dev_root.join(".rustup")));
+        assert_eq!(
+            detect_installed_rustup_toolchain(&dev_root.join(".rustup")).as_deref(),
+            Some("stable-x86_64-pc-windows-msvc")
+        );
 
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&ext);

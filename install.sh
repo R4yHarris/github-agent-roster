@@ -54,6 +54,10 @@ main() {
     # shellcheck disable=SC1091
     . "$HOME/.cargo/env"
   fi
+  if ! cargo --version >/dev/null 2>&1 && command -v rustup >/dev/null 2>&1; then
+    echo "-> Configuring default stable Rust toolchain..."
+    rustup default stable </dev/null
+  fi
 
   export NVM_DIR="${NVM_DIR:-$HOME/.nvm}"
   if [ -s "$NVM_DIR/nvm.sh" ]; then
@@ -85,21 +89,22 @@ main() {
     fi
   fi
 
+  TARGET_BRANCH="${ROSTER_UPDATE_BRANCH:-main}"
   if [ -n "$SCRIPT_SOURCE_DIR" ] && [ "$SCRIPT_SOURCE_DIR" = "$INSTALL_DIR" ]; then
     echo "-> Using existing installation at $INSTALL_DIR..."
     git -c core.autocrlf=false -C "$INSTALL_DIR" submodule update --init --recursive </dev/null
   elif [ -d "$INSTALL_DIR/.git" ]; then
-    echo "-> Updating installation at $INSTALL_DIR..."
-    git -c core.autocrlf=false -C "$INSTALL_DIR" fetch --prune origin </dev/null
-    git -c core.autocrlf=false -C "$INSTALL_DIR" checkout -B main origin/main </dev/null
+    echo "-> Updating installation at $INSTALL_DIR (branch $TARGET_BRANCH)..."
+    git -c core.autocrlf=false -C "$INSTALL_DIR" fetch --prune origin "$TARGET_BRANCH" </dev/null
+    git -c core.autocrlf=false -C "$INSTALL_DIR" checkout -B "$TARGET_BRANCH" "origin/$TARGET_BRANCH" </dev/null
     git -c core.autocrlf=false -C "$INSTALL_DIR" submodule update --init --recursive </dev/null
   elif [ -n "$SCRIPT_SOURCE_DIR" ]; then
     echo "-> Cloning local source checkout $SCRIPT_SOURCE_DIR into $INSTALL_DIR..."
-    git -c core.autocrlf=false clone --branch main --recurse-submodules "$SCRIPT_SOURCE_DIR" "$INSTALL_DIR" </dev/null
+    git -c core.autocrlf=false clone --branch "$TARGET_BRANCH" --recurse-submodules "$SCRIPT_SOURCE_DIR" "$INSTALL_DIR" </dev/null
     git -C "$INSTALL_DIR" remote set-url origin "$REPO_URL" || true
   else
     echo "-> Cloning $REPO_URL into $INSTALL_DIR..."
-    git -c core.autocrlf=false clone --branch main --recurse-submodules "$REPO_URL" "$INSTALL_DIR" </dev/null
+    git -c core.autocrlf=false clone --branch "$TARGET_BRANCH" --recurse-submodules "$REPO_URL" "$INSTALL_DIR" </dev/null
   fi
   git -C "$INSTALL_DIR" config core.autocrlf false
   if [ -d "$INSTALL_DIR/vendor/github-agent-contracts" ]; then
@@ -115,10 +120,11 @@ main() {
     cp "$ROSTER_PREBUILT_BIN" "$BIN_DIR/roster"
   else
     echo "-> Building native Rust release binary (roster)..."
+    TARGET_ROOT="${CARGO_TARGET_DIR:-$INSTALL_DIR/target}"
     (cd "$INSTALL_DIR" && cargo build --release --locked </dev/null)
     rm -f "$ROSTER_BIN_DIR/roster" "$BIN_DIR/roster"
-    cp "$INSTALL_DIR/target/release/roster" "$ROSTER_BIN_DIR/roster"
-    cp "$INSTALL_DIR/target/release/roster" "$BIN_DIR/roster"
+    cp "$TARGET_ROOT/release/roster" "$ROSTER_BIN_DIR/roster"
+    cp "$TARGET_ROOT/release/roster" "$BIN_DIR/roster"
   fi
   chmod 755 "$ROSTER_BIN_DIR/roster" "$BIN_DIR/roster"
 

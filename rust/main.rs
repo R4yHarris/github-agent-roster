@@ -585,13 +585,14 @@ fn run(args: &[String]) -> Result<Output, Error> {
             )
             .map(Output::success);
         }
-        local_cli::Command::Update { check_only } => {
+        local_cli::Command::Update { check_only, force } => {
             let environment = environment()?;
             let installation = config::default_installation_root(&environment)?;
-            let out = github_agent_roster::shell::run_self_update(
+            let out = github_agent_roster::shell::run_self_update_with_options(
                 &installation,
                 &environment,
                 check_only,
+                force,
             )?;
             return Ok(Output::success(out));
         }
