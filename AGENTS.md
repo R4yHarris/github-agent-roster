@@ -63,6 +63,9 @@ and [Cargo instructions](.github/instructions/cargo.instructions.md).
 Select the `rust-implementation` and `rust-cargo` task skills explicitly,
 plus `rust-tokio` for asynchronous process/transport work. Read the
 [Tokio instructions](.github/instructions/tokio.instructions.md) for that work.
+For interactive CLI, terminal UI, ANSI/ConPTY, scrollback, or self-update work,
+read the [CLI Terminal instructions](.github/instructions/cli-terminal.instructions.md)
+and select the `cli-terminal-ux` skill.
 New Rust code has no comments except required license/copyright notices.
 Use clear types and tests, minimal dependencies and measured performance.
 Never trade cancellation, containment, truthful provenance or independent

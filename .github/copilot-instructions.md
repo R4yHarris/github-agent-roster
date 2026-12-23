@@ -9,8 +9,10 @@ Rust-only: remove the Node implementation and oracle-retention scaffolding.
 Use main/Git history as the behavioral reference, not a parallel Node runtime
 or frozen checkout. Port acceptance checks into native tests; removal is not
 proof of completeness. Read the scoped
-[Rust](instructions/rust.instructions.md) and
-[Cargo](instructions/cargo.instructions.md) instructions for Rust work.
+[Rust](instructions/rust.instructions.md),
+[Cargo](instructions/cargo.instructions.md), and
+[CLI Terminal](instructions/cli-terminal.instructions.md) instructions for Rust
+and interactive CLI/TUI work.
 
 Require the latest reviewed Git submodule at
 [`vendor/github-agent-contracts`](../vendor/github-agent-contracts). Clone with

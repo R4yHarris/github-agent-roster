@@ -2940,14 +2940,14 @@ pub fn format_osc_window_title(title: &str) -> String {
 
 pub fn format_fullscreen_enter_seq(title: &str) -> String {
     format!(
-        "\x1b[?1049h\x1b[2J\x1b[H\x1b[?2004h\x1b[0m{}",
+        "\x1b[2J\x1b[H\x1b[?2004h\x1b[0m{}",
         format_osc_window_title(title)
     )
 }
 
 pub fn format_clean_exit_teardown() -> String {
     format!(
-        "\x1b[?2026l\x1b[r\x1b[2J\x1b[H\x1b[?1049l\x1b[?2004l\x1b[?25h\x1b[0m{}",
+        "\x1b[?2026l\x1b[r\x1b[2J\x1b[H\x1b[?2004l\x1b[?25h\x1b[0m{}",
         format_osc_progress(0, None)
     )
 }
@@ -3308,7 +3308,7 @@ fn paint_pinned_thinking_dock_locked(dock: &mut ActiveDockState, footer_override
     let scroll_bottom = dock_top.saturating_sub(tray_rows + 1).max(1);
     let mut seq = String::from("\x1b[?2026h\x1b[?25l");
     if (w, h) != (dock.last_cols, dock.last_rows) {
-        seq.push_str("\x1b[r\x1b[3J\x1b[H\x1b[J");
+        seq.push_str("\x1b[r\x1b[2J\x1b[H");
         #[cfg(not(unix))]
         {
             let (body_seq, next_row) =
@@ -33572,21 +33572,28 @@ pub async fn start_repl(
     session.color = color;
     let facts = collect_banner_facts(cwd, installation, environment, &session.config);
     let banner = format_banner(&facts, color);
-    let use_alt_screen = std::io::stdout().is_terminal()
+    let is_tty = std::io::stdout().is_terminal();
+    let opt_in_alt = is_tty
         && config::environment_value(environment, "ROSTER_ALT_SCREEN")
             .ok()
             .flatten()
             .and_then(|t| t.to_utf8().ok())
             .as_deref()
-            != Some("0");
+            == Some("1");
     let mut stdout = std::io::stdout();
     let repo_title = cwd
         .file_name()
         .and_then(|n| n.to_str())
         .filter(|s| !s.is_empty())
         .unwrap_or("workspace");
-    if use_alt_screen {
-        let enter_seq = format_fullscreen_enter_seq(&format!("github-agent-roster · {repo_title}"));
+    if is_tty {
+        let mut enter_seq = String::new();
+        if opt_in_alt {
+            enter_seq.push_str("\x1b[?1049h\x1b[?1007l");
+        }
+        enter_seq.push_str(&format_fullscreen_enter_seq(&format!(
+            "github-agent-roster · {repo_title}"
+        )));
         stdout
             .write_all(enter_seq.as_bytes())
             .and_then(|()| stdout.flush())
@@ -34515,7 +34522,7 @@ pub async fn start_repl(
                                 );
                                 let b = format_banner(&refreshed, color);
                                 let _ = stdout
-                                    .write_all(format!("\x1b[3J\x1b[H\x1b[J{b}").as_bytes())
+                                    .write_all(format!("\x1b[2J\x1b[H{b}").as_bytes())
                                     .and_then(|()| stdout.flush());
                                 let st = build_status(&session, fleet_popup_items.len());
                                 let (seq, pr) = render_bottom_dock_with_accent(
@@ -34687,7 +34694,7 @@ pub async fn start_repl(
                                     );
                                     let b = format_banner(&refreshed, color);
                                     let _ = stdout
-                                        .write_all(format!("\x1b[3J\x1b[H\x1b[J{b}").as_bytes())
+                                        .write_all(format!("\x1b[2J\x1b[H{b}").as_bytes())
                                         .and_then(|()| stdout.flush());
                                 } else {
                                     let max_body_rows = rows.saturating_sub(4).max(1);
@@ -34699,7 +34706,7 @@ pub async fn start_repl(
                                     output_cursor_row = next_row;
                                     let _ = stdout
                                         .write_all(
-                                            format!("\x1b[?25l\x1b[r\x1b[3J\x1b[H\x1b[J{body_seq}")
+                                            format!("\x1b[?25l\x1b[r\x1b[2J\x1b[H{body_seq}")
                                                 .as_bytes(),
                                         )
                                         .and_then(|()| stdout.flush());
@@ -38576,7 +38583,7 @@ mod tests {
         assert_eq!(reloaded.granted_dirs[0].scope, "persistent");
 
         let enter_seq = format_fullscreen_enter_seq("github-agent-roster · demo");
-        assert!(enter_seq.contains("\x1b[?1049h") && enter_seq.contains("\x1b[2J\x1b[H"));
+        assert!(!enter_seq.contains("\x1b[?1049h") && enter_seq.contains("\x1b[2J\x1b[H"));
         assert!(
             enter_seq.contains("\x1b[?2004h") && enter_seq.contains("\x1b]0;github-agent-roster")
         );
@@ -38585,7 +38592,7 @@ mod tests {
         assert!(
             td.contains("\x1b[r")
                 && td.contains("\x1b[2J\x1b[H")
-                && td.contains("\x1b[?1049l")
+                && !td.contains("\x1b[?1049l")
                 && td.contains("\x1b[?2004l")
         );
         assert!(td.contains("\x1b[?25h") && td.contains("\x1b]9;4;0;0\x07"));
