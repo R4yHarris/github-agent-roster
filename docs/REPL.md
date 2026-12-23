@@ -14,6 +14,10 @@ Git describe, falling back to the Cargo package version. A configured `base_url`
 the active session's branch, shows `-` for missing facts and reports
 contracts warnings. Startup skips network probes (`update skipped`).
 Use `/doctor warm` or `/update --check` for an explicit check.
+On a TTY, startup clears only the visible primary screen and places Roster at
+row 1; it never erases terminal scrollback. Exit clears the Roster viewport
+and restores the shell. `ROSTER_ALT_SCREEN=1` explicitly opts into the alternate
+screen and disables terminal-generated arrow scrolling.
 
 The **transcript** scrolls above the rail. `/verbosity normal` shows phases,
 waits and verdicts; `quiet` suppresses narration and `verbose` adds tool
@@ -100,6 +104,49 @@ aliases and completion, then route the typed verb to its
 [model turns](../rust/shell/agent) and [local delivery](../rust/shell/delivery.rs)
 in their respective modules. [Onboarding](../rust/onboard.rs) and
 [updates](../rust/update.rs) also run independently of the shell.
+
+## Local workspace and OS permissions
+
+Roster can perform local filesystem and Git setup without a coding seat:
+
+```text
+/fs read notes.txt
+/fs create notes.txt "initial text"
+/fs write notes.txt "replacement"
+/fs edit notes.txt "old" "new"
+/fs delete notes.txt
+/fs mkdir work
+/fs copy source-directory destination
+/fs move source destination
+/git init [PATH]
+/git status [PATH]
+/git worktree add rust-migration [--branch feat/rust-migration]
+/sudo whoami
+```
+
+Natural asks such as `copy the repos/Barberlytics repository to D:\ and then
+git init it and facilitate a worktree and branch for the next ask` are
+recognized locally, including WSL UNC paths and exact repository casing. A
+copy may start from a directory without `.git`; a linked worktree cannot be
+copied as a standalone repository. Local Git setup never pushes or publishes.
+If a worktree needs a first commit, Roster creates an empty baseline commit
+using a command-scoped `Roster Local` identity; it never stages existing files.
+The phrase `for the next ask` does not execute that future implementation.
+
+Mutations require a one-time terminal approval. `--elevated` on `/fs` or `/git`
+requests native elevation in addition to Roster approval: Windows UAC or
+Linux/macOS `sudo`. `/sudo COMMAND [ARGS]` requests the same for an explicit
+command. Elevation never bypasses protected files, policy, workflows, vendor
+contracts, Git publishing, or broad destructive roots. Windows may show a
+separate elevated console; the parent reports the exit status. Roster does not
+store passwords, approve itself, or retry with human credentials.
+Generic `/sudo` accepts direct OS executables and arguments, not shell/script
+interpreters or disk-destructive tools; use `/fs` for guarded file actions.
+
+File copies preserve bytes and verify them; cross-device moves verify the copy
+before removing the source. Deleting directories requires `--recursive` and
+refuses repository roots and protected descendants. File edits are bounded,
+require a unique old value, and refuse hard links and symlinks.
 
 ## Directory-scoped local asks
 

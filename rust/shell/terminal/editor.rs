@@ -26,6 +26,124 @@ pub struct LineEditor {
     paste_counter: usize,
     kill_buffer: String,
     cwd: PathBuf,
+    layout: Option<(usize, usize, usize)>,
+}
+
+struct VisualLine {
+    text: String,
+    start: usize,
+    end: usize,
+}
+
+fn char_width(ch: char) -> usize {
+    if ch.is_control()
+        || matches!(ch as u32, 0x0300..=0x036f | 0x1ab0..=0x1aff | 0x1dc0..=0x1dff | 0xfe20..=0xfe2f)
+    {
+        0
+    } else if matches!(ch as u32, 0x1100..=0x115f | 0x2329..=0x232a | 0x2e80..=0xa4cf | 0xac00..=0xd7a3 | 0xf900..=0xfaff | 0xfe10..=0xfe19 | 0xfe30..=0xfe6f | 0xff00..=0xff60 | 0x1f300..=0x1faff | 0x20000..=0x3fffd)
+    {
+        2
+    } else {
+        1
+    }
+}
+
+fn visual_lines(chars: &[char], width: usize) -> Vec<VisualLine> {
+    let width = width.max(1);
+    let mut lines = Vec::new();
+    let mut start = 0;
+    let mut index = 0;
+    while index < chars.len() {
+        if chars[index] == '\n' || chars[index] == '\r' {
+            lines.push(VisualLine {
+                text: chars[start..index].iter().collect(),
+                start,
+                end: index,
+            });
+            if chars[index] == '\r' && chars.get(index + 1) == Some(&'\n') {
+                index += 1;
+            }
+            index += 1;
+            start = index;
+            continue;
+        }
+        let mut end = start;
+        let mut used = 0;
+        let mut split = None;
+        while end < chars.len() && !matches!(chars[end], '\n' | '\r') {
+            let next = char_width(chars[end]);
+            if used + next > width && end > start {
+                break;
+            }
+            used += next;
+            end += 1;
+            if chars[end - 1].is_whitespace() && used >= width / 2 {
+                split = Some(end);
+            }
+        }
+        if end == chars.len() || matches!(chars[end], '\n' | '\r') {
+            lines.push(VisualLine {
+                text: chars[start..end].iter().collect(),
+                start,
+                end,
+            });
+            if end == chars.len() {
+                return lines;
+            }
+            index = end;
+            if chars[index] == '\r' && chars.get(index + 1) == Some(&'\n') {
+                index += 1;
+            }
+            index += 1;
+            start = index;
+            continue;
+        }
+        let boundary = split.unwrap_or(end);
+        lines.push(VisualLine {
+            text: chars[start..boundary].iter().collect(),
+            start,
+            end: boundary,
+        });
+        start = boundary;
+        index = boundary;
+    }
+    if lines.is_empty() || chars.last().is_some_and(|ch| matches!(ch, '\n' | '\r')) {
+        lines.push(VisualLine {
+            text: String::new(),
+            start,
+            end: chars.len(),
+        });
+    }
+    lines
+}
+
+fn cursor_line(lines: &[VisualLine], cursor: usize) -> (usize, usize) {
+    for (index, line) in lines.iter().enumerate() {
+        if cursor < line.end
+            || index + 1 == lines.len()
+            || cursor <= line.end && lines[index + 1].start > line.end
+        {
+            return (
+                index,
+                line.text
+                    .chars()
+                    .take(cursor.saturating_sub(line.start))
+                    .map(char_width)
+                    .sum(),
+            );
+        }
+    }
+    (lines.len().saturating_sub(1), 0)
+}
+
+fn composer_cap(rows: usize) -> usize {
+    if rows < 12 {
+        2
+    } else if rows < 18 {
+        3
+    } else {
+        (rows.saturating_sub(8) / 3).clamp(3, 12)
+    }
 }
 
 impl LineEditor {
@@ -47,7 +165,17 @@ impl LineEditor {
             paste_counter: 0,
             kill_buffer: String::new(),
             cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            layout: None,
         }
+    }
+
+    pub(super) fn with_layout(mut self, cols: usize, rows: usize, prompt: &str) -> Self {
+        self.layout = Some((
+            cols.saturating_sub(1).max(1),
+            strip_vt_only(prompt).chars().map(char_width).sum(),
+            composer_cap(rows),
+        ));
+        self
     }
 
     pub fn with_cwd(mut self, cwd: &Path) -> Self {
@@ -318,6 +446,71 @@ impl LineEditor {
         true
     }
 
+    fn vertical(&mut self, offset: isize) -> bool {
+        if self.secret_mode || self.history_index.is_some() {
+            return if offset < 0 {
+                self.history_up()
+            } else {
+                self.history_down()
+            };
+        }
+        let (cols, prompt, _) = self.layout.unwrap_or((79, 8, 12));
+        let width = cols.saturating_sub(prompt + 1).max(1);
+        let lines = visual_lines(&self.chars, width);
+        let (row, column) = cursor_line(&lines, self.cursor);
+        let target = if offset < 0 {
+            row.checked_sub(offset.unsigned_abs())
+        } else {
+            row.checked_add(offset as usize)
+        };
+        let Some(target) = target.filter(|target| *target < lines.len()) else {
+            return if offset < 0 {
+                self.history_up()
+            } else {
+                self.history_down()
+            };
+        };
+        if target == row {
+            return false;
+        }
+        let line = &lines[target];
+        let mut used = 0;
+        let mut index = 0;
+        for ch in line.text.chars() {
+            let width = char_width(ch);
+            if used + width > column {
+                break;
+            }
+            used += width;
+            index += 1;
+        }
+        self.cursor = (line.start + index).min(line.end);
+        true
+    }
+
+    fn page(&mut self, down: bool) -> bool {
+        if self.history_index.is_some() {
+            return if down {
+                self.history_down()
+            } else {
+                self.history_up()
+            };
+        }
+        let (cols, prompt, cap) = self.layout.unwrap_or((79, 8, 6));
+        let width = cols.saturating_sub(prompt + 1).max(1);
+        let lines = visual_lines(&self.chars, width);
+        let (row, _) = cursor_line(&lines, self.cursor);
+        let target = if down {
+            row.saturating_add(cap).min(lines.len().saturating_sub(1))
+        } else {
+            row.saturating_sub(cap)
+        };
+        if target == row {
+            return false;
+        }
+        self.vertical(target as isize - row as isize)
+    }
+
     pub fn tab_complete(&mut self) -> bool {
         if self.secret_mode {
             return false;
@@ -522,8 +715,10 @@ impl LineEditor {
                             | b"27;5;13~" => {
                                 changed |= self.insert_char('\n');
                             }
-                            b"A" => changed |= self.history_up(),
-                            b"B" => changed |= self.history_down(),
+                            b"A" => changed |= self.vertical(-1),
+                            b"B" => changed |= self.vertical(1),
+                            b"5~" => changed |= self.page(false),
+                            b"6~" => changed |= self.page(true),
                             b"C" => changed |= self.move_right(),
                             b"D" => changed |= self.move_left(),
                             b"H" | b"1~" | b"7~" => changed |= self.move_home(),
@@ -541,8 +736,8 @@ impl LineEditor {
                         let code = pending[2];
                         pending.drain(0..3);
                         match code {
-                            b'A' => changed |= self.history_up(),
-                            b'B' => changed |= self.history_down(),
+                            b'A' => changed |= self.vertical(-1),
+                            b'B' => changed |= self.vertical(1),
                             b'C' => changed |= self.move_right(),
                             b'D' => changed |= self.move_left(),
                             b'H' => changed |= self.move_home(),
@@ -602,7 +797,17 @@ pub(in crate::shell) fn format_multiline_editor_repaint(
     prev_cursor_row: &mut usize,
     cols: usize,
 ) -> String {
-    let wrap_width = cols.saturating_sub(1).max(40);
+    if let Some((width, prompt_width, cap)) = editor.layout {
+        return format_capped_editor(
+            prompt_str,
+            editor,
+            prev_cursor_row,
+            width,
+            prompt_width,
+            cap,
+        );
+    }
+    let wrap_width = cols.saturating_sub(1).max(1);
     let prompt_len = strip_vt_only(prompt_str).chars().count();
     let mut seq = String::new();
     if *prev_cursor_row > 0 {
@@ -656,6 +861,82 @@ pub(in crate::shell) fn format_multiline_editor_repaint(
     seq
 }
 
+fn format_capped_editor(
+    prompt: &str,
+    editor: &LineEditor,
+    prev: &mut usize,
+    cols: usize,
+    prompt_width: usize,
+    cap: usize,
+) -> String {
+    let width = cols.saturating_sub(prompt_width + 1).max(1);
+    let lines = visual_lines(&editor.chars, width);
+    let (cursor_row, cursor_col) = cursor_line(&lines, editor.cursor());
+    let overflow = lines.len() > cap;
+    let content_rows = if overflow {
+        cap.saturating_sub(1).max(1)
+    } else {
+        lines.len().max(1)
+    };
+    let max_scroll = lines.len().saturating_sub(content_rows);
+    let scroll = if cursor_row < content_rows {
+        0
+    } else {
+        cursor_row.saturating_sub(content_rows - 1).min(max_scroll)
+    };
+    let above = scroll;
+    let below = lines.len().saturating_sub(scroll + content_rows);
+    let mut sequence = String::new();
+    if *prev > 0 {
+        sequence.push_str(&format!("\x1b[{}A", *prev));
+    }
+    sequence.push_str("\r\x1b[J");
+    let indicator = usize::from(overflow);
+    if overflow {
+        let meta = format!(
+            "▲ {above} above · lines {}-{} of {} · ▼ {below} below · ↑/↓ · PgUp/PgDn",
+            scroll + 1,
+            (scroll + content_rows).min(lines.len()),
+            lines.len()
+        );
+        sequence.push_str(
+            &meta
+                .chars()
+                .take(cols.saturating_sub(1))
+                .collect::<String>(),
+        );
+        sequence.push_str("\r\n");
+    }
+    let gutter = if prompt_width >= 3 {
+        format!("{}│ ", " ".repeat(prompt_width.saturating_sub(2)))
+    } else {
+        " ".repeat(prompt_width)
+    };
+    for (index, line) in lines.iter().skip(scroll).take(content_rows).enumerate() {
+        if index > 0 {
+            sequence.push_str("\r\n");
+        }
+        if scroll + index == 0 {
+            sequence.push_str(prompt);
+        } else {
+            sequence.push_str(&gutter);
+        }
+        sequence.push_str(&line.text);
+    }
+    let end = indicator + content_rows.saturating_sub(1);
+    let cursor_screen = indicator + cursor_row.saturating_sub(scroll);
+    if end > cursor_screen {
+        sequence.push_str(&format!("\x1b[{}A", end - cursor_screen));
+    }
+    sequence.push('\r');
+    let cursor_column = (prompt_width + cursor_col).min(cols.saturating_sub(1));
+    if cursor_column > 0 {
+        sequence.push_str(&format!("\x1b[{cursor_column}C"));
+    }
+    *prev = cursor_screen;
+    sequence
+}
+
 pub(super) fn repaint_editor_line(
     stdout: &mut std::io::Stdout,
     prompt_str: &str,
@@ -677,6 +958,30 @@ pub(super) fn repaint_editor_line(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn editor_caps_visible_rows_and_navigates_explicit_lines_before_history() {
+        let mut editor =
+            LineEditor::new(vec!["history".to_owned()], false).with_layout(80, 24, "roster> ");
+        let mut pending = Vec::new();
+        for index in 1..=12 {
+            let _ = editor.feed_bytes(&mut pending, format!("Requirement {index}").as_bytes());
+            if index < 12 {
+                let _ = editor.feed_bytes(&mut pending, b"\x1b[13;2u");
+            }
+        }
+        let mut previous = 0;
+        let painted = format_multiline_editor_repaint("roster> ", &editor, &mut previous, 80);
+        assert!(painted.contains("▲ 8 above"));
+        assert!(painted.contains("lines 9-12 of 12"));
+        assert!(painted.contains("Requirement 12"));
+        assert!(!painted.contains("Requirement 1\r\n"));
+        let _ = editor.feed_bytes(&mut pending, b"\x1b[A");
+        assert_eq!(editor.text().lines().last(), Some("Requirement 12"));
+        assert!(editor.cursor() < editor.text().chars().count());
+        let _ = editor.feed_bytes(&mut pending, b"\x1b[5~");
+        assert!(editor.cursor() < editor.text().find("Requirement 8").unwrap_or(0));
+    }
 
     #[test]
     fn line_editor_supports_arrow_navigation_midline_edits_history_and_tab_completion()

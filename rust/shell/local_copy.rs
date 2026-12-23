@@ -20,6 +20,7 @@ static COPY_PREFIX: LazyLock<Result<regex_lite::Regex, regex_lite::Error>> = Laz
 pub(super) struct Request {
     source: PathBuf,
     target: PathBuf,
+    require_git: bool,
 }
 
 fn local_path(cwd: &Path, raw: &str) -> Result<PathBuf, Error> {
@@ -129,12 +130,44 @@ impl Request {
         }) {
             return Err(Error::type_error("Choose a new directory outside the source and protected directories."));
         }
-        Ok(Some(Self { source, target }))
+        Ok(Some(Self {
+            source,
+            target,
+            require_git: true,
+        }))
+    }
+
+    pub(super) fn directory_paths(source: PathBuf, mut target: PathBuf) -> Result<Self, Error> {
+        if target
+            .try_exists()
+            .map_err(|e| secure::io_error("Inspect destination", &target, e))?
+            && target.is_dir()
+        {
+            target.push(source.file_name().ok_or_else(|| Error::type_error(USAGE))?);
+        }
+        if target.starts_with(&source) || target.components().any(|part| {
+            matches!(part, std::path::Component::Normal(name) if [".git", ".roster", ".github", "vendor"].iter().any(|blocked| name.eq_ignore_ascii_case(blocked)))
+        }) {
+            return Err(Error::type_error("Choose a new directory outside the source and protected directories."));
+        }
+        Ok(Self {
+            source,
+            target,
+            require_git: false,
+        })
+    }
+
+    pub(super) fn source(&self) -> &Path {
+        &self.source
+    }
+
+    pub(super) fn target(&self) -> &Path {
+        &self.target
     }
 
     pub(super) fn description(&self) -> String {
         format!(
-            "Copy local repository (including Git history and uncommitted files)\n  Read:   {}\n  Create: {}\n  No remote operations, overwrite, source removal or privilege elevation.",
+            "Copy local directory (including Git history and uncommitted files when present)\n  Read:   {}\n  Create: {}\n  No remote operations, overwrite or source removal.",
             self.source.display(),
             self.target.display()
         )
@@ -149,11 +182,20 @@ impl Request {
         secure::check_components(&self.source)?;
         secure::check_components(&self.target)?;
         let git = self.source.join(".git");
-        secure::check_components(&git)?;
-        if !git.is_dir() || !git.join("HEAD").is_file() || !git.join("objects").is_dir() {
-            return Err(Error::type_error(
-                "Select the root of a standalone Git repository, not a linked worktree.",
-            ));
+        if self.require_git
+            || git
+                .try_exists()
+                .map_err(|e| secure::io_error("Inspect Git metadata", &git, e))?
+        {
+            secure::check_components(&git)?;
+            if !git.is_dir() || !git.join("HEAD").is_file() || !git.join("objects").is_dir() {
+                return Err(Error::type_error(
+                    "Select the root of a standalone Git repository, not a linked worktree.",
+                ));
+            }
+        }
+        if !self.source.is_dir() {
+            return Err(Error::type_error("Select an existing source directory."));
         }
         let parent = self
             .target
@@ -161,6 +203,9 @@ impl Request {
             .ok_or_else(|| Error::type_error(USAGE))?;
         let identity = paths::file_information(&self.source)?.identity;
         for ancestor in parent.ancestors() {
+            if !ancestor.exists() {
+                continue;
+            }
             if paths::file_information(ancestor)?.identity == identity {
                 return Err(Error::type_error(
                     "The destination cannot be inside the source repository.",
@@ -179,6 +224,19 @@ impl Request {
         let mut entries = Vec::new();
         let mut total = 0;
         collect(&self.source, Path::new(""), &mut entries, &mut total, token)?;
+        if parent
+            .try_exists()
+            .map_err(|e| secure::io_error("Inspect parent", parent, e))?
+        {
+            if !parent.is_dir() {
+                return Err(Error::type_error(
+                    "The copy destination parent is not a directory.",
+                ));
+            }
+        } else {
+            fs::create_dir_all(parent)
+                .map_err(|e| secure::io_error("Create destination parent", parent, e))?;
+        }
         if progress {
             eprintln!(
                 "Copying and verifying {total} bytes across {} entries...",
@@ -292,7 +350,7 @@ fn collect(
     Ok(())
 }
 
-fn copy_verified(
+pub(super) fn copy_verified(
     src: &Path,
     dst: &Path,
     size: u64,

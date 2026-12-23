@@ -3,13 +3,14 @@ use crate::attachments::{self, FileDropMatch};
 use crate::shell::ask::AskMode;
 use crate::shell::commands::{Command, unknown_command};
 use crate::shell::permissions::PendingPermission;
-use crate::shell::{ShellAction, ShellSession, format_help, local_copy, translation};
+use crate::shell::{ShellAction, ShellSession, format_help, local_copy, local_tasks, translation};
 use std::borrow::Cow;
 use std::path::Path;
 
 enum Intent<'a> {
     Secret,
     Copy(local_copy::Request),
+    Workspace(local_tasks::Request),
     Clarification,
     Empty,
     Exit,
@@ -36,6 +37,7 @@ impl ParsedLine<'_> {
             }
             Intent::Command(command) => command.starts_work(),
             Intent::Copy(_) => !self.text.starts_with("/copyrepo"),
+            Intent::Workspace(request) => !request.read_only(),
             Intent::Attach(_) => !self.text.starts_with('/'),
             Intent::Clarification | Intent::Ask => true,
             Intent::Secret
@@ -79,15 +81,52 @@ impl ShellSession {
         let text = line.trim();
         let command = Command::parse(text);
         let copy_text = command.as_ref().and_then(Command::ask_text).unwrap_or(text);
+        let lower = text.to_ascii_lowercase();
+        let compound = lower.contains("git init")
+            || lower.contains("init the git")
+            || lower.contains("initialize git")
+            || lower.contains("initialize the git")
+            || lower.contains("worktree");
+        let copy = if compound {
+            None
+        } else {
+            local_copy::Request::parse(&self.cwd, copy_text)?
+        };
+        let mut local = if lower.starts_with("/git ")
+            || lower == "/git"
+            || lower.starts_with("/fs ")
+            || lower == "/fs"
+            || lower.starts_with("/sudo ")
+            || lower == "/sudo"
+            || lower.starts_with("/elevate ")
+            || lower.starts_with("!sudo ")
+            || lower.starts_with("git ")
+            || lower.starts_with("sudo ")
+            || compound
+            || lower.starts_with("move ")
+            || lower.starts_with("init ")
+            || lower.starts_with("initialize ")
+            || (lower.starts_with("copy ") && lower.contains(" to ") && copy.is_none())
+        {
+            local_tasks::Request::parse(&self.cwd, copy_text)?
+        } else {
+            None
+        };
         let intent = if text.is_empty() {
             Intent::Empty
-        } else if let Some(request) = local_copy::Request::parse(&self.cwd, copy_text)? {
+        } else if compound && let Some(request) = local.take() {
+            Intent::Workspace(request)
+        } else if let Some(request) = copy {
             Intent::Copy(request)
+        } else if let Some(request) = local {
+            Intent::Workspace(request)
         } else if self.pending_clarification.is_some()
             && !text.starts_with(['/', '!'])
             && !matches!(text.to_lowercase().as_str(), "exit" | "cancel" | "quit")
         {
             Intent::Clarification
+        } else if let Some(request) = local_tasks::Request::parse(&self.cwd, copy_text)? {
+            Intent::Workspace(request)
         } else if text == "exit" {
             Intent::Exit
         } else if text == "/" {
@@ -137,6 +176,16 @@ impl ShellSession {
             Intent::Copy(request) => self
                 .request_permission(PendingPermission::Copy(request))
                 .map(ShellAction::Continue),
+            Intent::Workspace(request) => {
+                if request.read_only() && !request.outside_read(&self.cwd)? {
+                    request
+                        .execute(&self.cancellation.token())
+                        .map(ShellAction::Continue)
+                } else {
+                    self.request_permission(PendingPermission::Workspace(request))
+                        .map(ShellAction::Continue)
+                }
+            }
             Intent::Clarification => self.reply_to_clarification(text).await,
             Intent::Empty => self.submit_empty_line().await,
             Intent::Exit => Ok(ShellAction::Exit),

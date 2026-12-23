@@ -471,6 +471,11 @@ fn run(args: &[String]) -> Result<Output, Error> {
         Some("--debug") => (true, &args[1..]),
         _ => (false, args),
     };
+    if let [flag, encoded] = effective_args
+        && flag == "--workspace-elevated"
+    {
+        return github_agent_roster::shell::run_elevated_workspace(encoded).map(Output::success);
+    }
     let is_tty = io::stdin().is_terminal() && io::stdout().is_terminal();
     if effective_args == ["shell"]
         && !is_tty
@@ -487,7 +492,9 @@ fn run(args: &[String]) -> Result<Output, Error> {
     }
     let initial = match effective_args {
         [cmd, prompt]
-            if cmd == "ask" && github_agent_roster::shell::is_local_copy_prompt(prompt)? =>
+            if cmd == "ask"
+                && (github_agent_roster::shell::is_local_copy_prompt(prompt)?
+                    || github_agent_roster::shell::is_local_workspace_prompt(prompt)?) =>
         {
             Some((false, prompt.as_str()))
         }

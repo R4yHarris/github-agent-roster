@@ -175,10 +175,10 @@ impl ShellSession {
             if let Some(error) = blocked {
                 return Err(error);
             }
+            messages.push(call.response(&tool_out));
             if self.pending_permission.is_some() {
                 return Ok(());
             }
-            messages.push(call.response(&tool_out));
         }
         Ok(())
     }
@@ -196,6 +196,7 @@ impl ShellSession {
             "edit_file" => self.tool_edit_file(args, &input.repos, &mut activity.files),
             "search_text" => self.tool_search_text(args, &input.repos),
             "git_inspect" => self.tool_git_inspect(args, input),
+            "workspace_action" => self.tool_workspace_action(args, activity),
             "write_file" => self.tool_write_file(args, &input.repos, &mut activity.files),
             "run_check" => self.tool_run_check(args, &input.repos).await,
             "manage_project_board" => self.tool_manage_project_board(args, &mut activity.outputs),
@@ -274,6 +275,59 @@ impl ShellSession {
             ("output", Value::string(&clipped)),
         ])
         .json()
+    }
+
+    fn tool_workspace_action(&mut self, args: &Value, activity: &mut ToolActivity) -> String {
+        let recursive = args
+            .get("recursive")
+            .is_some_and(|value| value == &Value::Boolean(true));
+        let elevated = args
+            .get("elevated")
+            .is_some_and(|value| value == &Value::Boolean(true));
+        let fields = crate::shell::local_tasks::ToolArgs {
+            operation: str_arg(args, "operation"),
+            source: str_arg(args, "source"),
+            destination: str_arg(args, "destination"),
+            branch: str_arg(args, "branch"),
+            content: str_arg(args, "content"),
+            old: str_arg(args, "old"),
+            new: str_arg(args, "new"),
+            recursive,
+            elevated,
+        };
+        let request = match crate::shell::local_tasks::Request::from_tool(&self.cwd, fields) {
+            Ok(request) => request,
+            Err(error) => return self.block_tool(error),
+        };
+        if request.read_only() {
+            match request.outside_read(&self.cwd) {
+                Ok(false) => match request.execute(&self.cancellation.token()) {
+                    Ok(output) => {
+                        return Value::object(vec![
+                            ("status", Value::string("ok")),
+                            ("output", Value::string(&output)),
+                        ])
+                        .json();
+                    }
+                    Err(error) => return self.block_tool(error),
+                },
+                Err(error) => return self.block_tool(error),
+                Ok(true) => {}
+            }
+        }
+        match self.request_permission(crate::shell::permissions::PendingPermission::Workspace(
+            request,
+        )) {
+            Ok(output) => {
+                activity.outputs.push(output.clone());
+                Value::object(vec![
+                    ("status", Value::string("approval_required")),
+                    ("prompt", Value::string(&output)),
+                ])
+                .json()
+            }
+            Err(error) => self.block_tool(error),
+        }
     }
 
     async fn tool_run_check(&mut self, args: &Value, repos: &[RepoEntry]) -> String {

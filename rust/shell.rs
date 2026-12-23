@@ -7,10 +7,12 @@ mod commands;
 mod configuration;
 mod delivery;
 mod dispatch;
+mod elevation;
 mod environment;
 mod events;
 mod history;
 mod local_copy;
+mod local_tasks;
 mod observer;
 mod permissions;
 mod render;
@@ -56,10 +58,13 @@ pub use delivery::apply_verified_worktree_to_repo;
 pub use environment::{find_cargo_executable, find_modern_node_executable, find_node20_executable};
 pub use events::EventSink;
 pub use history::{ShellHistory, safe_history_line};
+pub use local_tasks::run_elevated_workspace;
 pub use render::{
     format_context_readout, format_session_status, format_step, strip_vt_only, wrap_narration,
 };
-pub use repl::{is_local_copy_prompt, run_prompt, start_repl, start_repl_with_prompt};
+pub use repl::{
+    is_local_copy_prompt, is_local_workspace_prompt, run_prompt, start_repl, start_repl_with_prompt,
+};
 pub use session::{ConversationTurn, ShellAction, ShellSession};
 pub use terminal::{EditorStep, LineEditor, route_live_run_line};
 pub use translation::translate_natural_language_command;

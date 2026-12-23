@@ -406,7 +406,7 @@ fn natural_language_translation_maps_commands_questions_and_delivery_tasks() -> 
     let Some(items) = domain::items(&tools_arr) else {
         return Err(Error::new("TestError", "expected tools array"));
     };
-    assert_eq!(items.len(), 11);
+    assert_eq!(items.len(), 12);
 
     let resolved_riddle = resolve_agent_path(
         "Riddle/Directory.Build.props",
