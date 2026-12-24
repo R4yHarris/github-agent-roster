@@ -89,6 +89,15 @@ build the locked release and verify its version before replacing executables.
 Re-running the installer is also supported. Do not reset a dirty checkout:
 preserve your work and install into a separate `ROSTER_INSTALLATION_ROOT`.
 
+The updater resolves a real installed Cargo/rustc pair before building. It
+ignores missing `ROSTER_CARGO` paths and stale `CARGO_HOME`/`RUSTUP_HOME`
+values, discovers Windows Dev Drive and user-home toolchains, and selects the
+configured or stable toolchain for the current host. The child process receives
+the resolved homes and `RUSTUP_TOOLCHAIN`; Roster does not change your global
+default or shell profile. Stale session-local linker flags are ignored when
+their executable is gone. A missing installed toolchain is an explicit error
+with the previous binary preserved, not a silent download.
+
 If compilation fails, the checkout can be newer than the running binary.
 Fix the reported error and rerun `roster update` even when `--check` reports
 the source is current. A running shell keeps its old code until restarted.

@@ -21,6 +21,58 @@ resolve_tool() {
   printf '%s/%s\n' "$(cd -P "$(dirname "$path")" && pwd)" "$(basename "$path")"
 }
 
+resolve_rust() {
+  local root candidate chosen="" default="" host
+  if [ -n "${ROSTER_CARGO:-}" ] && [ -x "$ROSTER_CARGO" ]; then
+    RESOLVED_CARGO="$ROSTER_CARGO"
+  fi
+  case "$(uname -s)-$(uname -m)" in
+    Linux-x86_64) host=x86_64-unknown-linux-gnu ;;
+    Linux-aarch64|Linux-arm64) host=aarch64-unknown-linux-gnu ;;
+    Darwin-x86_64) host=x86_64-apple-darwin ;;
+    Darwin-arm64|Darwin-aarch64) host=aarch64-apple-darwin ;;
+    *) host="" ;;
+  esac
+  for root in "${RUSTUP_HOME:-}" "$HOME/.rustup" "$HOME/rustup"; do
+    [ -n "$root" ] && [ -d "$root/toolchains" ] || continue
+    if [ -n "${RUSTUP_TOOLCHAIN:-}" ] && [ -x "$root/toolchains/$RUSTUP_TOOLCHAIN/bin/cargo" ] && [ -x "$root/toolchains/$RUSTUP_TOOLCHAIN/bin/rustc" ]; then
+      chosen="$root/toolchains/$RUSTUP_TOOLCHAIN"; break
+    fi
+    if [ -f "$root/settings.toml" ]; then
+      while IFS='=' read -r key value; do
+        key="$(printf '%s' "$key" | tr -d '[:space:]')"
+        if [ "$key" = default_toolchain ]; then
+          default="$(printf '%s' "$value" | tr -d '[:space:]' | tr -d '"\047')"
+          break
+        fi
+      done < "$root/settings.toml"
+      if [ -n "$default" ] && [ -x "$root/toolchains/$default/bin/cargo" ] && [ -x "$root/toolchains/$default/bin/rustc" ]; then
+        chosen="$root/toolchains/$default"; break
+      fi
+    fi
+    if [ -n "$host" ] && [ -x "$root/toolchains/stable-$host/bin/cargo" ] && [ -x "$root/toolchains/stable-$host/bin/rustc" ]; then
+      chosen="$root/toolchains/stable-$host"; break
+    fi
+    for candidate in "$root"/toolchains/stable-*; do
+      if [ -x "$candidate/bin/cargo" ] && [ -x "$candidate/bin/rustc" ]; then chosen="$candidate"; break; fi
+    done
+    [ -n "$chosen" ] && break
+  done
+  if [ -n "$chosen" ]; then
+    root="$(dirname "$(dirname "$chosen")")"
+    export RUSTUP_HOME="$root"
+    export RUSTUP_TOOLCHAIN="$(basename "$chosen")"
+    if [ -d "$(dirname "$root")/.cargo" ]; then export CARGO_HOME="$(dirname "$root")/.cargo"; fi
+    if [ -n "${CARGO_HOME:-}" ] && [[ "$CARGO_HOME" == *session-state* ]] && [ ! -x "$CARGO_HOME/bin/cargo" ]; then unset CARGO_HOME; fi
+    export RUSTC="$chosen/bin/rustc"
+    export PATH="$chosen/bin:$PATH"
+    RESOLVED_CARGO="$chosen/bin/cargo"
+  else
+    if [[ "${RUSTUP_HOME:-}" == *session-state* ]]; then unset RUSTUP_HOME; fi
+    if [[ "${CARGO_HOME:-}" == *session-state* ]] && [ ! -x "$CARGO_HOME/bin/cargo" ]; then unset CARGO_HOME; fi
+  fi
+}
+
 main() {
   umask 077
   ROSTER_HOME="${ROSTER_MACHINE_HOME:-$HOME}/.roster"
@@ -65,16 +117,23 @@ main() {
     # shellcheck disable=SC1091
     . "$HOME/.cargo/env"
   fi
+  RESOLVED_CARGO=""
+  resolve_rust
   if ! command -v git >/dev/null 2>&1; then
     echo "Install Git first (on macOS run xcode-select --install) and retry." >&2
     return 1
   fi
-  if [ -z "${ROSTER_PREBUILT_BIN:-}" ] && ! command -v cargo >/dev/null 2>&1; then
+  if [ -z "${ROSTER_PREBUILT_BIN:-}" ] && { ! command -v cargo >/dev/null 2>&1 || ! cargo --version >/dev/null 2>&1; }; then
     approve "Install the native Rust toolchain in your account with rustup?"
-    echo "-> Installing Rust toolchain via rustup..."
-    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
-    # shellcheck disable=SC1091
-    . "$HOME/.cargo/env"
+    if command -v rustup >/dev/null 2>&1; then
+      rustup default stable
+    else
+      echo "-> Installing Rust toolchain via rustup..."
+      curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+      # shellcheck disable=SC1091
+      . "$HOME/.cargo/env"
+    fi
+    resolve_rust
   fi
 
   NVM_DIR="${NVM_DIR:-$HOME/.nvm}"
@@ -125,7 +184,7 @@ main() {
     built="$ROSTER_PREBUILT_BIN"
   else
     echo "-> Building native Rust release binary (roster)..."
-    (cd "$INSTALL_DIR" && cargo build --release --locked --target-dir target </dev/null)
+    (cd "$INSTALL_DIR" && "${RESOLVED_CARGO:-cargo}" build --release --locked --target-dir target </dev/null)
     built="$INSTALL_DIR/target/release/roster"
   fi
   "$built" --version | grep -q '^roster ' || { echo 'Binary version check failed.' >&2; return 1; }
@@ -172,7 +231,9 @@ main() {
 
   GIT_REAL="$(resolve_tool "$(command -v git)")"
   CARGO_REAL=""
-  if command -v rustup >/dev/null 2>&1 && rustup which cargo >/dev/null 2>&1; then
+  if [ -n "$RESOLVED_CARGO" ]; then
+    CARGO_REAL="$(resolve_tool "$RESOLVED_CARGO")"
+  elif command -v rustup >/dev/null 2>&1 && rustup which cargo >/dev/null 2>&1; then
     CARGO_REAL="$(resolve_tool "$(rustup which cargo)")"
   elif command -v cargo >/dev/null 2>&1; then
     CARGO_REAL="$(resolve_tool "$(command -v cargo)")"
