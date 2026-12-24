@@ -5,6 +5,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command as StdCommand;
 
+mod toolchain;
+
 pub fn run_self_update(
     installation: &Path,
     environment: &Value,
@@ -150,12 +152,21 @@ pub fn run_self_update(
     })
     .unwrap_or_else(|| install_dir.clone());
 
-    let cargo_exe = crate::host::selected_path(environment, "ROSTER_CARGO")?
-        .unwrap_or_else(|| PathBuf::from("cargo"));
+    let cargo = toolchain::resolve(environment)?;
+    for warning in &cargo.warnings {
+        eprintln!("Update toolchain: {warning}");
+    }
     eprintln!(
-        "Building locked release {remote_short} (the first build may take several minutes)..."
+        "Building locked release {remote_short} with {}{} (the first build may take several minutes)...",
+        cargo.cargo.display(),
+        cargo
+            .toolchain
+            .as_ref()
+            .map(|name| format!(" ({name})"))
+            .unwrap_or_default()
     );
-    let mut build_cmd = StdCommand::new(&cargo_exe);
+    let mut build_cmd = StdCommand::new(&cargo.cargo);
+    cargo.configure(&mut build_cmd, environment)?;
     build_cmd
         .current_dir(&install_dir)
         .args(["build", "--release", "--locked", "--target-dir", "target"])
@@ -166,7 +177,10 @@ pub fn run_self_update(
     if !build_out.status.success() {
         return Err(Error::new(
             "Error",
-            "Build failed. The previous binary is unchanged. Resolve the Cargo error and run roster update again.",
+            format!(
+                "Build failed using {}. The previous binary is unchanged. Resolve the Cargo error and run roster update again.",
+                cargo.cargo.display()
+            ),
         ));
     }
 

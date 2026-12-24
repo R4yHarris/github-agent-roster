@@ -32,6 +32,79 @@ $RustHost = switch ($Architecture) {
   'X64' { 'x86_64-pc-windows-msvc' }
   default { throw "Unsupported Windows architecture: $Architecture. Use x64 or ARM64." }
 }
+
+function Get-RosterRustToolchain {
+  $roots = @()
+  if ($env:RUSTUP_HOME) { $roots += $env:RUSTUP_HOME }
+  if ($env:ROSTER_CARGO -and (Test-Path -LiteralPath $env:ROSTER_CARGO -PathType Leaf)) {
+    $bin = Split-Path -Parent $env:ROSTER_CARGO
+    $tc = Split-Path -Parent $bin
+    $toolchains = Split-Path -Parent $tc
+    if ((Split-Path -Leaf $toolchains) -eq 'toolchains') { $roots += (Split-Path -Parent $toolchains) }
+  }
+  if ($env:CARGO_HOME) {
+    $parent = Split-Path -Parent $env:CARGO_HOME
+    $roots += (Join-Path $parent '.rustup'), (Join-Path $parent 'rustup')
+  }
+  $roots += (Join-Path $UserHome '.rustup'), (Join-Path $UserHome 'rustup')
+  foreach ($drive in (Get-PSDrive -PSProvider FileSystem | Where-Object { $_.Name.Length -eq 1 })) {
+    $roots += (Join-Path $drive.Root '.rustup'), (Join-Path $drive.Root 'rustup')
+  }
+  $installed = @()
+  foreach ($root in ($roots | Where-Object { $_ } | Select-Object -Unique)) {
+    $dir = Join-Path $root 'toolchains'
+    if (-not (Test-Path -LiteralPath $dir -PathType Container)) { continue }
+    foreach ($tc in (Get-ChildItem -LiteralPath $dir -Directory -ErrorAction SilentlyContinue)) {
+      $cargo = Join-Path $tc.FullName 'bin\cargo.exe'
+      $rustc = Join-Path $tc.FullName 'bin\rustc.exe'
+      if ((Test-Path -LiteralPath $cargo -PathType Leaf) -and (Test-Path -LiteralPath $rustc -PathType Leaf)) {
+        $installed += [pscustomobject]@{ Root=$root; Name=$tc.Name; Cargo=$cargo; Rustc=$rustc }
+      }
+    }
+  }
+  if (-not $installed) {
+    if ($env:RUSTUP_HOME -like '*session-state*') { $env:RUSTUP_HOME = Join-Path $UserHome '.rustup' }
+    if ($env:CARGO_HOME -like '*session-state*') { $env:CARGO_HOME = Join-Path $UserHome '.cargo' }
+    return $null
+  }
+  $chosen = $null
+  if ($env:RUSTUP_TOOLCHAIN) {
+    $chosen = $installed | Where-Object { $_.Name -eq $env:RUSTUP_TOOLCHAIN -or $_.Name -like "$($env:RUSTUP_TOOLCHAIN)-$RustHost" } | Select-Object -First 1
+  }
+  if (-not $chosen) {
+    foreach ($root in ($installed.Root | Select-Object -Unique)) {
+      $settings = Join-Path $root 'settings.toml'
+      if (Test-Path -LiteralPath $settings -PathType Leaf) {
+        $default = Get-Content -LiteralPath $settings | Where-Object { $_ -match '^\s*default_toolchain\s*=' } | Select-Object -First 1
+        if ($default -match '=\s*["'']?([^"''\s]+)') {
+          $chosen = $installed | Where-Object { $_.Root -eq $root -and $_.Name -eq $Matches[1] } | Select-Object -First 1
+          if ($chosen) { break }
+        }
+      }
+    }
+  }
+  if (-not $chosen) { $chosen = $installed | Where-Object { $_.Name -eq "stable-$RustHost" } | Select-Object -First 1 }
+  if (-not $chosen) { $chosen = $installed | Where-Object { $_.Name -like 'stable-*' } | Select-Object -First 1 }
+  if (-not $chosen) { $chosen = $installed | Select-Object -First 1 }
+  $cargoHome = Join-Path (Split-Path -Parent $chosen.Root) '.cargo'
+  if (-not (Test-Path -LiteralPath $cargoHome -PathType Container)) {
+    $cargoHome = Join-Path (Split-Path -Parent $chosen.Root) 'cargo'
+  }
+  if (Test-Path -LiteralPath $cargoHome -PathType Container) { $env:CARGO_HOME = $cargoHome }
+  $env:RUSTUP_HOME = $chosen.Root
+  $env:RUSTUP_TOOLCHAIN = $chosen.Name
+  $env:RUSTC = $chosen.Rustc
+  $env:PATH = "$(Split-Path -Parent $chosen.Cargo);$env:PATH"
+  if ($env:RUSTFLAGS -and $env:RUSTFLAGS -match 'dlltool=([^ ]+)') {
+    $dlltool = $Matches[1].Trim('"', "'")
+    if ($dlltool -like '*session-state*' -and -not (Test-Path -LiteralPath $dlltool -PathType Leaf)) {
+      Write-Warning 'Ignoring stale session-local RUSTFLAGS for this installation.'
+      Remove-Item -LiteralPath Env:\RUSTFLAGS
+    }
+  }
+  return $chosen
+}
+
 Write-Host "=== github-agent-roster installer (Windows $Architecture) ===" -ForegroundColor Cyan
 if (-not (Get-Command git -CommandType Application -ErrorAction SilentlyContinue)) {
   throw 'Install Git for Windows (winget install Git.Git), reopen PowerShell and retry.'
@@ -47,8 +120,10 @@ foreach ($Name in 'ROSTER_CARGO','ROSTER_NODE20') {
   }
 }
 
+$ResolvedRust = Get-RosterRustToolchain
+$CargoExe = if ($ResolvedRust) { $ResolvedRust.Cargo } elseif ($env:ROSTER_CARGO -and (Test-Path -LiteralPath $env:ROSTER_CARGO -PathType Leaf)) { $env:ROSTER_CARGO } else { $null }
 $CargoBin = Join-Path $UserHome '.cargo\bin'
-if (-not $env:ROSTER_PREBUILT_EXE -and -not (Get-Command cargo -ErrorAction SilentlyContinue)) {
+if (-not $env:ROSTER_PREBUILT_EXE -and -not $CargoExe -and -not (Get-Command cargo -CommandType Application -ErrorAction SilentlyContinue)) {
   if (-not (Test-Path (Join-Path $CargoBin 'cargo.exe'))) {
     if ([Console]::IsInputRedirected -or (Read-Host "Install Rust ($RustHost) for your user? [y/N]") -notin 'y','yes') {
       throw "Rust installation declined. Install Rust for $RustHost and the matching MSVC C++ build tools, then retry."
@@ -69,6 +144,17 @@ if (-not $env:ROSTER_PREBUILT_EXE -and -not (Get-Command cargo -ErrorAction Sile
     }
   }
   $env:PATH = "$CargoBin;$env:PATH"
+}
+if (-not $env:ROSTER_PREBUILT_EXE -and -not $ResolvedRust -and (Get-Command cargo -CommandType Application -ErrorAction SilentlyContinue)) {
+  $null = & cargo --version 2>$null
+  if ($LASTEXITCODE -ne 0) {
+    if ([Console]::IsInputRedirected -or (Read-Host "No default Rust toolchain is configured. Install stable for your user? [y/N]") -notin 'y','yes') {
+      throw 'No installed Rust default was found. Run rustup default stable or set RUSTUP_HOME and RUSTUP_TOOLCHAIN, then retry.'
+    }
+    Invoke-InstallStep rustup @('default','stable')
+    $ResolvedRust = Get-RosterRustToolchain
+    if ($ResolvedRust) { $CargoExe = $ResolvedRust.Cargo }
+  }
 }
 
 New-Item -ItemType Directory -Force -Path $RosterHome | Out-Null
@@ -119,7 +205,8 @@ if ($env:ROSTER_PREBUILT_EXE -and (Test-Path $env:ROSTER_PREBUILT_EXE)) {
   $BuiltExe = $env:ROSTER_PREBUILT_EXE
 } else {
   Write-Host '-> Building native Rust release binary (roster.exe)...'
-  Invoke-InstallStep cargo @('build','--manifest-path',(Join-Path $InstallDir 'Cargo.toml'),'--target-dir',(Join-Path $InstallDir 'target'),'--release','--locked')
+  if (-not $CargoExe) { $CargoExe = (Get-Command cargo -CommandType Application -ErrorAction Stop).Source }
+  Invoke-InstallStep $CargoExe @('build','--manifest-path',(Join-Path $InstallDir 'Cargo.toml'),'--target-dir',(Join-Path $InstallDir 'target'),'--release','--locked')
   $BuiltExe = Join-Path $InstallDir 'target\release\roster.exe'
 }
 
@@ -178,7 +265,7 @@ if (-not $Node20Path) {
   $NvmNode20 = Get-ChildItem "$env:LOCALAPPDATA\nvm\v20.*\node.exe" -ErrorAction SilentlyContinue | Select-Object -Last 1
   if ($NvmNode20) { $Node20Path = $NvmNode20.FullName }
 }
-$CargoExe = (Get-Command cargo -ErrorAction SilentlyContinue).Source
+if (-not $CargoExe) { $CargoExe = (Get-Command cargo -CommandType Application -ErrorAction SilentlyContinue).Source }
 
 if (($env:PATH -split ';')[0] -ne $BinDir) { $env:PATH = "$BinDir;$env:PATH" }
 $env:ROSTER_MACHINE_HOME = $MachineHome
