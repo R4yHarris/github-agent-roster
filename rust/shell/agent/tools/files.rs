@@ -20,6 +20,9 @@ impl ShellSession {
             repos,
             &self.environment,
         );
+        if let Err(error) = self.authorize_read(&target) {
+            return self.block_tool(error);
+        }
         let Ok(rd) = fs::read_dir(&target) else {
             return Value::object(vec![(
                 "error",
@@ -34,6 +37,7 @@ impl ShellSession {
             if name == ".git" || name == "node_modules" || name == "target" {
                 continue;
             }
+
             if let Ok(meta) = entry.metadata() {
                 if meta.is_dir() {
                     dirs.push(format!("[dir]  {name}/"));
@@ -79,6 +83,9 @@ impl ShellSession {
                 ),
             )])
             .json();
+        }
+        if let Err(error) = self.authorize_read(&target) {
+            return self.block_tool(error);
         }
         let start_line = domain::safe_integer(args.get("start_line"))
             .unwrap_or(1)
@@ -178,6 +185,9 @@ impl ShellSession {
             repos,
             &self.environment,
         );
+        if let Err(error) = self.authorize_read(&target) {
+            return self.block_tool(error);
+        }
         let re = regex_lite::Regex::new(&format!("(?i){pattern}"))
             .or_else(|_| regex_lite::Regex::new(&format!("(?i){}", regex_lite::escape(&pattern))));
         let Ok(re) = re else {
@@ -192,12 +202,13 @@ impl ShellSession {
             re: &regex_lite::Regex,
             files_scanned: &mut usize,
             matches: &mut Vec<String>,
-        ) {
+            authorize: &mut dyn FnMut(&Path) -> Result<(), crate::Error>,
+        ) -> Result<(), crate::Error> {
             if *files_scanned >= 150 || matches.len() >= 40 || depth > 4 {
-                return;
+                return Ok(());
             }
             let Ok(rd) = fs::read_dir(dir) else {
-                return;
+                return Ok(());
             };
             for entry in rd.flatten() {
                 if *files_scanned >= 150 || matches.len() >= 40 {
@@ -220,9 +231,10 @@ impl ShellSession {
                     continue;
                 }
                 if meta.is_dir() {
-                    search_walk(base, &p, depth + 1, re, files_scanned, matches);
+                    search_walk(base, &p, depth + 1, re, files_scanned, matches, authorize)?;
                 } else if meta.is_file() && meta.len() <= 262_144 {
                     *files_scanned += 1;
+                    authorize(&p)?;
                     if let Ok(content) = fs::read_to_string(&p) {
                         let rel = p.strip_prefix(base).unwrap_or(&p).display().to_string();
                         for (idx, line) in content.lines().enumerate() {
@@ -237,8 +249,19 @@ impl ShellSession {
                     }
                 }
             }
+            Ok(())
         }
-        search_walk(&target, &target, 0, &re, &mut files_scanned, &mut matches);
+        if let Err(error) = search_walk(
+            &target,
+            &target,
+            0,
+            &re,
+            &mut files_scanned,
+            &mut matches,
+            &mut |path| self.authorize_read(path),
+        ) {
+            return self.block_tool(error);
+        }
         let redacted = match self.redact_text(&matches.join("\n")) {
             Ok(text) => text,
             Err(error) => return self.block_tool(error),
@@ -334,5 +357,67 @@ impl ShellSession {
             files.push(target);
         }
         Value::object(fields).json()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn read_rules_gate_list_search_and_preserve_secret_errors()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = std::env::temp_dir().join(format!(
+            "roster-read-permissions-{}",
+            crate::state::files::nonce()?
+        ));
+        let project = root.join("project");
+        let source = project.join("src");
+        crate::state::files::create_private_directories(&source)?;
+        fs::write(source.join("lib.rs"), "permission proof")?;
+        fs::write(project.join("agent-policy.yml"), "policy body")?;
+        let env = Value::object(vec![(
+            "ROSTER_MACHINE_HOME",
+            Value::string(&root.to_string_lossy()),
+        )]);
+        let mut session = ShellSession::new(&project, &root, &env, false)?;
+        let args = |path: &str| Value::object(vec![("path", Value::string(path))]);
+        assert!(
+            session
+                .tool_read_file(&args(".env"), &[])
+                .contains("Refusing to read secret/credential file contents")
+        );
+        assert!(session.blocked_tool.is_none());
+        let policy = session.tool_read_file(
+            &args(&project.join("agent-policy.yml").to_string_lossy()),
+            &[],
+        );
+        assert!(
+            policy.contains("policy body"),
+            "{policy} {:?}",
+            session.blocked_tool
+        );
+        session.handle_permissions_command("deny Read(src/**) --scope session")?;
+        assert!(session.tool_list_dir(&args("src"), &[]).is_empty());
+        assert!(
+            session
+                .blocked_tool
+                .as_ref()
+                .is_some_and(|error| error.message.contains("Denied"))
+        );
+        session.blocked_tool = None;
+        let search = Value::object(vec![
+            ("path", Value::string(".")),
+            ("pattern", Value::string("permission")),
+        ]);
+        assert!(session.tool_search_text(&search, &[]).is_empty());
+        assert!(
+            session
+                .blocked_tool
+                .as_ref()
+                .is_some_and(|error| error.message.contains("Denied"))
+        );
+        fs::remove_dir_all(root)?;
+        Ok(())
     }
 }

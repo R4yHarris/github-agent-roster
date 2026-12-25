@@ -14,7 +14,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command as StdCommand;
 
+mod commands;
+pub(super) mod policy;
+pub(super) mod rules;
 pub(super) mod store;
+use policy::{Action, Decision, Effect, Kind, Risk, safe_read_only_git, safe_read_only_shell};
 use store::{Grant, Scope};
 
 #[derive(Debug, Clone)]
@@ -75,26 +79,25 @@ impl PendingPermission {
             },
         }
     }
+
+    fn actions(&self) -> Vec<Action> {
+        match self {
+            Self::Copy(request) => vec![
+                Action::path(Kind::Read, request.source()),
+                Action::path(Kind::Write, request.target()),
+            ],
+            Self::Workspace(request) => request.permission_actions(),
+            Self::Shell(command) => vec![Action::new(Kind::Shell, command)],
+            Self::DeleteProject { owner, number } => vec![Action::new(
+                Kind::Tool,
+                format!("board:delete:{owner}:{number}"),
+            )],
+        }
+    }
 }
 
 fn safe_shell_grant(command: &str) -> bool {
-    let lower = command.trim().to_ascii_lowercase();
-    matches!(
-        lower.as_str(),
-        "git status"
-            | "git status -sb"
-            | "git status --short"
-            | "git diff"
-            | "git diff --stat"
-            | "git log"
-            | "git branch --show-current"
-            | "pwd"
-            | "whoami"
-            | "ls"
-            | "dir"
-            | "get-childitem"
-            | "get-location"
-    )
+    safe_read_only_shell(command)
 }
 
 fn operation_key(description: &str) -> String {
@@ -103,6 +106,62 @@ fn operation_key(description: &str) -> String {
         ("description", Value::string(description)),
     ])
     .json()
+}
+
+fn aggregate_decisions(decisions: Vec<Decision>) -> Decision {
+    let mut selected: Option<Decision> = None;
+    for decision in decisions {
+        if decision.effect == Effect::Deny {
+            return decision;
+        }
+        if selected.is_none()
+            || (decision.effect == Effect::Ask
+                && selected.as_ref().is_some_and(|current| {
+                    current.effect != Effect::Ask || current.source == "default"
+                }))
+        {
+            selected = Some(decision);
+        }
+    }
+    selected.unwrap_or_else(|| Decision::new(Effect::Allow, "default", "all actions are allowed"))
+}
+
+fn permission_card(
+    description: &str,
+    actions: &[Action],
+    decision: &Decision,
+    cwd: &Path,
+) -> String {
+    let risk = actions
+        .iter()
+        .map(Action::risk)
+        .max_by_key(|risk| match risk {
+            Risk::Low => 0,
+            Risk::Medium => 1,
+            Risk::High => 2,
+        })
+        .unwrap_or(Risk::Medium);
+    let labels = actions
+        .iter()
+        .map(|action| action.kind.label())
+        .collect::<Vec<_>>()
+        .join(" + ");
+    let proposed = if actions.len() == 1 {
+        actions
+            .first()
+            .map(|action| action.proposed_rule(cwd))
+            .unwrap_or_default()
+    } else {
+        "Exact compound action only".to_owned()
+    };
+    format!(
+        "{description}\nRisk: {} | Action: {labels}\nCwd: {}\nDecision: {} ({})\nSource: {}\nProposed rule: {proposed}",
+        risk.label(),
+        cwd.display(),
+        decision.effect.label(),
+        decision.reason,
+        decision.source
+    )
 }
 
 pub(super) fn validate_output_path(path: &Path) -> Result<(), Error> {
@@ -125,6 +184,120 @@ pub(super) fn validate_output_path(path: &Path) -> Result<(), Error> {
 }
 
 impl ShellSession {
+    pub(super) fn evaluate_actions(&mut self, actions: &[Action]) -> Result<Decision, Error> {
+        self.permission_rules.refresh()?;
+        let mut decisions = actions
+            .iter()
+            .map(|action| self.permission_rules.evaluate(action))
+            .collect::<Vec<_>>();
+        if decisions
+            .iter()
+            .any(|decision| decision.effect == Effect::Deny)
+        {
+            return Ok(aggregate_decisions(decisions));
+        }
+        if self.permission_mode == "read-only"
+            && actions.iter().any(|action| {
+                !matches!(action.kind, Kind::Read)
+                    && !(action.kind == Kind::Shell && safe_read_only_shell(&action.target))
+                    && !(action.kind == Kind::Git && safe_read_only_git(&action.target))
+            })
+        {
+            return Ok(Decision::new(
+                Effect::Deny,
+                "read-only mode",
+                "read-only mode blocks mutations, shell execution and external tools",
+            ));
+        }
+        if actions.iter().any(|action| action.elevated) {
+            return Ok(Decision::new(
+                Effect::Ask,
+                "elevation",
+                "OS elevation always requires a fresh operator decision",
+            ));
+        }
+        if actions
+            .iter()
+            .any(|action| action.kind == Kind::Tool && action.target.starts_with("board:delete:"))
+        {
+            return Ok(Decision::new(
+                Effect::Ask,
+                "destructive board action",
+                "project deletion always requires a fresh operator decision",
+            ));
+        }
+        if self.permission_mode == "read-only"
+            && actions.iter().all(|action| {
+                (action.kind == Kind::Read
+                    && (rules::within(
+                        self.permission_rules.workspace(),
+                        Path::new(&action.target),
+                    ) || rules::within(
+                        self.permission_rules.project(),
+                        Path::new(&action.target),
+                    )))
+                    || (action.kind == Kind::Shell && safe_read_only_shell(&action.target))
+                    || (action.kind == Kind::Git && safe_read_only_git(&action.target))
+            })
+        {
+            let decision = aggregate_decisions(decisions);
+            if decision.effect == Effect::Ask && decision.source == "default" {
+                return Ok(Decision::new(
+                    Effect::Allow,
+                    "read-only mode",
+                    "read-only actions are explicitly accepted for this session",
+                ));
+            }
+            return Ok(decision);
+        }
+        if self.permission_mode == "accept-edits"
+            && !actions.is_empty()
+            && actions.iter().all(|action| {
+                action.kind == Kind::Write
+                    && rules::within(self.permission_rules.workspace(), Path::new(&action.target))
+            })
+        {
+            let decision = aggregate_decisions(decisions);
+            if decision.effect == Effect::Ask && decision.source == "default" {
+                return Ok(Decision::new(
+                    Effect::Allow,
+                    "accept-edits mode",
+                    "bounded workspace file edits are explicitly accepted for this session",
+                ));
+            }
+            return Ok(decision);
+        }
+        if decisions.is_empty() {
+            decisions.push(Decision::new(
+                Effect::Ask,
+                "default",
+                "no action could be classified",
+            ));
+        }
+        Ok(aggregate_decisions(decisions))
+    }
+
+    pub(super) fn resolve_pending(&mut self) -> Result<Decision, Error> {
+        let action = self
+            .pending_permission
+            .as_ref()
+            .ok_or_else(|| Error::type_error("No pending permission request."))?
+            .clone();
+        let actions = action.actions();
+        let mut decision = self.evaluate_actions(&actions)?;
+        if decision.effect == Effect::Ask && decision.source == "default" {
+            if let Some(grant) = self.recorded_permission()? {
+                decision = Decision::new(
+                    Effect::Allow,
+                    format!("{} grant {}", grant.scope.label(), grant.short_id()),
+                    "exact recorded action",
+                )
+                .with_id(grant.id.clone());
+            }
+        }
+        Ok(decision)
+    }
+
     pub(super) fn request_permission(
         &mut self,
         action: PendingPermission,
@@ -142,24 +315,37 @@ impl ShellSession {
                 "Cannot display the entire request safely. No action taken.",
             ));
         }
-        self.permission_store.refresh()?;
-        let recorded = self
-            .permission_store
-            .matching(&action.key(&self.cwd))
-            .cloned();
         let options = action.options();
-        if let Some(grant) = recorded {
-            self.pending_permission = Some(action);
+        let actions = action.actions();
+        let key = action.key(&self.cwd);
+        let mut decision = self.evaluate_actions(&actions)?;
+        if decision.effect == Effect::Ask && decision.source == "default" {
+            self.permission_store.refresh()?;
+            if let Some(grant) = self.permission_store.matching(&key) {
+                decision = Decision::new(
+                    Effect::Allow,
+                    format!("{} grant {}", grant.scope.label(), grant.short_id()),
+                    "exact recorded action",
+                )
+                .with_id(grant.id.clone());
+            }
+        }
+        if decision.effect == Effect::Ask {
+            flush_permission_input()?;
+        }
+        self.pending_permission = Some(action);
+        let card = permission_card(&description, &actions, &decision, &self.cwd);
+        if decision.effect == Effect::Deny {
+            return Ok(format!("\n[Permission Denied]\n{card}\n"));
+        }
+        if decision.effect == Effect::Allow {
             return Ok(format!(
-                "\n[Permission Granted]\n{description}\nUsing recorded {} permission {} (exact action only).\n",
-                grant.scope.label(),
-                grant.short_id()
+                "\n[Permission Granted]\n{card}\nSource: {}\n",
+                decision.source
             ));
         }
-        flush_permission_input()?;
-        self.pending_permission = Some(action);
         Ok(format!(
-            "\n[Permission Required]\n{description}\n{}\n",
+            "\n[Permission Required]\n{card}\n{}\n",
             permission_hint(options)
         ))
     }
@@ -186,6 +372,16 @@ impl ShellSession {
         &mut self,
         choice: PermissionChoice,
     ) -> Result<String, Error> {
+        if choice.allows() {
+            let decision = self.resolve_pending()?;
+            if decision.effect == Effect::Deny {
+                self.pending_permission = None;
+                return Err(Error::new(
+                    "PermissionDenied",
+                    format!("Denied: {} ({})", decision.reason, decision.source),
+                ));
+            }
+        }
         let action = self
             .pending_permission
             .take()
@@ -286,6 +482,14 @@ impl ShellSession {
     }
 
     pub(super) fn approve_operation(&mut self, description: &str) -> Result<(), Error> {
+        self.approve_action(Action::new(Kind::Tool, description), description)
+    }
+
+    pub(super) fn approve_action(
+        &mut self,
+        action: Action,
+        description: &str,
+    ) -> Result<(), Error> {
         self.cancellation.token().check()?;
         if description.chars().any(char::is_control)
             || self.redact_text(description)? != description
@@ -296,13 +500,28 @@ impl ShellSession {
             ));
         }
         let key = operation_key(description);
-        self.permission_store.refresh()?;
-        if let Some(grant) = self.permission_store.matching(&key) {
-            println!(
-                "Using recorded {} permission {} (exact action only).",
-                grant.scope.label(),
-                grant.short_id()
-            );
+        let mut decision = self.evaluate_actions(std::slice::from_ref(&action))?;
+        if decision.effect == Effect::Ask && decision.source == "default" {
+            self.permission_store.refresh()?;
+            if let Some(grant) = self.permission_store.matching(&key) {
+                decision = Decision::new(
+                    Effect::Allow,
+                    format!("{} grant {}", grant.scope.label(), grant.short_id()),
+                    "exact recorded action",
+                )
+                .with_id(grant.id.clone());
+            }
+        }
+        if decision.effect == Effect::Deny {
+            return Err(Error::new(
+                "PermissionDenied",
+                format!("Denied: {} ({})", decision.reason, decision.source),
+            ));
+        }
+        if decision.effect == Effect::Allow {
+            if decision.source != "read-only default" && decision.source != "workspace default" {
+                println!("Using {} permission.", decision.source);
+            }
             return self.cancellation.token().check();
         }
         flush_permission_input()?;
@@ -315,7 +534,13 @@ impl ShellSession {
             permanent: false,
         };
         println!(
-            "\n[Permission Required]\n{description}\n{}",
+            "\n[Permission Required]\n{}\n{}",
+            permission_card(
+                description,
+                std::slice::from_ref(&action),
+                &decision,
+                &self.cwd
+            ),
             permission_hint(options)
         );
         let choice = match permission_menu(options) {
@@ -350,14 +575,47 @@ impl ShellSession {
         self.cancellation.token().check()?;
         let path = paths::resolve(&self.cwd, target)?;
         validate_output_path(&path)?;
-        if !path.starts_with(paths::absolute(&self.cwd)?) {
-            self.approve_operation(&format!(
-                "Write outside the working directory (may overwrite): {}",
-                path.display()
-            ))?;
+        let action = Action::path(Kind::Write, &path);
+        let decision = self.evaluate_actions(std::slice::from_ref(&action))?;
+        if decision.effect == Effect::Deny {
+            return Err(Error::new(
+                "PermissionDenied",
+                format!("Denied: {} ({})", decision.reason, decision.source),
+            ));
+        }
+        if decision.effect == Effect::Ask
+            && (decision.source != "default" || !path.starts_with(paths::absolute(&self.cwd)?))
+        {
+            self.approve_action(
+                action,
+                &format!(
+                    "Write outside the working directory (may overwrite): {}",
+                    path.display()
+                ),
+            )?;
             validate_output_path(&path)?;
         }
         Ok(path)
+    }
+
+    pub(super) fn authorize_read(&mut self, target: &Path) -> Result<(), Error> {
+        self.cancellation.token().check()?;
+        secure::check_components(target)?;
+        let action = Action::path(Kind::Read, target);
+        let decision = self.evaluate_actions(std::slice::from_ref(&action))?;
+        if decision.effect == Effect::Deny {
+            return Err(Error::new(
+                "PermissionDenied",
+                format!("Denied: {} ({})", decision.reason, decision.source),
+            ));
+        }
+        if decision.effect == Effect::Ask {
+            self.approve_action(
+                action,
+                &format!("Read outside the working directory: {}", target.display()),
+            )?;
+        }
+        Ok(())
     }
 
     pub(super) fn write_text_output(&mut self, path: &Path, text: &str) -> Result<String, Error> {
@@ -427,77 +685,11 @@ impl ShellSession {
     }
 
     pub fn handle_permissions_command(&mut self, raw_args: &str) -> Result<String, Error> {
-        let trimmed = raw_args.trim().to_lowercase();
-        let words = trimmed.split_whitespace().collect::<Vec<_>>();
-        if matches!(words.as_slice(), [] | ["status"] | ["list"]) {
-            self.permission_store.refresh()?;
-        }
-        match words.as_slice() {
-            [] | ["status"] => Ok(format!(
-                "Permission gate mode: {}\nDeny, allow once, allow for this session, or allow permanently when available. No timeout or implicit approvals. Recorded grants match exact actions only. Session: {}; {} session / {} permanent grants.\nPermanent configuration: {}\nSession configuration: {}\n/sudo and --elevated still request native UAC or sudo separately.\n",
-                self.permission_mode,
-                self.permission_store.session_id(),
-                self.permission_store.grants(Scope::Session).len(),
-                self.permission_store.grants(Scope::Permanent).len(),
-                self.permission_store.path(Scope::Permanent).display(),
-                self.permission_store.path(Scope::Session).display(),
-            )),
-            ["prompt"] | ["ask"] | ["interactive"] => {
-                self.permission_mode = "prompt".to_owned();
-                Ok("Permission gate mode: prompt (sensitive actions require interactive approval).\n".to_owned())
-            }
-            ["list"] => {
-                let mut lines = vec![format!(
-                    "Recorded permissions (session {}):",
-                    self.permission_store.session_id()
-                )];
-                for scope in [Scope::Session, Scope::Permanent] {
-                    for grant in self.permission_store.grants(scope) {
-                        lines.push(format!(
-                            "{} {} {}",
-                            grant.short_id(),
-                            grant.scope.label(),
-                            self.redact_text(&grant.description)?
-                        ));
-                    }
-                }
-                if lines.len() == 1 {
-                    lines.push(
-                        "None. /permissions revoke ID or /permissions clear session|permanent|all."
-                            .to_owned(),
-                    );
-                }
-                Ok(format!("{}\n", lines.join("\n")))
-            }
-            ["revoke", prefix] => {
-                let count = self.permission_store.revoke(prefix, None)?;
-                Ok(format!("Revoked {count} permission grant(s).\n"))
-            }
-            ["revoke", scope, prefix] => {
-                let scope = Scope::parse(scope).ok_or_else(|| {
-                    Error::type_error("Use /permissions revoke [session|permanent] ID.")
-                })?;
-                let count = self.permission_store.revoke(prefix, Some(scope))?;
-                Ok(format!(
-                    "Revoked {count} {} permission grant(s).\n",
-                    scope.label()
-                ))
-            }
-            ["clear", scope] => {
-                let scope = if *scope == "all" {
-                    None
-                } else {
-                    Some(Scope::parse(scope).ok_or_else(|| {
-                        Error::type_error("Use /permissions clear session|permanent|all.")
-                    })?)
-                };
-                let count = self.permission_store.clear(scope)?;
-                Ok(format!("Cleared {count} permission grant(s).\n"))
-            }
-            _ => Err(Error::type_error(
-                "Use /permissions [status|prompt|list], /permissions revoke [session|permanent] ID, or /permissions clear session|permanent|all.",
-            )),
-        }
+        commands::permissions(self, raw_args)
+    }
+
+    pub fn handle_directory_command(&mut self, raw_args: &str) -> Result<String, Error> {
+        commands::directory(self, raw_args)
     }
 }
 
@@ -505,13 +697,15 @@ pub(super) async fn settle_permission(session: &mut ShellSession) -> Result<bool
     if session.pending_permission.is_none() {
         return Ok(true);
     }
-    let recorded = session.recorded_permission()?;
-    let answer = if let Some(grant) = &recorded {
-        println!(
-            "Using recorded {} permission {} (exact action only).",
-            grant.scope.label(),
-            grant.short_id()
-        );
+    let decision = session.resolve_pending()?;
+    if decision.effect == Effect::Deny {
+        session.pending_permission = None;
+        eprintln!("Denied: {} ({})", decision.reason, decision.source);
+        domain::put(&mut session.display, "state", Value::string("blocked"))?;
+        return Ok(false);
+    }
+    let answer = if decision.effect == Effect::Allow {
+        println!("Using {} permission.", decision.source);
         PermissionChoice::Once
     } else {
         let options = session
@@ -521,12 +715,12 @@ pub(super) async fn settle_permission(session: &mut ShellSession) -> Result<bool
             .unwrap_or_default();
         permission_menu(options)?
     };
-    let decision = if recorded.is_some() {
+    let result = if decision.effect == Effect::Allow {
         session.decide_permission(true).await
     } else {
         session.decide_permission_choice(answer).await
     };
-    let result = match decision {
+    let result = match result {
         Ok(result) => {
             print!("{result}");
             domain::put(
@@ -542,7 +736,7 @@ pub(super) async fn settle_permission(session: &mut ShellSession) -> Result<bool
             Ok(false)
         }
     };
-    if recorded.is_none() {
+    if decision.effect == Effect::Ask {
         session.suppress_empty_until =
             Some(std::time::Instant::now() + std::time::Duration::from_millis(500));
     }
@@ -578,5 +772,250 @@ mod tests {
             .options()
             .permanent
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn permission_rules_modes_and_directory_grants_are_explicit()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = std::env::temp_dir().join(format!(
+            "roster-permission-policy-{}",
+            crate::state::files::nonce()?
+        ));
+        let external = root.join("external");
+        let project = root.join("project");
+        crate::state::files::create_private_directories(&external)?;
+        crate::state::files::create_private_directories(&project)?;
+        let env = Value::object(vec![(
+            "ROSTER_MACHINE_HOME",
+            Value::string(&root.to_string_lossy()),
+        )]);
+        let mut session = ShellSession::new(&project, &root, &env, false)?;
+        assert!(
+            session
+                .handle_permissions_command("allow Shell(git status*) --scope session")?
+                .contains("Recorded ALLOW")
+        );
+        assert!(
+            session
+                .handle_permissions_command("test Shell(git status --short)")?
+                .contains("Decision: ALLOW")
+        );
+        assert!(
+            session
+                .handle_permissions_command("ask Shell(git status*) --scope project")?
+                .contains("Recorded ASK")
+        );
+        assert!(
+            session
+                .handle_permissions_command("test Shell(git status)")?
+                .contains("Decision: ASK")
+        );
+        assert!(
+            session
+                .handle_permissions_command("deny Shell(git status*) --scope machine")?
+                .contains("Recorded DENY")
+        );
+        assert!(
+            session
+                .handle_permissions_command("test Shell(git status)")?
+                .contains("Decision: DENY")
+        );
+        assert!(
+            session
+                .handle_permissions_command("rules")?
+                .contains("deny > ask > allow")
+        );
+        assert!(
+            session
+                .handle_permissions_command("mode read-only")?
+                .contains("read-only")
+        );
+        assert!(
+            session
+                .handle_permissions_command(&format!(
+                    "test Read \"{}\"",
+                    external.join("file").display()
+                ))?
+                .contains("Decision: ASK")
+        );
+        assert!(
+            session
+                .handle_permissions_command("test Write(src/lib.rs)")?
+                .contains("Decision: DENY")
+        );
+        assert!(
+            session
+                .handle_permissions_command("mode accept-edits")?
+                .contains("accept-edits")
+        );
+        assert!(
+            session
+                .handle_permissions_command("test Write(src/lib.rs)")?
+                .contains("Decision: ALLOW")
+        );
+        assert!(
+            session
+                .handle_permissions_command("test Delete(src/lib.rs)")?
+                .contains("Decision: ASK")
+        );
+        assert!(
+            session
+                .handle_permissions_command("mode prompt")?
+                .contains("prompt")
+        );
+        assert!(
+            session
+                .handle_permissions_command("sandbox")?
+                .contains("does not prove containment")
+        );
+        assert!(
+            session
+                .handle_permissions_command("sandbox host-approved")
+                .is_err()
+        );
+        assert!(session.handle_permissions_command("auto").is_err());
+        assert!(session.handle_permissions_command("always").is_err());
+        assert!(
+            session
+                .handle_permissions_command("allow Shell(*)")
+                .is_err()
+        );
+        assert!(
+            session
+                .handle_permissions_command("test fs:write agent-policy.yml")?
+                .contains("Decision: DENY")
+        );
+        assert!(
+            session
+                .handle_permissions_command("test Read(agent-policy.yml)")?
+                .contains("Decision: ALLOW")
+        );
+        assert!(
+            session
+                .handle_permissions_command("test --json Shell(git status)")?
+                .contains("\"effect\":\"DENY\"")
+        );
+        assert!(
+            session
+                .handle_permissions_command("allow Read(src/**) --scope project --session")
+                .is_err()
+        );
+        assert!(
+            session
+                .handle_permissions_command("test cmd:host rm -rf /")?
+                .contains("Decision: DENY")
+        );
+        assert!(
+            session
+                .handle_directory_command(&format!(
+                    "add \"{}\" --read-only --scope session",
+                    external.display()
+                ))?
+                .contains("read-only")
+        );
+        assert!(
+            session
+                .handle_permissions_command(&format!(
+                    "test Read \"{}\"",
+                    external.join("file").display()
+                ))?
+                .contains("Decision: ALLOW")
+        );
+        assert!(
+            session
+                .handle_permissions_command(&format!(
+                    "test Write \"{}\"",
+                    external.join("file").display()
+                ))?
+                .contains("Decision: ASK")
+        );
+        assert!(
+            session
+                .handle_directory_command(&format!("remove \"{}\"", external.display()))?
+                .contains("Revoked 1")
+        );
+        assert!(
+            session
+                .handle_permissions_command(&format!(
+                    "test Read \"{}\"",
+                    external.join("file").display()
+                ))?
+                .contains("Decision: ASK")
+        );
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn exec_and_directory_aliases_share_the_permission_gate()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = std::env::temp_dir().join(format!(
+            "roster-permission-alias-{}",
+            crate::state::files::nonce()?
+        ));
+        let project = root.join("project");
+        let external = root.join("external");
+        crate::state::files::create_private_directories(&project)?;
+        crate::state::files::create_private_directories(&external)?;
+        let env = Value::object(vec![(
+            "ROSTER_MACHINE_HOME",
+            Value::string(&root.to_string_lossy()),
+        )]);
+        let mut session = ShellSession::new(&project, &root, &env, false)?;
+        session.handle_permissions_command(
+            "allow Shell(echo roster-permission-proof) --scope session",
+        )?;
+        assert!(
+            matches!(session.dispatch_line("/exec echo roster-permission-proof").await?, crate::shell::ShellAction::Continue(ref out) if out.contains("Permission Granted"))
+        );
+        assert!(
+            session
+                .decide_permission(true)
+                .await?
+                .contains("roster-permission-proof")
+        );
+        assert!(
+            matches!(session.dispatch_line(&format!("/add-dir \"{}\" --read-only --scope session", external.display())).await?, crate::shell::ShellAction::Continue(ref out) if out.contains("Granted session read-only"))
+        );
+        assert!(
+            session
+                .handle_permissions_command("test --json Git(status)")?
+                .contains("\"effect\":\"ALLOW\"")
+        );
+        session.handle_permissions_command("deny Git(status) --scope session")?;
+        assert!(session.dispatch_line("/git status").await.is_err());
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn ask_rules_override_exact_grants_and_deny_stops_execution()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = std::env::temp_dir().join(format!(
+            "roster-permission-precedence-{}",
+            crate::state::files::nonce()?
+        ));
+        crate::state::files::create_private_directories(&root)?;
+        let env = Value::object(vec![(
+            "ROSTER_MACHINE_HOME",
+            Value::string(&root.to_string_lossy()),
+        )]);
+        let mut session = ShellSession::new(&root, &root, &env, false)?;
+        session.dispatch_line("/fs mkdir allowed").await?;
+        session
+            .decide_permission_choice(PermissionChoice::Permanent)
+            .await?;
+        session.handle_permissions_command("ask Write(allowed) --scope project")?;
+        assert!(
+            matches!(session.dispatch_line("/fs mkdir allowed").await?, crate::shell::ShellAction::Continue(ref out) if out.contains("Permission Required"))
+        );
+        assert!(session.decide_permission(false).await?.contains("Denied"));
+        session.handle_permissions_command("deny Write(allowed) --scope session")?;
+        assert!(
+            matches!(session.dispatch_line("/fs mkdir allowed").await?, crate::shell::ShellAction::Continue(ref out) if out.contains("Permission Denied"))
+        );
+        assert!(session.decide_permission(true).await.is_err());
+        fs::remove_dir_all(root)?;
+        Ok(())
     }
 }

@@ -168,10 +168,13 @@ impl ShellSession {
                     "Project checks are disabled by tools.run_test.",
                 ));
             }
-            self.approve_operation(&format!(
-                "Execute project code: {name} in {}",
-                root.display()
-            ))?;
+            self.approve_action(
+                crate::shell::permissions::policy::Action::new(
+                    crate::shell::permissions::policy::Kind::Tool,
+                    format!("check:{name}"),
+                ),
+                &format!("Execute project code: {name} in {}", root.display()),
+            )?;
         }
         let mut command = check.command(root, &self.environment)?;
         let limits = process::Limits {

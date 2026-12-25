@@ -62,6 +62,7 @@ impl PermissionOptions {
 struct PermissionInput {
     selected: usize,
     options: PermissionOptions,
+    help: bool,
     pasting: bool,
     pending: Vec<u8>,
 }
@@ -71,6 +72,7 @@ impl PermissionInput {
         Self {
             selected: 0,
             options,
+            help: false,
             pasting: false,
             pending: Vec::new(),
         }
@@ -87,6 +89,17 @@ impl PermissionInput {
                 break;
             }
         }
+    }
+
+    fn select_edge(&mut self, first: bool) {
+        self.selected = if first {
+            0
+        } else {
+            (0..4)
+                .rev()
+                .find(|index| self.options.enabled(*index))
+                .unwrap_or(0)
+        };
     }
 }
 
@@ -118,6 +131,24 @@ impl PermissionInput {
                     self.pending.drain(..index);
                     return None;
                 }
+                if rest.starts_with(b"\x1b[H")
+                    || rest.starts_with(b"\x1b[1~")
+                    || rest.starts_with(b"\x1b[7~")
+                {
+                    let advance = if rest.starts_with(b"\x1b[H") { 3 } else { 4 };
+                    self.select_edge(true);
+                    index += advance;
+                    continue;
+                }
+                if rest.starts_with(b"\x1b[F")
+                    || rest.starts_with(b"\x1b[4~")
+                    || rest.starts_with(b"\x1b[8~")
+                {
+                    let advance = if rest.starts_with(b"\x1b[F") { 3 } else { 4 };
+                    self.select_edge(false);
+                    index += advance;
+                    continue;
+                }
                 if rest.starts_with(b"\x1b[A")
                     || rest.starts_with(b"\x1b[Z")
                     || rest.starts_with(b"\x1b[1;5A")
@@ -147,6 +178,7 @@ impl PermissionInput {
             }
             match byte {
                 b'\t' => self.move_selection(true),
+                b'?' | b'h' | b'H' => self.help = !self.help,
                 b'1' | b'n' | b'N' => {
                     self.pending.clear();
                     return Some(PermissionChoice::Deny);
@@ -159,11 +191,19 @@ impl PermissionInput {
                     self.pending.clear();
                     return Some(PermissionChoice::Session);
                 }
+                b's' | b'S' if self.options.session => {
+                    self.pending.clear();
+                    return Some(PermissionChoice::Session);
+                }
                 b'4' if self.options.permanent => {
                     self.pending.clear();
                     return Some(PermissionChoice::Permanent);
                 }
-                b'\r' | b'\n' => {
+                b'a' | b'A' if self.options.permanent => {
+                    self.pending.clear();
+                    return Some(PermissionChoice::Permanent);
+                }
+                b' ' | b'\r' | b'\n' => {
                     let choice = PermissionChoice::from_index(self.selected);
                     self.pending.clear();
                     return Some(choice);
@@ -185,8 +225,15 @@ pub(in crate::shell) fn permission_hint(options: PermissionOptions) -> String {
     if options.permanent {
         choices.push("4 Allow permanently");
     }
+    let keys = if options.permanent {
+        "1-4 (n/y/s/a)"
+    } else if options.session {
+        "1-3 (n/y/s)"
+    } else {
+        "1-2 (n/y)"
+    };
     format!(
-        "Select with Up/Down then Enter, or press {} directly. Ctrl+C denies.",
+        "{}\nUp/Down then Enter, or press {keys}. Esc/Ctrl+C denies; ? help.",
         choices.join(" | ")
     )
 }
@@ -196,6 +243,7 @@ fn permission_frame(
     options: PermissionOptions,
     color: bool,
     columns: usize,
+    help: bool,
 ) -> String {
     let fit = |text: &str| {
         text.chars()
@@ -224,9 +272,19 @@ fn permission_frame(
         lines.push(styled);
     }
     lines[0] = fit(&lines[0]);
-    lines.push(fit(
-        "Up/Down select | Enter confirm | 1-4 direct | Ctrl+C deny",
-    ));
+    let keys = if options.permanent {
+        "1-4 or n/y/s/a"
+    } else if options.session {
+        "1-3 or n/y/s"
+    } else {
+        "1-2 or n/y"
+    };
+    let hint = format!("Up/Down select | Enter confirm | {keys} | ? help | Esc deny");
+    lines.push(fit(if help {
+        "Once: not saved | Session: process | Permanent: machine | Esc/Ctrl+C deny"
+    } else {
+        &hint
+    }));
     lines.join("\r\n")
 }
 
@@ -270,7 +328,13 @@ pub(in crate::shell) fn permission_menu(
     let color = std::env::var_os("NO_COLOR").is_none();
     let mut painted = false;
     loop {
-        let frame = permission_frame(input.selected, options, color, super::terminal_columns());
+        let frame = permission_frame(
+            input.selected,
+            options,
+            color,
+            super::terminal_columns(),
+            input.help,
+        );
         let prefix = if painted { "\x1b[5A\r" } else { "" };
         let sequence = format!(
             "{prefix}\x1b[2K\x1b[?2026h{}\x1b[?2026l",
@@ -281,7 +345,15 @@ pub(in crate::shell) fn permission_menu(
             .and_then(|()| stdout.flush())
             .map_err(failure)?;
         painted = true;
-        if let Some(answer) = input.feed(&guard.read_chunk()?) {
+        let chunk = guard.read_chunk()?;
+        if chunk == b"\x1b" {
+            let clear = "\x1b[5A\r\x1b[J";
+            writeln!(stdout, "{clear}Decision: Deny.")
+                .and_then(|()| stdout.flush())
+                .map_err(failure)?;
+            return Ok(PermissionChoice::Deny);
+        }
+        if let Some(answer) = input.feed(&chunk) {
             let clear = "\x1b[5A\r\x1b[J";
             writeln!(stdout, "{clear}Decision: {}.", answer.label())
                 .and_then(|()| stdout.flush())
@@ -341,8 +413,27 @@ mod tests {
         assert_eq!(input.feed(b"4"), None);
         assert_eq!(input.feed(b"\x1b[A"), None);
         assert_eq!(input.feed(b"\r"), Some(PermissionChoice::Session));
-        let frame = permission_frame(3, disabled, false, 80);
+        let frame = permission_frame(3, disabled, false, 80, false);
         assert!(frame.contains("4. Allow permanently (unavailable for this action)"));
-        assert!(frame.contains("1-4 direct"));
+        assert!(frame.contains("1-3 or n/y/s"));
+        assert!(permission_frame(0, options, false, 80, false).contains("1-4 or n/y/s/a"));
+        assert!(permission_hint(options).lines().all(|line| line.len() < 80));
+        assert_eq!(
+            PermissionInput::new(options).feed(b"s"),
+            Some(PermissionChoice::Session)
+        );
+        assert_eq!(
+            PermissionInput::new(options).feed(b"a"),
+            Some(PermissionChoice::Permanent)
+        );
+        let mut input = PermissionInput::new(options);
+        assert_eq!(input.feed(b"?"), None);
+        assert!(input.help);
+        assert_eq!(input.feed(b"\x1b[F"), None);
+        assert_eq!(input.feed(b"\r"), Some(PermissionChoice::Permanent));
+        let mut input = PermissionInput::new(options);
+        assert_eq!(input.feed(b"\x1b[F"), None);
+        assert_eq!(input.feed(b"\x1b[H"), None);
+        assert_eq!(input.feed(b" "), Some(PermissionChoice::Deny));
     }
 }

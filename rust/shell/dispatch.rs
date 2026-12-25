@@ -178,9 +178,20 @@ impl ShellSession {
                 .map(ShellAction::Continue),
             Intent::Workspace(request) => {
                 if request.read_only() && !request.outside_read(&self.cwd)? {
-                    request
-                        .execute(&self.cancellation.token())
-                        .map(ShellAction::Continue)
+                    let decision = self.evaluate_actions(&request.permission_actions())?;
+                    if decision.effect == crate::shell::permissions::policy::Effect::Deny {
+                        Err(Error::new(
+                            "PermissionDenied",
+                            format!("Denied: {} ({})", decision.reason, decision.source),
+                        ))
+                    } else if decision.effect == crate::shell::permissions::policy::Effect::Ask {
+                        self.request_permission(PendingPermission::Workspace(request))
+                            .map(ShellAction::Continue)
+                    } else {
+                        request
+                            .execute(&self.cancellation.token())
+                            .map(ShellAction::Continue)
+                    }
                 } else {
                     self.request_permission(PendingPermission::Workspace(request))
                         .map(ShellAction::Continue)
@@ -249,7 +260,7 @@ impl ShellSession {
         Ok(ShellAction::Continue(String::new()))
     }
 
-    fn request_shell_command(&mut self, cmd: &str) -> Result<ShellAction, Error> {
+    pub(super) fn request_shell_command(&mut self, cmd: &str) -> Result<ShellAction, Error> {
         if cmd.is_empty() {
             return Err(Error::type_error("Use !<command> to run a shell command."));
         }

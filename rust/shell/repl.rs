@@ -114,12 +114,16 @@ pub async fn run_prompt(
     };
     if session.pending_permission.is_some() {
         print!("{output}");
-        let choice = if let Some(grant) = session.recorded_permission()? {
-            println!(
-                "Using recorded {} permission {} (exact action only).",
-                grant.scope.label(),
-                grant.short_id()
-            );
+        let decision = session.resolve_pending()?;
+        if decision.effect == crate::shell::permissions::policy::Effect::Deny {
+            session.pending_permission = None;
+            return Err(Error::new(
+                "PermissionDenied",
+                format!("Denied: {} ({})", decision.reason, decision.source),
+            ));
+        }
+        let choice = if decision.effect == crate::shell::permissions::policy::Effect::Allow {
+            println!("Using {} permission.", decision.source);
             PermissionChoice::Once
         } else {
             let options = session

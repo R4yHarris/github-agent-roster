@@ -224,6 +224,19 @@ impl ShellSession {
             repos,
             &self.environment,
         );
+        if let Err(error) = self.approve_action(
+            crate::shell::permissions::policy::Action::new(
+                crate::shell::permissions::policy::Kind::Git,
+                if op.is_empty() { "deep-audit" } else { &op },
+            ),
+            &format!(
+                "Inspect Git {} in {}",
+                if op.is_empty() { "deep-audit" } else { &op },
+                target_dir.display()
+            ),
+        ) {
+            return self.block_tool(error);
+        }
         if op == "deep_audit" || op.is_empty() {
             let inspected;
             let targets = if let Some(found) = repos.iter().find(|r| {
@@ -301,14 +314,30 @@ impl ShellSession {
         };
         if request.read_only() {
             match request.outside_read(&self.cwd) {
-                Ok(false) => match request.execute(&self.cancellation.token()) {
-                    Ok(output) => {
-                        return Value::object(vec![
-                            ("status", Value::string("ok")),
-                            ("output", Value::string(&output)),
-                        ])
-                        .json();
+                Ok(false) => match self.evaluate_actions(&request.permission_actions()) {
+                    Ok(decision)
+                        if decision.effect == crate::shell::permissions::policy::Effect::Deny =>
+                    {
+                        return self.block_tool(Error::new(
+                            "PermissionDenied",
+                            format!("Denied: {} ({})", decision.reason, decision.source),
+                        ));
                     }
+                    Ok(decision)
+                        if decision.effect == crate::shell::permissions::policy::Effect::Allow =>
+                    {
+                        match request.execute(&self.cancellation.token()) {
+                            Ok(output) => {
+                                return Value::object(vec![
+                                    ("status", Value::string("ok")),
+                                    ("output", Value::string(&output)),
+                                ])
+                                .json();
+                            }
+                            Err(error) => return self.block_tool(error),
+                        }
+                    }
+                    Ok(_) => {}
                     Err(error) => return self.block_tool(error),
                 },
                 Err(error) => return self.block_tool(error),
