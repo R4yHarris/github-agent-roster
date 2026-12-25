@@ -3,6 +3,7 @@ use crate::shell::ask::{AskMode, WorkspacePlan};
 use crate::shell::banner::current_branch;
 use crate::shell::configuration::endpoint_host;
 use crate::shell::permissions::PendingPermission;
+use crate::shell::permissions::store::PermissionStore;
 use crate::shell::terminal::LiveRunInputGuard;
 use crate::shell::{ShellHistory, clean_display};
 use crate::state::redaction;
@@ -68,6 +69,8 @@ pub struct ShellSession {
     pub pending_secret: Option<String>,
     pub pending_retry_command: Option<String>,
     pub(super) pending_permission: Option<PendingPermission>,
+    pub(super) permission_store: PermissionStore,
+    pub(super) suppress_empty_until: Option<std::time::Instant>,
     pub(super) verbosity: Verbosity,
     pub permission_mode: String,
     pub pending_clarification: Option<String>,
@@ -162,6 +165,11 @@ impl ShellSession {
         if let Err(error) = history.read_existing() {
             eprintln!("Could not load shell history: {}", error.message);
         }
+        let permission_root = config::machine_config_root(Some(environment))?
+            .unwrap_or_else(|| history_root.clone())
+            .join(".roster");
+        let permission_store =
+            PermissionStore::open(&permission_root, &crate::state::files::nonce()?)?;
         let debug = crate::diagnostics::DebugLog::new(
             Some(environment),
             if debug_enabled { Some(true) } else { None },
@@ -183,6 +191,8 @@ impl ShellSession {
             pending_secret: None,
             pending_retry_command: None,
             pending_permission: None,
+            permission_store,
+            suppress_empty_until: None,
             permission_mode: "prompt".to_owned(),
             verbosity: Verbosity::Normal,
             pending_clarification: None,

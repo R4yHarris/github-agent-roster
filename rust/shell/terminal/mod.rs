@@ -14,7 +14,9 @@ use std::path::Path;
 pub(super) use busy::LiveRunInputGuard;
 #[cfg(test)]
 pub(super) use busy::route_busy;
-pub(super) use consent::permission_menu;
+pub(super) use consent::{
+    PermissionChoice, PermissionOptions, flush_permission_input, permission_hint, permission_menu,
+};
 #[cfg(test)]
 pub(super) use editor::format_multiline_editor_repaint;
 pub(super) use screen::ScreenGuard;

@@ -386,7 +386,13 @@ fn natural_copy(cwd: &Path, text: &str) -> Result<Option<(Operation, PathBuf)>, 
 }
 
 fn destination_for(source: &Path, mut target: PathBuf) -> PathBuf {
-    if target.is_dir() {
+    if target.is_dir()
+        && !target.file_name().is_some_and(|name| {
+            source
+                .file_name()
+                .is_some_and(|source| name.eq_ignore_ascii_case(source))
+        })
+    {
         if let Some(name) = source.file_name() {
             target.push(name);
         }
@@ -712,7 +718,12 @@ impl Request {
             natural_root(cwd, text)?
         };
         let mut operations = Vec::new();
-        if let Some((copy, _)) = copy {
+        if let Some((mut copy, _)) = copy {
+            if (init || worktree)
+                && let Operation::Copy(request) = &mut copy
+            {
+                request.for_setup();
+            }
             operations.push(copy);
         }
         if init {
@@ -761,7 +772,7 @@ impl Request {
                 Operation::Mkdir(path) => format!("Create directory {}.", path.display()),
                 Operation::GitInit(root) => format!("Initialize Git in {} (main branch if new; existing history is preserved).", root.display()),
                 Operation::GitStatus(root) => format!("Read Git status in {}.", root.display()),
-                Operation::Worktree { root, branch, path } => format!("Create worktree {} from {} (branch {}). An empty baseline commit is created only if HEAD is missing; no untracked files are staged.", path.display(), root.display(), branch),
+                Operation::Worktree { root, branch, path } => format!("Create worktree {} from {} (branch {}). An occupied default path is preserved and a numbered alternative is used. An empty baseline commit is created only if HEAD is missing; no untracked files are staged.", path.display(), root.display(), branch),
                 Operation::Worktrees(root) => format!("List Git worktrees in {}.", root.display()),
                 Operation::Read(path) => format!("Read file {}.", path.display()),
                 Operation::CopyFile { source, target } => format!("Copy file {} to {} without overwrite.", source.display(), target.display()),
@@ -773,6 +784,31 @@ impl Request {
             });
         }
         lines.join("\n")
+    }
+
+    pub(super) fn permission_key(&self) -> String {
+        let operations = self
+            .operations
+            .iter()
+            .map(|operation| {
+                let mut value = operation.value();
+                if let Value::Object(entries) = &mut value {
+                    entries.retain(|(key, _)| {
+                        !matches!(
+                            key.to_utf8().ok().as_deref(),
+                            Some("content" | "old" | "new")
+                        )
+                    });
+                }
+                value
+            })
+            .collect();
+        Value::object(vec![
+            ("kind", Value::string("workspace")),
+            ("elevated", Value::Boolean(self.elevated)),
+            ("operations", Value::Array(operations)),
+        ])
+        .json()
     }
 
     pub(super) fn from_tool(cwd: &Path, args: ToolArgs) -> Result<Self, Error> {
@@ -891,7 +927,12 @@ impl Request {
         let mut output = Vec::new();
         for operation in &self.operations {
             token.check()?;
-            output.push(operation.execute(token)?);
+            output.push(
+                operation
+                    .execute(token)?
+                    .trim_end_matches(['\r', '\n'])
+                    .to_owned(),
+            );
         }
         Ok(format!("{}\n", output.join("\n")))
     }
@@ -1039,6 +1080,108 @@ fn successful_git(root: &Path, args: &[&str]) -> Result<String, Error> {
 
 fn git_success(root: &Path, args: &[&str]) -> Result<bool, Error> {
     Ok(git(root, args)?.status.success())
+}
+
+fn registered_worktrees(root: &Path) -> Result<Vec<(String, Option<String>)>, Error> {
+    let output = successful_git(root, &["worktree", "list", "--porcelain"])?;
+    let mut entries = Vec::new();
+    let mut current = None;
+    for line in output.lines() {
+        if let Some(path) = line.strip_prefix("worktree ") {
+            if let Some(entry) = current.take() {
+                entries.push(entry);
+            }
+            current = Some((path.to_owned(), None));
+        } else if let Some(branch) = line.strip_prefix("branch refs/heads/")
+            && let Some((_, current_branch)) = current.as_mut()
+        {
+            *current_branch = Some(branch.to_owned());
+        } else if line == "detached"
+            && let Some((_, branch)) = current.as_mut()
+        {
+            *branch = None;
+        }
+    }
+    if let Some(entry) = current {
+        entries.push(entry);
+    }
+    Ok(entries)
+}
+
+fn same_git_path(root: &Path, registered: &str, target: &Path) -> bool {
+    let normalize = |path: &str| {
+        let normalized = path.trim_matches('"').replace('\\', "/");
+        if cfg!(windows) {
+            normalized.to_ascii_lowercase()
+        } else {
+            normalized
+        }
+    };
+    normalize(registered) == normalize(&git_argument(root, target))
+}
+
+fn registered_path(root: &Path, registered: &str) -> PathBuf {
+    let registered = registered.trim_matches('"');
+    if cfg!(windows)
+        && let Some((distro, _)) = wsl_parts(root)
+        && registered.starts_with('/')
+        && !registered.starts_with("//")
+    {
+        return PathBuf::from(format!(
+            r"\\wsl.localhost\{}\{}",
+            distro,
+            registered.trim_start_matches('/').replace('/', "\\")
+        ));
+    }
+    PathBuf::from(registered)
+}
+
+fn within_root(root: &Path, path: &Path) -> bool {
+    let normalize = |path: &Path| {
+        let normalized = path.to_string_lossy().replace('\\', "/");
+        if cfg!(windows) {
+            normalized.to_ascii_lowercase()
+        } else {
+            normalized
+        }
+    };
+    let root = normalize(root);
+    let path = normalize(path);
+    path == root || path.starts_with(&format!("{}/", root.trim_end_matches('/')))
+}
+
+fn managed_worktree_path(root: &Path, branch: &str, path: &Path) -> bool {
+    let name = branch.rsplit('/').next().unwrap_or(branch);
+    path.parent() == Some(root.join(".worktrees").as_path())
+        && path
+            .file_name()
+            .is_some_and(|file| file.eq_ignore_ascii_case(name))
+}
+
+fn available_worktree_path(path: &Path) -> Result<PathBuf, Error> {
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| Error::type_error("Worktree path requires a name."))?;
+    for index in 2..=100 {
+        let candidate = path.with_file_name(format!("{name}-{index}"));
+        match fs::symlink_metadata(&candidate) {
+            Ok(_) => continue,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(candidate),
+            Err(error) => {
+                return Err(secure::io_error(
+                    "Inspect worktree destination",
+                    &candidate,
+                    error,
+                ));
+            }
+        }
+    }
+    Err(Error::type_error(format!(
+        "Worktree destinations {}-2 through {}-100 already exist; choose a new path explicitly.",
+        path.display(),
+        path.display()
+    )))
 }
 
 fn protected_path(path: &Path) -> bool {
@@ -1599,11 +1742,28 @@ impl Operation {
                         format!("Git target directory does not exist: {}", root.display()),
                     ));
                 }
-                if root.join(".git").exists() {
-                    return Ok(format!(
-                        "Git repository already initialized at {}.",
-                        root.display()
-                    ));
+                let git = root.join(".git");
+                match fs::symlink_metadata(&git) {
+                    Ok(metadata) => {
+                        if secure::linked(&metadata) || !metadata.is_dir() {
+                            return Err(Error::type_error(
+                                "Git target metadata is linked or not a standalone repository.",
+                            ));
+                        }
+                        if !git.join("HEAD").is_file() || !git.join("objects").is_dir() {
+                            return Err(Error::type_error(
+                                "Git metadata exists but is incomplete; inspect it before retrying.",
+                            ));
+                        }
+                        return Ok(format!(
+                            "Git repository already initialized at {}.",
+                            root.display()
+                        ));
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        return Err(secure::io_error("Inspect Git metadata", &git, error));
+                    }
                 }
                 successful_git(root, &["init", "-b", "main"])?;
                 Ok(format!(
@@ -1648,20 +1808,65 @@ impl Operation {
                         format!("Initialize Git first: {}", root.display()),
                     ));
                 }
-                if path.exists() {
-                    let list = successful_git(root, &["worktree", "list", "--porcelain"])?;
-                    let normalized = path.to_string_lossy().replace('\\', "/");
-                    if list.lines().any(|line| {
-                        line.strip_prefix("worktree ").is_some_and(|entry| {
-                            entry.replace('\\', "/").eq_ignore_ascii_case(&normalized)
-                        })
-                    }) {
-                        return Ok(format!("Worktree already exists at {}.", path.display()));
+                let registered = registered_worktrees(root)?;
+                if let Some((_entry, registered_branch)) = registered
+                    .iter()
+                    .find(|(entry, _)| same_git_path(root, entry, path))
+                {
+                    if registered_branch.as_deref() == Some(branch.as_str())
+                        && path.join(".git").exists()
+                        && git_success(path, &["rev-parse", "--is-inside-work-tree"])?
+                    {
+                        return Ok(format!(
+                            "Worktree already registered at {} (branch {}).",
+                            path.display(),
+                            branch
+                        ));
                     }
-                    return Err(Error::type_error(format!(
-                        "Worktree destination already exists: {}",
-                        path.display()
-                    )));
+                    if registered_branch
+                        .as_deref()
+                        .is_some_and(|found| found != branch)
+                    {
+                        return Err(Error::type_error(format!(
+                            "Worktree {} is registered to branch {}; requested {}. Nothing was overwritten.",
+                            path.display(),
+                            registered_branch.as_deref().unwrap_or("-"),
+                            branch
+                        )));
+                    }
+                }
+                if let Some((entry, _)) = registered.iter().find(|(entry, found)| {
+                    found.as_deref() == Some(branch.as_str()) && !same_git_path(root, entry, root)
+                }) {
+                    let existing = registered_path(root, entry);
+                    if !within_root(root, &existing)
+                        || !existing.join(".git").exists()
+                        || !git_success(&existing, &["rev-parse", "--is-inside-work-tree"])?
+                    {
+                        return Err(Error::type_error(format!(
+                            "Branch {branch} is registered at {} but that worktree is missing, linked outside this repository or stale. Inspect it before retrying; nothing was overwritten.",
+                            entry
+                        )));
+                    }
+                    return Ok(format!(
+                        "Using existing worktree {} (branch {}). Requested destination was preserved.",
+                        entry, branch
+                    ));
+                }
+                let mut destination = path.clone();
+                let mut recovered = None;
+                if path
+                    .try_exists()
+                    .map_err(|e| secure::io_error("Inspect worktree destination", path, e))?
+                {
+                    if !managed_worktree_path(root, branch, path) {
+                        return Err(Error::type_error(format!(
+                            "Worktree destination already exists: {}. Choose a new --path; nothing was overwritten.",
+                            path.display()
+                        )));
+                    }
+                    destination = available_worktree_path(path)?;
+                    recovered = Some(path.clone());
                 }
                 if !git_success(root, &["rev-parse", "--verify", "HEAD"])? {
                     if !git_success(root, &["diff", "--cached", "--quiet"])? {
@@ -1684,11 +1889,11 @@ impl Operation {
                     )?;
                 }
                 crate::shell::ensure_repo_git_exclude(root)?;
-                if let Some(parent) = path.parent() {
+                if let Some(parent) = destination.parent() {
                     fs::create_dir_all(parent)
                         .map_err(|e| secure::io_error("Create worktree parent", parent, e))?;
                 }
-                let path_string = git_argument(root, path);
+                let path_string = git_argument(root, &destination);
                 let branch_exists = git_success(
                     root,
                     &[
@@ -1703,9 +1908,17 @@ impl Operation {
                 } else {
                     successful_git(root, &["worktree", "add", "-b", branch, &path_string])?;
                 }
+                if let Some(preserved) = recovered {
+                    return Ok(format!(
+                        "Created worktree {} (branch {}). Existing unregistered destination {} was preserved. No remote or publication was used.",
+                        destination.display(),
+                        branch,
+                        preserved.display()
+                    ));
+                }
                 Ok(format!(
                     "Created worktree {} (branch {}). No remote or publication was used.",
-                    path.display(),
+                    destination.display(),
                     branch
                 ))
             }
@@ -1758,6 +1971,202 @@ mod tests {
         assert!(git_success(&copied, &["rev-parse", "--verify", "HEAD"])?);
         assert!(successful_git(&copied, &["status", "--porcelain"])?.contains("README.md"));
         assert!(successful_git(&copied, &["ls-files"])?.is_empty());
+        assert!(
+            request
+                .execute(&token)?
+                .contains("Worktree already registered")
+        );
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn copied_worktree_collision_is_preserved_and_retry_reuses_the_recovered_worktree()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = fixture()?;
+        let source = root.join("Barberlytics");
+        let parent = root.join("destination");
+        let target = parent.join("Barberlytics");
+        files::create_private_directories(
+            &source.join(".worktrees").join("rust-backend-migration"),
+        )?;
+        files::create_private_directories(
+            &target.join(".worktrees").join("rust-backend-migration"),
+        )?;
+        fs::write(source.join("README.md"), "planning\n")?;
+        fs::write(
+            source
+                .join(".worktrees")
+                .join("rust-backend-migration")
+                .join("source.txt"),
+            "source state",
+        )?;
+        fs::write(target.join("README.md"), "planning\n")?;
+        fs::write(
+            target
+                .join(".worktrees")
+                .join("rust-backend-migration")
+                .join("preserved.txt"),
+            "copied state",
+        )?;
+        let text = format!(
+            "Copy the repository from \"{}\" to \"{}\" and then git init it and facilitate a worktree and branch for the next ask: Convert the backend to Rust.",
+            source.display(),
+            parent.display()
+        );
+        let request = Request::parse(&root, &text)?.ok_or("missing request")?;
+        assert_eq!(request.operations.len(), 3);
+        let token = crate::cancel::CancellationSource::default().token();
+        let output = request.execute(&token)?;
+        assert!(output.contains("verified copy; resuming"));
+        assert!(output.contains("Existing unregistered destination"));
+        assert!(
+            target
+                .join(".worktrees")
+                .join("rust-backend-migration")
+                .join("preserved.txt")
+                .is_file()
+        );
+        assert!(
+            target
+                .join(".worktrees")
+                .join("rust-backend-migration-2")
+                .join(".git")
+                .is_file()
+        );
+        assert!(
+            !target
+                .join(".worktrees")
+                .join("rust-backend-migration-2")
+                .join("source.txt")
+                .exists()
+        );
+        let retry = Request::parse(&root, &text)?
+            .ok_or("missing retry")?
+            .execute(&token)?;
+        assert!(retry.contains("Using existing worktree"));
+        assert!(
+            target
+                .join(".worktrees")
+                .join("rust-backend-migration")
+                .join("preserved.txt")
+                .is_file()
+        );
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn setup_copy_refuses_a_different_existing_destination()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = fixture()?;
+        let source = root.join("source").join("Barberlytics");
+        let target = root.join("target").join("Barberlytics");
+        files::create_private_directories(&source)?;
+        files::create_private_directories(&target)?;
+        fs::write(source.join("README.md"), "source")?;
+        fs::write(target.join("README.md"), "target")?;
+        let mut copy = local_copy::Request::directory_paths(source, target.clone())?;
+        copy.for_setup();
+        let token = crate::cancel::CancellationSource::default().token();
+        assert!(copy.execute(false, &token).is_err());
+        assert_eq!(fs::read_to_string(target.join("README.md"))?, "target");
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn fresh_setup_skips_source_worktree_state_and_explicit_collisions_are_refused()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = fixture()?;
+        let source = root.join("Barberlytics");
+        let parent = root.join("destination");
+        files::create_private_directories(&source.join(".worktrees").join("old"))?;
+        files::create_private_directories(&parent)?;
+        fs::write(source.join("README.md"), "planning\n")?;
+        fs::write(
+            source.join(".worktrees").join("old").join("private.txt"),
+            "source state",
+        )?;
+        let text = format!(
+            "Copy the repository from \"{}\" to \"{}\" and then git init it and facilitate a worktree and branch for the next ask: Convert the backend to Rust.",
+            source.display(),
+            parent.display()
+        );
+        let request = Request::parse(&root, &text)?.ok_or("missing request")?;
+        let token = crate::cancel::CancellationSource::default().token();
+        let output = request.execute(&token)?;
+        assert!(output.contains("Roster-managed .worktrees"));
+        let target = parent.join("Barberlytics");
+        assert!(
+            target
+                .join(".worktrees")
+                .join("rust-backend-migration")
+                .join(".git")
+                .is_file()
+        );
+        assert!(!target.join(".worktrees").join("old").exists());
+        let occupied = root.join("explicit");
+        fs::create_dir(&occupied)?;
+        let explicit = worktree(&target, "other", None, Some(&occupied.to_string_lossy()))?;
+        assert!(explicit.execute(&token).is_err());
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn setup_resume_verifies_copied_git_history_before_reusing_it()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = fixture()?;
+        let source = root.join("Barberlytics");
+        let parent = root.join("destination");
+        files::create_private_directories(&source)?;
+        files::create_private_directories(&parent)?;
+        fs::write(source.join("README.md"), "planning\n")?;
+        successful_git(&source, &["init", "-b", "main"])?;
+        successful_git(&source, &["add", "README.md"])?;
+        successful_git(
+            &source,
+            &[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@local",
+                "commit",
+                "-m",
+                "baseline",
+            ],
+        )?;
+        successful_git(&source, &["branch", "other"])?;
+        let text = format!(
+            "Copy the repository from \"{}\" to \"{}\" and then git init it and facilitate a worktree and branch for the next ask: Convert the backend to Rust.",
+            source.display(),
+            parent.display()
+        );
+        let request = Request::parse(&root, &text)?.ok_or("missing request")?;
+        let token = crate::cancel::CancellationSource::default().token();
+        request.execute(&token)?;
+        assert!(request.execute(&token)?.contains("verified copy; resuming"));
+        let target = parent.join("Barberlytics");
+        let other = target.join(".git").join("refs").join("heads").join("other");
+        let other_bytes = fs::read(&other)?;
+        fs::remove_file(&other)?;
+        assert!(request.execute(&token).is_err());
+        fs::write(&other, other_bytes)?;
+        successful_git(
+            &target,
+            &[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@local",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "changed history",
+            ],
+        )?;
+        assert!(request.execute(&token).is_err());
         fs::remove_dir_all(root)?;
         Ok(())
     }
