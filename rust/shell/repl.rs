@@ -4,7 +4,8 @@ use crate::shell::dispatch::ParsedLine;
 use crate::shell::permissions::settle_permission;
 use crate::shell::session::Verbosity;
 use crate::shell::terminal::{
-    LiveRunInputGuard, ScreenGuard, permission_menu, read_interactive_line, terminal_columns,
+    LiveRunInputGuard, PermissionChoice, ScreenGuard, permission_menu, read_interactive_line,
+    terminal_columns,
 };
 use crate::shell::{
     ShellAction, ShellSession, clean_display, format_banner, format_operator_badges, local_copy,
@@ -113,10 +114,25 @@ pub async fn run_prompt(
     };
     if session.pending_permission.is_some() {
         print!("{output}");
-        if !permission_menu()? {
+        let choice = if let Some(grant) = session.recorded_permission()? {
+            println!(
+                "Using recorded {} permission {} (exact action only).",
+                grant.scope.label(),
+                grant.short_id()
+            );
+            PermissionChoice::Once
+        } else {
+            let options = session
+                .pending_permission
+                .as_ref()
+                .map(crate::shell::permissions::PendingPermission::options)
+                .unwrap_or_default();
+            permission_menu(options)?
+        };
+        if !choice.allows() {
             return Err(Error::type_error("Denied. No action taken."));
         }
-        return session.decide_permission(true).await;
+        return session.decide_permission_choice(choice).await;
     }
     if session.pending_clarification.is_some() || !session.can_drain_queue() {
         return Err(Error::new("Incomplete", output));
@@ -227,6 +243,22 @@ pub async fn start_repl_with_prompt(
         }) else {
             break;
         };
+        if trimmed_line.trim().is_empty()
+            && session
+                .suppress_empty_until
+                .is_some_and(|until| std::time::Instant::now() <= until)
+            && session.ask_queue.is_empty()
+            && !session.pending_confirm
+        {
+            session.suppress_empty_until = None;
+            stdout
+                .write_all(b"\x1b[1A\r\x1b[2K")
+                .and_then(|()| stdout.write_all(current_prompt.as_bytes()))
+                .and_then(|()| stdout.flush())
+                .map_err(|e| Error::new("Error", e.to_string()))?;
+            continue;
+        }
+        session.suppress_empty_until = None;
         session.tray_visible = false;
         if session.pending_secret.is_some() && color {
             let _ = stdout.write_all(b"\x1b[1A\r\x1b[2KSecret (input hidden): ********\n");

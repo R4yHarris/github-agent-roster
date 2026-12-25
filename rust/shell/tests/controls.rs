@@ -263,6 +263,77 @@ async fn local_copy_is_one_shot_and_never_uses_queued_or_scripted_consent()
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn permission_grants_are_exact_session_scoped_and_revocable()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = std::env::temp_dir().join(format!("roster-permission-controls-{}", files::nonce()?));
+    files::create_private_directories(&root)?;
+    let env = Value::object(vec![
+        (
+            "ROSTER_MACHINE_HOME",
+            Value::string(&root.to_string_lossy()),
+        ),
+        ("HOME", Value::string(&root.to_string_lossy())),
+        ("USERPROFILE", Value::string(&root.to_string_lossy())),
+    ]);
+    let mut session = ShellSession::new(&root, &root, &env, false)?;
+    let command = "/fs mkdir approved";
+    assert!(
+        matches!(session.dispatch_line(command).await?, ShellAction::Continue(ref out) if out.contains("3 Allow for this session") && out.contains("4 Allow permanently"))
+    );
+    assert!(
+        session
+            .decide_permission_choice(crate::shell::terminal::PermissionChoice::Permanent)
+            .await?
+            .contains("Recorded permanent permission")
+    );
+    assert!(root.join("approved").is_dir());
+    let mut restarted = ShellSession::new(&root, &root, &env, false)?;
+    assert!(
+        matches!(restarted.dispatch_line(command).await?, ShellAction::Continue(ref out) if out.contains("Permission Granted"))
+    );
+    assert!(restarted.recorded_permission()?.is_some());
+    assert!(
+        restarted
+            .decide_permission(true)
+            .await?
+            .contains("Directory ready")
+    );
+    let list = restarted.handle_permissions_command("list")?;
+    assert!(list.contains("permanent"));
+    let id = list
+        .lines()
+        .find(|line| line.contains("permanent"))
+        .ok_or("missing grant")?
+        .split_whitespace()
+        .next()
+        .ok_or("missing ID")?;
+    assert!(
+        restarted
+            .handle_permissions_command(&format!("revoke {id}"))?
+            .contains("Revoked 1")
+    );
+    assert!(
+        matches!(restarted.dispatch_line(command).await?, ShellAction::Continue(ref out) if out.contains("Permission Required"))
+    );
+    assert!(restarted.decide_permission(false).await?.contains("Denied"));
+    let session_command = "/fs mkdir session-approved";
+    restarted.dispatch_line(session_command).await?;
+    assert!(
+        restarted
+            .decide_permission_choice(crate::shell::terminal::PermissionChoice::Session)
+            .await?
+            .contains("Recorded session permission")
+    );
+    let mut next = ShellSession::new(&root, &root, &env, false)?;
+    assert!(
+        matches!(next.dispatch_line(session_command).await?, ShellAction::Continue(ref out) if out.contains("Permission Required"))
+    );
+    assert!(next.decide_permission(false).await?.contains("Denied"));
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn live_and_idle_controls_preserve_capacity_pause_and_secrets()
 -> Result<(), Box<dyn std::error::Error>> {
     let root = std::env::temp_dir().join(format!("roster-controls-{}", files::nonce()?));

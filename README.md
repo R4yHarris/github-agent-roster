@@ -179,8 +179,8 @@ drives help and completion. The [shell guide](docs/REPL.md) covers the
 | `/clarify [show\|cancel\|continue\|TEXT]` | — | **Working** | Inspect, cancel, or resume a pending private clarification checkpoint with explicit Allowed Files. |
 | `/plan TEXT` | — | **Working** | Preview a private draft (`TASK.md` and `RECIPE.yml` for slices, `PLAN.md` for larger work). Enter accepts a bounded slice; `/stop` keeps the draft without application writes. |
 | `/queue [TEXT\|list\|next N\|move FROM TO\|drop N\|pause\|resume\|run\|clear]` | `/qs` | **Working** | Manage 16 session Asks. Enter starts the next ready Ask; `/queue run` explicitly starts one even while paused. |
-| `/copyrepo SOURCE DESTINATION` | | **Working** | Copy a standalone local Git repository into a new directory with one-time approval and byte verification. |
-| `/permissions` | `/permission` | **Working** | Show the approval policy. No blanket approvals or automatic privilege elevation. |
+| `/copyrepo SOURCE DESTINATION` | | **Working** | Copy a standalone local Git repository into a new directory with explicit, optionally recorded approval and byte verification. |
+| `/permissions [status\|prompt\|list\|revoke\|clear]` | `/permission` | **Working** | Inspect or revoke exact recorded approvals for this session or machine. No blanket approvals or automatic privilege elevation. |
 | `/verbosity [quiet\|normal\|verbose]` | | **Working** | Choose results, progress, or detailed tools and streaming output for this session. |
 | `/remediate [TEST ...]` | — | **Working** | Build a test-only remediation task and select the largest-context fleet profile. |
 | `/publish [SUBJECT] [--model ID]` | — | **Preview only** | Print publication metadata and the App SDK command. Does not verify, stage, commit, push or open a PR. |

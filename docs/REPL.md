@@ -132,8 +132,21 @@ copied as a standalone repository. Local Git setup never pushes or publishes.
 If a worktree needs a first commit, Roster creates an empty baseline commit
 using a command-scoped `Roster Local` identity; it never stages existing files.
 The phrase `for the next ask` does not execute that future implementation.
+If a default worktree destination already exists but is unregistered, Roster
+preserves it and chooses the next numbered path, reporting both paths. A
+retry of the same copy + Git setup verifies a matching destination before
+resuming; a differing destination is never overwritten.
 
-Mutations require a one-time terminal approval. `--elevated` on `/fs` or `/git`
+Mutations require a terminal approval. The menu defaults to **Deny**; use
+Up/Down and Enter, or press `1` Deny, `2` Allow once, `3` Allow for this
+session, or `4` Allow permanently when available. Once is not stored.
+Session grants are recorded for this process; permanent grants are private,
+machine-scoped and revocable. `/permissions list` shows IDs and scopes;
+`/permissions revoke ID` and `/permissions clear session|permanent|all`
+remove grants. Exact action identities include paths and, for shell commands,
+the working directory; file mutations use the operation and path, not contents.
+Unsafe shell commands and project deletion cannot be
+permanently approved. `--elevated` on `/fs` or `/git`
 requests native elevation in addition to Roster approval: Windows UAC or
 Linux/macOS `sudo`. `/sudo COMMAND [ARGS]` requests the same for an explicit
 command. Elevation never bypasses protected files, policy, workflows, vendor
@@ -192,8 +205,8 @@ Without a configured endpoint the stub does not implement or claim delivery.
 | --- | --- |
 | `TEXT` (no slash) | Classify a direct local ask without `gh` or issue creation. In a local Git worktree, slices print the task summary and run planner/coder/reviewer to RESULT.md and REVIEW.md; features and initiatives write PLAN.md and stop. |
 | `/ask TEXT` | Submit a local Ask rather than issue intake. Clarification and planning may stop before coding. CLI `roster ask` keeps its issue/draft behavior except for recognized local copies. |
-| `/copyrepo SOURCE DESTINATION` | Show the local copy scope, then wait for Deny or Allow once. Quote paths containing spaces. |
-| `/permissions [status\|prompt]` | Show the one-time approval policy. Operator approval is not OS or GitHub authorization. |
+| `/copyrepo SOURCE DESTINATION` | Show the local copy scope and the four-choice approval menu. Quote paths containing spaces. |
+| `/permissions [status\|prompt\|list]` | Inspect approval policy and recorded grants; `revoke [session\|permanent] ID` and `clear session\|permanent\|all` remove them. Operator approval is not OS or GitHub authorization. |
 | `/verbosity [quiet\|normal\|verbose]` | Inspect or change session narration. |
 | `/queue [TEXT\|list\|next N\|move FROM TO\|drop N\|clear\|pause\|resume\|run]` | Manage the 16-entry session queue. `/qs` is an alias. Positions start at 1. `next` promotes, `run` starts one even when paused. |
 | `/plan TEXT` | Preview a local Ask. The planner may write a private draft. Enter accepts a bounded slice; `/stop` keeps the draft without running it. Features and initiatives remain plans. |
@@ -262,8 +275,11 @@ status does not start a queued task. Use Enter to start a ready Ask or
 `/queue run` to deliberately start one. These are session controls, not
 a durable task board. Aborted requests never supply estimated token counts.
 
-`!command`, `/copyrepo` and external output writes require a one-time decision.
-So do project deletion and model requests to run project code or change a board.
+`!command`, `/copyrepo` and external output writes require an explicit decision.
+Exact safe shell commands and local workspace actions can be recorded for a
+session or permanently when offered; external model actions are session-only.
+Project deletion and model requests to run project code or change a board
+may be recorded for the session only, never permanently.
 The menu defaults to denial and waits without timing out. Queued input,
 bracketed paste and redirected stdin cannot grant approval. An approval
 does not grant OS privileges or override repository policy.
@@ -359,7 +375,8 @@ This is intake continuity (spec 5.7, 5.8), not another task queue.
 For direct model work, automatic project checks and the model's `run_check`
 tool use the same [check runner](../rust/shell/agent/checks.rs). Git status
 is read-only. Executing consumer code (`node_build`, `node_test`, `pytest`,
-`cargo_test`) requires one-time approval and respects `tools.run_test`.
+`cargo_test`) requires explicit approval and respects `tools.run_test`;
+an exact session grant may be recorded.
 The runner bounds captured output, redacts it before returning an excerpt
 and preserves nonzero exits. A missing tool or a denied check is not a pass.
 This feedback is not the independent reviewer verdict.

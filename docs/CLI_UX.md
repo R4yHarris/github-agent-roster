@@ -42,11 +42,23 @@ copy repo from "/home/me/sample project" to "/mnt/d/dev/" local only
 
 A trailing separator appends the source directory name. Roster shows the
 source and destination before copying. **Deny** is selected by default.
-Use Up/Down or Tab and Enter, or press `1` to deny or `2` to allow once.
-The menu waits without a timer. Ctrl+C or Ctrl+D denies. A pipe, queued Ask,
-model response or `--yes` cannot approve. The menu ignores bracketed pastes
-and resets the selection to Deny. Denial leaves the destination untouched.
-Change the request and retry for a fresh decision.
+Use Up/Down (or Tab) to move the highlight, then Enter to confirm. Direct
+keys are `1` Deny, `2` Allow once, `3` Allow for this session and `4` Allow
+permanently when offered. The menu waits without a timer. Ctrl+C or Ctrl+D
+denies. A pipe, queued Ask, model response or `--yes` cannot approve. The
+menu ignores bracketed pastes and resets the selection to Deny. Denial
+leaves the destination untouched. Change the request and retry for a fresh
+decision.
+
+Once is never stored. Session grants are recorded for the current Roster
+process and stop applying after restart. Permanent grants are machine-scoped,
+private and revocable; `/permissions status` shows the exact paths.
+`/permissions list` shows grant IDs and scopes, `/permissions revoke ID`
+removes a grant, and `/permissions clear session|permanent|all` clears a
+scope. Grants match exact actions, paths and, for shell commands, the working
+directory; file mutations are scoped to the operation and path, not contents.
+They never widen policy or replace OS/GitHub authority. Unsafe
+shell commands and project deletion cannot be permanently approved.
 
 Approval runs as the current OS user. It cannot elevate privileges, mount a
 drive, change ACLs, override policy or collect an OS password. If access fails,
@@ -55,14 +67,20 @@ does not use a model, Git clone or remote service. It includes Git history,
 configuration, untracked and uncommitted files. Use a trusted, quiescent
 source and a private destination: this is **not** a secret scrubber.
 
-The source must be a standalone repository. Existing targets, nested
+The source must be a standalone repository. Existing targets for `/copyrepo`, nested
 destinations, linked worktrees, symlinks/reparse points, Git object alternates,
 and private entries such as `.roster`, `.env` and private-key files are
 refused, not silently skipped. Limits: 64 GiB, 500,000 entries, 128 levels.
 Each new file is read back and its SHA-256 checked. This verifies file bytes,
 not identical OS permissions or timestamps. If interrupted after creation,
-inspect the reported partial directory and retry with a new target. The source
-is never deleted. A failed or denied action stops automatic queue processing.
+inspect the reported partial directory and retry with a new target. A compound
+local copy + Git init/worktree setup can safely resume a matching existing
+destination; it verifies source and destination bytes, ignores Git metadata
+and Roster-managed `.worktrees`/`.roster` state, and never overwrites a
+difference. That setup preserves an occupied default worktree path and uses
+the next numbered path, such as `rust-backend-migration-2`; it reports the
+preserved and selected paths. The source is never deleted. A failed or denied
+action stops automatic queue processing.
 
 ## Research and feature choices
 
@@ -73,7 +91,7 @@ and 7 rule out a second board, implicit grants and unlimited retries.
 
 | Primary source | Useful pattern | Roster behavior to check |
 | --- | --- | --- |
-| [Hermes CLI](https://hermesagent.com/docs/user-guide/cli) and [security](https://hermesagent.com/docs/user-guide/security) | Multiline input, history, one-shot queries, scoped approvals with a visible action | Show the exact local operation and let the operator approve once or deny. Unlike timed approval modes, wait indefinitely while the terminal is attached. |
+| [Hermes CLI](https://hermesagent.com/docs/user-guide/cli) and [security](https://hermesagent.com/docs/user-guide/security) | Multiline input, history, one-shot queries, scoped approvals with a visible action | Show the exact local operation, highlight the selected scope and let the operator deny, approve once, record a session grant or record a permanent grant. Unlike timed approval modes, wait indefinitely while the terminal is attached. |
 | [GitHub Copilot CLI](https://docs.github.com/en/copilot/get-started/cli-quickstart) | Platform-specific setup, interactive start and `-p` for scripts | Show native platform and next steps, distinguish local prompts from issue intake, keep script output clean. |
 | [Claude Code commands](https://code.claude.com/docs/en/commands) | Separate queued work from immediate status and usage inspection | A status check must not start work, consume a decision or become a queued prompt. |
 | [OpenAI Codex CLI](https://learn.chatgpt.com/docs/codex/cli) | Same install/update path, active-turn steering, permissions and separate review | Preserve edits on updates, distinguish a coder note from the next Ask, and never widen the approved task. |

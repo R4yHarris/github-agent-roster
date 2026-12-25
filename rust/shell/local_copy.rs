@@ -21,6 +21,8 @@ pub(super) struct Request {
     source: PathBuf,
     target: PathBuf,
     require_git: bool,
+    resume_matching: bool,
+    skip_managed: bool,
 }
 
 fn local_path(cwd: &Path, raw: &str) -> Result<PathBuf, Error> {
@@ -134,6 +136,8 @@ impl Request {
             source,
             target,
             require_git: true,
+            resume_matching: false,
+            skip_managed: false,
         }))
     }
 
@@ -142,6 +146,11 @@ impl Request {
             .try_exists()
             .map_err(|e| secure::io_error("Inspect destination", &target, e))?
             && target.is_dir()
+            && !target.file_name().is_some_and(|name| {
+                source
+                    .file_name()
+                    .is_some_and(|source| name.eq_ignore_ascii_case(source))
+            })
         {
             target.push(source.file_name().ok_or_else(|| Error::type_error(USAGE))?);
         }
@@ -154,7 +163,14 @@ impl Request {
             source,
             target,
             require_git: false,
+            resume_matching: false,
+            skip_managed: false,
         })
+    }
+
+    pub(super) fn for_setup(&mut self) {
+        self.resume_matching = true;
+        self.skip_managed = true;
     }
 
     pub(super) fn source(&self) -> &Path {
@@ -166,11 +182,15 @@ impl Request {
     }
 
     pub(super) fn description(&self) -> String {
-        format!(
+        let mut description = format!(
             "Copy local directory (including Git history and uncommitted files when present)\n  Read:   {}\n  Create: {}\n  No remote operations, overwrite or source removal.",
             self.source.display(),
             self.target.display()
-        )
+        );
+        if self.skip_managed {
+            description.push_str("\n  Roster-managed .worktrees and .roster state stay at the source; an existing matching destination may be verified and resumed.");
+        }
+        description
     }
 
     pub(super) fn execute(
@@ -217,13 +237,41 @@ impl Request {
             .try_exists()
             .map_err(|e| secure::io_error("Inspect destination", &self.target, e))?
         {
+            if self.resume_matching {
+                if !self.target.is_dir() {
+                    return Err(Error::type_error(
+                        "Destination exists and is not a directory; nothing was overwritten.",
+                    ));
+                }
+                if progress {
+                    eprintln!("Verifying existing destination before resuming local setup...");
+                }
+                if let Some(relative) = self.matching_copy(token)? {
+                    return Err(Error::type_error(format!(
+                        "Destination already exists and differs at {}; nothing was overwritten. Choose a new directory or inspect it before retrying.",
+                        relative.display()
+                    )));
+                }
+                return Ok(format!(
+                    "Destination already contains a verified copy; resuming local setup at {}. Source unchanged.\n",
+                    self.target.display()
+                ));
+            }
             return Err(Error::type_error(
                 "Destination already exists. Choose a new directory; nothing was overwritten.",
             ));
         }
         let mut entries = Vec::new();
         let mut total = 0;
-        collect(&self.source, Path::new(""), &mut entries, &mut total, token)?;
+        collect(
+            &self.source,
+            Path::new(""),
+            &mut entries,
+            &mut total,
+            token,
+            self.skip_managed,
+            false,
+        )?;
         if parent
             .try_exists()
             .map_err(|e| secure::io_error("Inspect parent", parent, e))?
@@ -275,11 +323,257 @@ impl Request {
                 eprintln!("Verified {files} files...");
             }
         }
+        let skipped = if self.skip_managed
+            && (self.source.join(".worktrees").exists() || self.source.join(".roster").exists())
+        {
+            " Roster-managed .worktrees and .roster state were preserved at the source and not copied.\n"
+        } else {
+            ""
+        };
         Ok(format!(
-            "Copied and verified {files} files ({total} bytes) at {}. Source unchanged.\n",
+            "Copied and verified {files} files ({total} bytes) at {}. Source unchanged.\n{skipped}",
             self.target.display()
         ))
     }
+
+    fn matching_copy(&self, token: &CancellationToken) -> Result<Option<PathBuf>, Error> {
+        let mut source = Vec::new();
+        let mut target = Vec::new();
+        let mut source_total = 0;
+        let mut target_total = 0;
+        let git = self.target.join(".git");
+        match fs::symlink_metadata(&git) {
+            Ok(metadata) => {
+                if secure::linked(&metadata) || !metadata.is_dir() {
+                    return Err(Error::type_error(
+                        "Destination Git metadata is linked or not a standalone repository; nothing was overwritten.",
+                    ));
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(secure::io_error("Inspect copied Git metadata", &git, error)),
+        }
+        if self.source.join(".git").exists() && !git.is_dir() {
+            return Ok(Some(PathBuf::from(".git")));
+        }
+        if self.source.join(".git").exists()
+            && let Some(relative) = matching_git(&self.source, &self.target, token)?
+        {
+            return Ok(Some(relative));
+        }
+        collect(
+            &self.source,
+            Path::new(""),
+            &mut source,
+            &mut source_total,
+            token,
+            true,
+            true,
+        )?;
+        collect(
+            &self.target,
+            Path::new(""),
+            &mut target,
+            &mut target_total,
+            token,
+            true,
+            true,
+        )?;
+        source.sort_by(|a, b| a.0.cmp(&b.0));
+        target.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut target_entries = target.into_iter().peekable();
+        let mut buffer = vec![0; 128 * 1024];
+        for (relative, size) in source {
+            token.check()?;
+            let Some((found, found_size)) = target_entries.next() else {
+                return Ok(Some(relative));
+            };
+            if found != relative || found_size != size {
+                return Ok(Some(relative));
+            }
+            if let Some(size) = size {
+                let source = self.source.join(&relative);
+                let target = self.target.join(&relative);
+                if paths::file_information(&target)?.links != 1
+                    || file_digest(&source, size, &mut buffer, token)?
+                        != file_digest(&target, size, &mut buffer, token)?
+                {
+                    return Ok(Some(relative));
+                }
+            }
+        }
+        Ok(target_entries.next().map(|(relative, _)| relative))
+    }
+}
+
+fn head_identity(git: &Path) -> Result<Option<String>, Error> {
+    let head = git.join("HEAD");
+    secure::check_components(&head)?;
+    let content = read_git_text(&head, 16 * 1024)?
+        .ok_or_else(|| Error::type_error("Git HEAD is missing; inspect it before resuming."))?;
+    let value = content.trim();
+    if !value.starts_with("ref: ") {
+        if value.is_empty() || !valid_git_identity(value) {
+            return Err(Error::type_error(
+                "Git HEAD is not a valid commit identity or reference.",
+            ));
+        }
+        return Ok(Some(value.to_owned()));
+    }
+    let reference = value.trim_start_matches("ref: ");
+    if !reference.starts_with("refs/")
+        || reference.contains('\\')
+        || Path::new(reference)
+            .components()
+            .any(|component| !matches!(component, std::path::Component::Normal(_)))
+    {
+        return Err(Error::type_error(
+            "Git HEAD reference is outside refs; inspect it before resuming.",
+        ));
+    }
+    let path = git.join(reference);
+    secure::check_components(&path)?;
+    if let Some(content) = read_git_text(&path, 16 * 1024)? {
+        let identity = content.trim();
+        if !valid_git_identity(identity) {
+            return Err(Error::type_error(
+                "Git reference is not a valid commit identity.",
+            ));
+        }
+        return Ok(Some(identity.to_owned()));
+    }
+    let packed = git.join("packed-refs");
+    secure::check_components(&packed)?;
+    match read_git_text(&packed, 16 * 1024 * 1024)? {
+        Some(content) => Ok(content.lines().find_map(|line| {
+            let (identity, name) = line.split_once(' ')?;
+            (name == reference && valid_git_identity(identity)).then(|| identity.to_owned())
+        })),
+        None => Ok(None),
+    }
+}
+
+fn valid_git_identity(value: &str) -> bool {
+    matches!(value.len(), 40 | 64) && value.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+fn read_git_text(path: &Path, maximum: u64) -> Result<Option<String>, Error> {
+    let Some(snapshot) = secure::read(path, maximum)? else {
+        return Ok(None);
+    };
+    String::from_utf8(snapshot.bytes).map(Some).map_err(|_| {
+        Error::type_error(format!(
+            "Git metadata {} is not UTF-8; inspect it before resuming.",
+            path.display()
+        ))
+    })
+}
+
+fn matching_git(
+    source: &Path,
+    target: &Path,
+    token: &CancellationToken,
+) -> Result<Option<PathBuf>, Error> {
+    let source_git = source.join(".git");
+    let target_git = target.join(".git");
+    let source_head = source_git.join("HEAD");
+    let target_head = target_git.join("HEAD");
+    secure::check_components(&source_head)?;
+    secure::check_components(&target_head)?;
+    if !target_head.is_file() || paths::file_information(&target_head)?.links != 1 {
+        return Ok(Some(PathBuf::from(".git/HEAD")));
+    }
+    if read_git_text(&source_head, 16 * 1024)? != read_git_text(&target_head, 16 * 1024)? {
+        return Ok(Some(PathBuf::from(".git/HEAD")));
+    }
+    if let Some(source_identity) = head_identity(&source_git)?
+        && head_identity(&target_git)? != Some(source_identity)
+    {
+        return Ok(Some(PathBuf::from(".git/HEAD")));
+    }
+    for relative in [Path::new(".git/objects"), Path::new(".git/refs")] {
+        if let Some(mismatch) = matching_git_tree(source, target, relative, token)? {
+            return Ok(Some(mismatch));
+        }
+    }
+    let packed = Path::new(".git/packed-refs");
+    if source.join(packed).exists() {
+        let source_packed = source.join(packed);
+        let target_packed = target.join(packed);
+        if !target_packed.is_file() {
+            return Ok(Some(packed.to_path_buf()));
+        }
+        let size = fs::symlink_metadata(&source_packed)
+            .map_err(|e| secure::io_error("Inspect packed Git references", &source_packed, e))?
+            .len();
+        if fs::symlink_metadata(&target_packed)
+            .map_err(|e| {
+                secure::io_error("Inspect copied packed Git references", &target_packed, e)
+            })?
+            .len()
+            != size
+        {
+            return Ok(Some(packed.to_path_buf()));
+        }
+        let mut buffer = vec![0; 128 * 1024];
+        if file_digest(&source_packed, size, &mut buffer, token)?
+            != file_digest(&target_packed, size, &mut buffer, token)?
+        {
+            return Ok(Some(packed.to_path_buf()));
+        }
+    }
+    Ok(None)
+}
+
+fn matching_git_tree(
+    source: &Path,
+    target: &Path,
+    relative: &Path,
+    token: &CancellationToken,
+) -> Result<Option<PathBuf>, Error> {
+    let mut source_entries = Vec::new();
+    let mut target_entries = Vec::new();
+    let mut source_total = 0;
+    let mut target_total = 0;
+    collect(
+        source,
+        relative,
+        &mut source_entries,
+        &mut source_total,
+        token,
+        false,
+        false,
+    )?;
+    collect(
+        target,
+        relative,
+        &mut target_entries,
+        &mut target_total,
+        token,
+        false,
+        false,
+    )?;
+    let target_entries = target_entries
+        .into_iter()
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let mut buffer = vec![0; 128 * 1024];
+    for (relative, size) in source_entries {
+        let Some(size) = size else {
+            continue;
+        };
+        if target_entries.get(&relative).copied().flatten() != Some(size) {
+            return Ok(Some(relative));
+        }
+        let source = source.join(&relative);
+        let target = target.join(&relative);
+        if paths::file_information(&target)?.links != 1
+            || file_digest(&source, size, &mut buffer, token)?
+                != file_digest(&target, size, &mut buffer, token)?
+        {
+            return Ok(Some(relative));
+        }
+    }
+    Ok(None)
 }
 
 fn create_directory(path: &Path) -> Result<(), Error> {
@@ -303,6 +597,8 @@ fn collect(
     entries: &mut Vec<(PathBuf, Option<u64>)>,
     total: &mut u64,
     token: &CancellationToken,
+    skip_managed: bool,
+    skip_git: bool,
 ) -> Result<(), Error> {
     let directory = root.join(relative);
     secure::check_components(&directory)?;
@@ -313,6 +609,13 @@ fn collect(
         let path = entry.path();
         let rel = relative.join(entry.file_name());
         let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if (skip_managed
+            && rel.components().count() == 1
+            && matches!(name.as_str(), ".roster" | ".worktrees"))
+            || (skip_git && rel == Path::new(".git"))
+        {
+            continue;
+        }
         let meta = fs::symlink_metadata(&path)
             .map_err(|e| secure::io_error("Inspect source", &path, e))?;
         if secure::linked(&meta)
@@ -344,10 +647,55 @@ fn collect(
         }
         entries.push((rel.clone(), meta.is_file().then_some(meta.len())));
         if meta.is_dir() {
-            collect(root, &rel, entries, total, token)?;
+            collect(root, &rel, entries, total, token, skip_managed, skip_git)?;
         }
     }
     Ok(())
+}
+
+fn file_digest(
+    path: &Path,
+    size: u64,
+    buffer: &mut [u8],
+    token: &CancellationToken,
+) -> Result<[u8; 32], Error> {
+    use sha2::{Digest, Sha256};
+    secure::check_components(path)?;
+    let file = File::open(path).map_err(|e| secure::io_error("Open copied file", path, e))?;
+    let identity = paths::handle_information(&file)?.identity;
+    if identity != paths::file_information(path)?.identity {
+        return Err(Error::type_error(format!(
+            "Copied file changed while opening: {}",
+            path.display()
+        )));
+    }
+    let mut digest = Sha256::new();
+    let mut read = 0;
+    let mut input = file.take(size + 1);
+    loop {
+        token.check()?;
+        let count = input
+            .read(buffer)
+            .map_err(|e| secure::io_error("Verify copied file", path, e))?;
+        if count == 0 {
+            break;
+        }
+        read += count as u64;
+        if read > size {
+            return Err(Error::type_error(format!(
+                "Copied file changed size: {}",
+                path.display()
+            )));
+        }
+        digest.update(&buffer[..count]);
+    }
+    if read != size || paths::file_information(path)?.identity != identity {
+        return Err(Error::type_error(format!(
+            "Copied file changed during verification: {}",
+            path.display()
+        )));
+    }
+    Ok(digest.finalize().into())
 }
 
 pub(super) fn copy_verified(

@@ -24,7 +24,7 @@ User Prompt / GitHub Issue / Voice / Clipboard / Dragged Path (`roster> ` or `ro
  │     └─ Transcribe `/voice` audio via local `whisper-cli` or OpenAI-compatible `/v1/audio/transcriptions`
  │
  ├──► [Stage 1: Operator dispatch (`rust/shell/dispatch.rs`, `rust/shell/commands/`)]
- │     ├─► `!command` ──► **[Archetype 1: Direct Host Shell Escape]** (one-time approval, redacted transcript)
+ │     ├─► `!command` ──► **[Archetype 1: Direct Host Shell Escape]** (explicit approval; exact safe commands may be recorded, redacted transcript)
  │     └─► `/cmd` or NL command alias ──► **[Archetype 2: Operator & Fleet Control]**
  │           ├─ `/fleet [list|probe|use]`, `/route [on|off|auto|status]`, `/config`, `/vault`
  │           ├─ `/doctor`, `/doctor openshell --opt-in ...`, `/status`, `/usage`, `/context`, `/compact`
