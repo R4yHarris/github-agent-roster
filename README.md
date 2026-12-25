@@ -54,6 +54,8 @@ examples, including a local-only WSL to Windows repository copy.
 See [PERMISSIONS.md](docs/PERMISSIONS.md) for the exact approval UX and
 [HARNESS_COMPARISON.md](docs/HARNESS_COMPARISON.md) for the tracked harness
 permission feature comparison.
+See [IDENTITY.md](docs/IDENTITY.md) for GitHub App setup, passkeys and
+OS-backed vault master keys.
 
 ### Machine-Scoped `~/.roster/` Configuration
 
@@ -64,6 +66,7 @@ belong to your **machine**, not to individual repositories:
 - **`~/.roster/fleet.yml`** — Machine-wide GPU/endpoint fleet catalog (`default`, `rtx-3090-qwen`, `aperture-qwen`, `aperture-glm`, `aperture-dsv4`, `spark-dsv41`, etc.).
 - **`~/.roster/capabilities.yml`** — Machine-wide model capability priors overlay.
 - **`~/.roster/vault/`** — Machine-wide AES-256-GCM encrypted API keys (`0700`/`0600`).
+- **`~/.roster/app-identity.json`** — Private GitHub App ID and external key path only; no key contents or tokens.
 - **`~/.roster/installation/`** — Machine-wide Roster runtime assets (`principals/`, `skills/`, `examples/`, and `vendor/github-agent-contracts`).
 
 Because these live in `~/.roster/`, you can `cd` into **any** repository or
@@ -115,7 +118,7 @@ All CLI subcommands below are implemented in the native Rust `roster` binary
 | `roster --debug [COMMAND]` | **Working (Native Rust)** | Enable process-only redacted debug JSONL logging (`.roster/logs/debug-<session>.jsonl`) for the shell or command. |
 | `roster --help` / `-h` | **Working (Native Rust)** | Print CLI usage and command summary (also printed when `roster` is invoked with non-TTY stdin and no arguments). |
 | `roster init` | **Working (Native Rust)** | Exclusively create `roster.config.example.yml` and `ROSTER-POLICY-NOTE.md` without overwriting existing files or `agent-policy.yml`. |
-| `roster update [--check]` | **Working (Native Rust)** | Check for or install the latest Roster release from `origin/main` in `~/.roster/installation`, update the pinned contracts submodule, rebuild the native binary, and safely replace installed binaries on Windows and Unix/WSL. |
+| `roster update [--check]` | **Working (Native Rust)** | Check for or install the latest Roster release from `origin/main`, refresh pinned contracts, preserve machine identity, record the installed revision, and safely replace binaries. The shell warns from cached refs when an update is available. |
 | `roster onboard [--discover]` | **Working (Native Rust)** | Interactive 5-step terminal wizard (`Platform`, `LLM endpoint`, `Permissions`, `Review`, `Doctor`) that probes `/v1/models` and writes `.roster/config.yml` and `.roster/fleet.yml`. |
 | `roster ask "TEXT"` | **Working (Native Rust)** | Issue intake, offline draft or clarification checkpoint. Recognized local repository copies go to the permission menu instead of issue intake. |
 | `roster ask --pending` | **Working (Native Rust)** | Inspect the pending private clarification checkpoint (`.roster/asks/clarification.json`), including assumptions and clarifying questions. |
@@ -136,6 +139,9 @@ All CLI subcommands below are implemented in the native Rust `roster` binary
 | `roster recommend --task-class CLASS [--difficulty 1-5] [--json]` | **Working (Native Rust)** | Rank coder models from qualifying human evaluations and earned difficulty ceilings (`feat`, `fix`, `docs`, `test`). |
 | `roster eval TARGET VERDICT 1-5 y\|n --local\|--post [FLAGS]` | **Working (Native Rust)** | Record a human `AI-Eval` decision (`accept`, `reject`, `rework`) locally in `.roster/evals.jsonl` or post a verified human PR comment (`--post`). |
 | `roster vault set\|list\|get NAME` | **Working (Native Rust)** | Manage AES-256-GCM encrypted secrets in `~/.roster/vault` with OS-enforced owner-only ACLs (`0700`/`0600`). `set` reads from piped stdin; `get` writes to piped stdout. |
+| `roster vault secure` | **Working (Native Rust)** | Move the vault master key to the native OS credential store, verify a round trip, and remove the adjacent file key. |
+| `roster identity status\|setup --id ID --key PATH [--replace]\|clear` | **Working (Native Rust)** | Configure machine-scoped GitHub App identity from an external key path. Status is offline; key contents are never stored. |
+| `roster passkey status\|verify` | **Working (Native Rust)** | Inspect native credential/passkey availability or explicitly request OS verification; Windows uses Hello, other platforms may use an operator verifier. |
 | `roster run --seat coder --runtime builtin [--skip-review]` | **Working (Native Rust)** | Execute an existing `TASK.md` in the current worktree through the bounded builtin coder and fresh read-only reviewer. |
 | `roster run --ask-file PATH --runtime builtin [FLAGS]` | **Working (Native Rust)** | Prepare an isolated `agents/local-<id>` worktree and run sequential builtin `planner` $\rightarrow$ `coder` $\rightarrow$ `reviewer` seats (`--base`, `--no-fetch`\|`--fetch`, `--skip-review`). |
 | `roster run --issue N --runtime builtin [FLAGS]` | **Working (Native Rust)** | Authenticate as the GitHub App, read open issue `#N`, seal the caller index, prepare an isolated `agents/N` worktree, and run sequential builtin seats. |
@@ -239,9 +245,11 @@ drives help and completion. The [shell guide](docs/REPL.md) covers the
 | `/debug on\|off\|status` | — | **Working** | Toggle or inspect process-only debug JSONL logging (adds `*` and `thinking · max_tokens` detail to the rail). |
 | `/update [--check]` | — | **Working** | Check the source checkout or rebuild and replace the installed native executable. Restart the shell to use the new binary. |
 | `/auth status` | — | **Working** | Inspect credential availability without printing secrets. Presence does not grant permissions. |
+| `/identity [status\|setup --id ID --key PATH [--replace]\|clear]` | — | **Working** | Configure machine GitHub App identity from an external key path; mutations are permissioned. |
+| `/passkey [status\|verify]` | — | **Working** | Inspect or explicitly verify native passkey/OS credential access; verification is process-local. |
 | `/doctor [warm\|copilot\|openshell [FLAGS]]` | — | **Working** | Run offline prerequisite checks (`/doctor`), probe `/v1/models` with the configured request timeout (`/doctor warm`), or run offline Copilot/OpenShell diagnostics (`/doctor copilot`, `/doctor openshell`). |
 | `/config [path\|set KEY VALUE]` | — | **Working** | Display redacted `.roster/config.yml`, print its path (`/config path`), or update `effort`, `context.budget`, `statusbar`, or `debug`. |
-| `/vault [list\|get NAME\|set NAME]` | — | **Working** | List stored secret names, verify presence without printing the secret (`/vault get NAME`), or prompt with hidden input (`/vault set NAME`). |
+| `/vault [list\|get NAME\|set NAME\|secure]` | — | **Working** | List stored secret names, verify presence without printing the secret, prompt with hidden input, or migrate the master key to the OS credential store (`/vault secure`). |
 
 ---
 

@@ -98,6 +98,13 @@ default or shell profile. Stale session-local linker flags are ignored when
 their executable is gone. A missing installed toolchain is an explicit error
 with the previous binary preserved, not a silent download.
 
+Normal installation and update initialize a private machine App identity
+state without collecting key contents. Use `roster identity setup --id ID
+--key PATH` to configure an external key path, and `roster identity status`
+for offline readiness. The shell warns from cached `origin/main` when an
+update is available; it never fetches on startup. See [IDENTITY.md](IDENTITY.md)
+for passkey, vault migration and credential-store boundaries.
+
 If compilation fails, the checkout can be newer than the running binary.
 Fix the reported error and rerun `roster update` even when `--check` reports
 the source is current. A running shell keeps its old code until restarted.

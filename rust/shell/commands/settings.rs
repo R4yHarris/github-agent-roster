@@ -104,6 +104,15 @@ impl ShellSession {
     }
 
     pub(super) fn command_vault(&mut self, raw_args: &str) -> Result<ShellAction, Error> {
+        if raw_args.trim() == "secure" {
+            self.require_passkey()?;
+            self.approve_action(
+                crate::shell::permissions::policy::Action::new(crate::shell::permissions::policy::Kind::Tool, "vault:secure"),
+                "Move the vault master key to the native OS credential store and remove the adjacent file key.",
+            )?;
+            crate::vault::FileVault::from_environment(&self.environment)?.secure()?;
+            return Ok(ShellAction::Continue("Vault master key migrated to the native credential store; the adjacent file key was removed.\n".to_owned()));
+        }
         if raw_args.is_empty() || raw_args == "list" {
             let vault = crate::vault::FileVault::from_environment(&self.environment)?;
             let names = vault.list()?;
@@ -271,19 +280,23 @@ impl ShellSession {
             }
             "token" | "set" => {
                 let Some(&name) = words.get(1) else {
-                    return Err(Error::type_error("Use /auth token <SECRET_NAME> [VALUE]."));
+                    return Err(Error::type_error(
+                        "Use /auth token <SECRET_NAME>; enter the value at the hidden prompt.",
+                    ));
                 };
-                if let Some(&val) = words.get(2) {
-                    self.save_session_secret(name, val)?;
-                    return Ok(format!("Stored credential {name}.\n"));
+                if words.get(2).is_some() {
+                    return Err(Error::type_error(
+                        "Inline secrets are refused. Use /auth token <SECRET_NAME> and enter the value at the hidden prompt.",
+                    ));
                 }
+                self.require_passkey()?;
                 self.pending_secret = Some(name.to_owned());
                 Ok(format!(
                     "[Auth Required] Enter value for {name} at the next prompt (input is stored in encrypted vault):\n"
                 ))
             }
             _ => Err(Error::type_error(
-                "Use /auth [status|scopes|token <NAME> [VALUE]].",
+                "Use /auth [status|scopes|token <NAME>]. Secret values are entered at the hidden prompt.",
             )),
         }
     }

@@ -39,7 +39,10 @@ pub use agent::{
     extract_requested_deliverable_files, is_protected_agent_edit_path, nlp_agent_tool_definitions,
     parse_natural_language_translation_json,
 };
-pub use banner::{PRODUCT, collect_banner_facts, format_banner, shell_name};
+pub use banner::{
+    PRODUCT, collect_banner_facts, format_banner, installed_version, record_installed_revision,
+    shell_name,
+};
 pub use board::{
     BoardDeliveryMode, ProjectBoardCard, create_github_project_board, create_project_board_card,
     delete_or_close_github_project_board, format_project_board_view, inspect_repo_pr_compliance,

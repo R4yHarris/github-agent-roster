@@ -41,7 +41,7 @@ impl Output {
 }
 
 fn environment() -> Result<json::Value, Error> {
-    Ok(json::Value::Object(
+    let environment = json::Value::Object(
         env::vars_os()
             .map(|(key, value)| {
                 Ok((
@@ -63,7 +63,8 @@ fn environment() -> Result<json::Value, Error> {
                 ))
             })
             .collect::<Result<Vec<_>, Error>>()?,
-    ))
+    );
+    Ok(environment)
 }
 
 async fn native(
@@ -520,6 +521,7 @@ fn run(args: &[String]) -> Result<Output, Error> {
         || initial.is_some()
     {
         let environment = environment()?;
+        github_agent_roster::app_identity::ensure(&environment)?;
         let installation = config::default_installation_root(&environment)?;
         let cwd = env::current_dir()
             .map_err(|_| Error::new("Error", "Cannot resolve the invocation directory"))?;
@@ -585,10 +587,20 @@ fn run(args: &[String]) -> Result<Output, Error> {
         local_cli::Command::Help => return Ok(Output::success(local_cli::HELP.to_owned())),
         local_cli::Command::SubcommandHelp(text) => return Ok(Output::success(text)),
         local_cli::Command::Version => {
-            return Ok(Output::success(format!(
-                "roster {}\n",
-                env!("CARGO_PKG_VERSION")
-            )));
+            let version = environment()
+                .ok()
+                .and_then(|environment| {
+                    config::default_installation_root(&environment)
+                        .ok()
+                        .map(|installation| {
+                            github_agent_roster::shell::installed_version(
+                                &environment,
+                                &installation,
+                            )
+                        })
+                })
+                .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
+            return Ok(Output::success(format!("roster {}\n", version)));
         }
         local_cli::Command::Init => {
             return local_cli::initialize(
@@ -599,13 +611,99 @@ fn run(args: &[String]) -> Result<Output, Error> {
         }
         local_cli::Command::Update { check_only } => {
             let environment = environment()?;
+            github_agent_roster::app_identity::ensure(&environment)?;
             let installation = config::default_installation_root(&environment)?;
             let out = github_agent_roster::update::run_self_update(
                 &installation,
                 &environment,
                 check_only,
             )?;
+            if !check_only && (out.contains("Updated Roster") || out.contains("installed")) {
+                if let Err(error) = github_agent_roster::shell::record_installed_revision(
+                    &environment,
+                    &installation,
+                ) {
+                    return Ok(Output::success(format!(
+                        "{out}\nWarning: could not record the installed revision: {}. Run /update again after resolving the private state.\n",
+                        error.message
+                    )));
+                }
+            }
             return Ok(Output::success(out));
+        }
+        local_cli::Command::Identity(action) => {
+            let environment = environment()?;
+            if github_agent_roster::credential::required(&environment)?
+                && !matches!(&action, local_cli::IdentityCommand::Status)
+            {
+                if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+                    return Err(Error::type_error(
+                        "Passkey-required identity changes need an interactive terminal.",
+                    ));
+                }
+                github_agent_roster::credential::Provider::native().verify()?;
+            }
+            let cwd = env::current_dir()
+                .map_err(|_| Error::new("Error", "Cannot resolve the invocation directory"))?;
+            let installation = config::default_installation_root(&environment)?;
+            let output = match action {
+                local_cli::IdentityCommand::Status => {
+                    github_agent_roster::app_identity::format_status(
+                        &github_agent_roster::app_identity::status(&environment, &cwd)?,
+                    )?
+                }
+                local_cli::IdentityCommand::Setup { id, key, replace } => {
+                    let path = github_agent_roster::app_identity::setup(
+                        &environment,
+                        &cwd,
+                        &installation,
+                        &id,
+                        &key,
+                        replace,
+                    )?;
+                    format!(
+                        "Configured GitHub App identity in {}. Key contents were not stored.\n",
+                        path.display()
+                    )
+                }
+                local_cli::IdentityCommand::Clear => {
+                    let path = github_agent_roster::app_identity::clear(&environment)?;
+                    format!(
+                        "Cleared GitHub App identity configuration in {}. The external key file was preserved.\n",
+                        path.display()
+                    )
+                }
+            };
+            return Ok(Output::success(output));
+        }
+        local_cli::Command::Passkey { verify } => {
+            let provider = github_agent_roster::credential::Provider::native();
+            if verify {
+                if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+                    return Err(Error::type_error(
+                        "Passkey verification requires an interactive terminal.",
+                    ));
+                }
+                provider.verify()?;
+                return Ok(Output::success(
+                    "Passkey verification succeeded.\n".to_owned(),
+                ));
+            }
+            let status = provider.status()?;
+            return Ok(Output::success(format!(
+                "Credential store: {}. Passkey: {}. {}\n",
+                if status.store {
+                    "available"
+                } else {
+                    "unavailable"
+                },
+                if status.passkey {
+                    "available"
+                } else {
+                    "unavailable"
+                },
+                status.detail
+            )));
         }
         local_cli::Command::FleetList => {
             let cwd = env::current_dir()
@@ -728,6 +826,20 @@ fn run(args: &[String]) -> Result<Output, Error> {
                     };
                     return Ok(Output::success(value));
                 }
+                local_cli::VaultCommand::Secure => {
+                    if github_agent_roster::credential::required(&environment)? {
+                        if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+                            return Err(Error::type_error(
+                                "Passkey-required vault migration needs an interactive terminal.",
+                            ));
+                        }
+                        github_agent_roster::credential::Provider::native().verify()?;
+                    }
+                    let vault =
+                        github_agent_roster::vault::FileVault::from_environment(&environment)?;
+                    vault.secure()?;
+                    return Ok(Output::success("Vault master key migrated to the native credential store; the adjacent file key was removed.\n".to_owned()));
+                }
             }
         }
         local_cli::Command::Doctor
@@ -740,6 +852,9 @@ fn run(args: &[String]) -> Result<Output, Error> {
         | local_cli::Command::Recommend(_)
         | local_cli::Command::Eval(_) => {
             let environment = environment()?;
+            if matches!(&command, local_cli::Command::Doctor) {
+                github_agent_roster::app_identity::ensure(&environment)?;
+            }
             let installation = config::default_installation_root(&environment)?;
             let cwd = env::current_dir()
                 .map_err(|_| Error::new("Error", "Cannot resolve the invocation directory"))?;

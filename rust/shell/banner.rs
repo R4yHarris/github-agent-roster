@@ -2,7 +2,7 @@ use crate::json::Value;
 use crate::shell::clean_display;
 use crate::shell::configuration::endpoint_host;
 use crate::shell::render::ansi_paint;
-use crate::{Error, domain, paths};
+use crate::{Error, config, domain, paths};
 use std::path::{Path, PathBuf};
 use std::process::Command as StdCommand;
 
@@ -140,10 +140,146 @@ pub(super) fn current_branch(cwd: &Path) -> Result<String, Error> {
     if !root.join(".git").exists() && !root.join("HEAD").is_file() {
         return Ok("-".to_owned());
     }
+
     Ok(
         run_banner_git(&root, &["rev-parse", "--abbrev-ref", "HEAD"])
             .unwrap_or_else(|_| "-".to_owned()),
     )
+}
+
+fn revision_path(environment: &Value) -> Result<Option<PathBuf>, Error> {
+    Ok(config::machine_config_root(Some(environment))?
+        .map(|root| root.join(".roster").join("installed-revision")))
+}
+
+fn installed_revision(environment: &Value) -> Result<Option<String>, Error> {
+    let Some(path) = revision_path(environment)? else {
+        return Ok(None);
+    };
+    let parent = path
+        .parent()
+        .ok_or_else(|| Error::type_error("Installed revision requires a parent."))?;
+    if !crate::state::secure::private_directory_if_present(parent)? {
+        return Ok(None);
+    }
+    let Some(snapshot) = crate::state::secure::read(&path, 128)? else {
+        return Ok(None);
+    };
+    if paths::file_information(&path)?.links != 1 {
+        return Err(crate::state::secure::path_error(
+            &path,
+            "has multiple links",
+        ));
+    }
+    let revision = std::str::from_utf8(&snapshot.bytes)
+        .map_err(|_| Error::type_error("Installed revision must be UTF-8."))?
+        .trim();
+    if !matches!(revision.len(), 40 | 64) || !revision.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return Err(Error::type_error(
+            "Installed revision is malformed; run roster update to refresh it.",
+        ));
+    }
+    Ok(Some(revision.to_owned()))
+}
+
+pub fn record_installed_revision(environment: &Value, installation: &Path) -> Result<(), Error> {
+    let Some(path) = revision_path(environment)? else {
+        return Ok(());
+    };
+    let revision = run_banner_git(installation, &["rev-parse", "HEAD"])?;
+    if !matches!(revision.len(), 40 | 64) || !revision.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return Err(Error::type_error(
+            "Installed revision is not a Git object ID.",
+        ));
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| Error::type_error("Installed revision requires a parent."))?;
+    crate::state::secure::private_directory(parent, true)?;
+    crate::state::files::atomic_write_bytes(&path, format!("{revision}\n").as_bytes(), 128)?;
+    crate::state::secure::sync_directory(parent)
+}
+
+pub fn installed_version(environment: &Value, installation: &Path) -> String {
+    let revision = installed_revision(environment).ok().flatten();
+    let args = if let Some(revision) = revision.as_deref() {
+        vec!["describe", "--tags", "--always", revision]
+    } else {
+        vec!["describe", "--tags", "--always"]
+    };
+    run_banner_git(installation, &args).unwrap_or_else(|_| env!("CARGO_PKG_VERSION").to_owned())
+}
+
+fn cached_update_status(installation: &Path, environment: &Value) -> (String, Option<String>) {
+    if run_banner_git(
+        installation,
+        &["rev-parse", "--verify", "refs/remotes/origin/main"],
+    )
+    .is_err()
+    {
+        return ("skipped".to_owned(), None);
+    }
+    let revision = match installed_revision(environment) {
+        Ok(revision) => revision.unwrap_or_else(|| "HEAD".to_owned()),
+        Err(error) => {
+            return (
+                "unknown".to_owned(),
+                Some(format!(
+                    "Installed revision check failed: {}.",
+                    error.message
+                )),
+            );
+        }
+    };
+    let counts = match run_banner_git(
+        installation,
+        &[
+            "rev-list",
+            "--left-right",
+            "--count",
+            &format!("{revision}...refs/remotes/origin/main"),
+        ],
+    ) {
+        Ok(counts) => counts,
+        Err(error) => {
+            return (
+                "unknown".to_owned(),
+                Some(format!(
+                    "Update check failed: {}. Run /update --check to refresh.",
+                    error.message
+                )),
+            );
+        }
+    };
+    let mut parts = counts.split_whitespace();
+    let (Some(local), Some(remote)) = (
+        parts.next().and_then(|value| value.parse::<usize>().ok()),
+        parts.next().and_then(|value| value.parse::<usize>().ok()),
+    ) else {
+        return (
+            "unknown".to_owned(),
+            Some(
+                "Update check returned invalid cached Git counts. Run /update --check.".to_owned(),
+            ),
+        );
+    };
+    if remote > 0 && local == 0 {
+        (
+            "available".to_owned(),
+            Some(format!(
+                "Update available: cached origin/main is {remote} commit(s) ahead. Run /update or roster update."
+            )),
+        )
+    } else if remote > 0 && local > 0 {
+        (
+            "diverged".to_owned(),
+            Some("Update checkout diverged from cached origin/main. Preserve work and run /update --check.".to_owned()),
+        )
+    } else {
+        ("skipped".to_owned(), None)
+    }
 }
 
 pub fn collect_banner_facts(
@@ -164,7 +300,22 @@ pub(super) fn banner_for_branch(
     branch: &str,
 ) -> Value {
     let mut warnings = Vec::new();
-    let version = match run_banner_git(installation, &["describe", "--tags", "--always"]) {
+    let revision = match installed_revision(environment) {
+        Ok(revision) => revision,
+        Err(error) => {
+            warnings.push(Value::string(&format!(
+                "Installed revision check failed: {}.",
+                error.message
+            )));
+            None
+        }
+    };
+    let version_args = if let Some(revision) = revision.as_deref() {
+        vec!["describe", "--tags", "--always", revision]
+    } else {
+        vec!["describe", "--tags", "--always"]
+    };
+    let version = match run_banner_git(installation, &version_args) {
         Ok(v) => v,
         Err(_) => env!("CARGO_PKG_VERSION").to_owned(),
     };
@@ -219,6 +370,13 @@ pub(super) fn banner_for_branch(
                 "-".to_owned()
             }
         };
+    let (update, update_warning) = cached_update_status(installation, environment);
+    if let Some(warning) = update_warning {
+        let warning = Value::string(&warning);
+        if !warnings.contains(&warning) {
+            warnings.push(warning);
+        }
+    }
     Value::object(vec![
         ("version", Value::string(&version)),
         ("platform", Value::string(&platform)),
@@ -229,7 +387,112 @@ pub(super) fn banner_for_branch(
         ("model", Value::string(&model)),
         ("host", Value::string(&host)),
         ("contracts", Value::string(&contracts)),
-        ("update", Value::string("skipped")),
+        ("update", Value::string(&update)),
         ("warnings", Value::Array(warnings)),
     ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::files;
+    use std::fs;
+
+    fn git(root: &Path, args: &[&str]) -> Result<(), Box<dyn std::error::Error>> {
+        let executable = std::env::var_os("ROSTER_TEST_GIT")
+            .or_else(|| std::env::var_os("ROSTER_GIT"))
+            .unwrap_or_else(|| "git".into());
+        let output = StdCommand::new(executable)
+            .current_dir(root)
+            .args(args)
+            .output()?;
+        if !output.status.success() {
+            return Err(String::from_utf8_lossy(&output.stderr).into_owned().into());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cached_update_warning_is_offline_and_visible() -> Result<(), Box<dyn std::error::Error>> {
+        let root = std::env::temp_dir().join(format!("roster-banner-update-{}", files::nonce()?));
+        files::create_private_directories(&root)?;
+        git(&root, &["init", "-b", "main", "--quiet"])?;
+        git(
+            &root,
+            &[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@local",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "base",
+                "--quiet",
+            ],
+        )?;
+        git(&root, &["update-ref", "refs/remotes/origin/main", "HEAD"])?;
+        let environment = Value::object(Vec::new());
+        assert_eq!(cached_update_status(&root, &environment).0, "skipped");
+        git(&root, &["checkout", "--quiet", "-b", "remote"])?;
+        git(
+            &root,
+            &[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@local",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "remote",
+                "--quiet",
+            ],
+        )?;
+        git(&root, &["update-ref", "refs/remotes/origin/main", "HEAD"])?;
+        git(&root, &["checkout", "--quiet", "main"])?;
+        let (status, warning) = cached_update_status(&root, &environment);
+        assert_eq!(status, "available");
+        assert!(
+            warning
+                .as_deref()
+                .is_some_and(|text| text.contains("1 commit(s) ahead"))
+        );
+        let facts = banner_for_branch(
+            &root,
+            &root,
+            &Value::object(Vec::new()),
+            &Value::object(Vec::new()),
+            "main",
+        );
+        let banner = format_banner(&facts, false);
+        assert!(banner.contains("update available"));
+        assert!(banner.contains("Run /update or roster update"));
+        let machine = root.join("machine");
+        files::create_private_directories(&machine)?;
+        let environment = Value::object(vec![(
+            "ROSTER_MACHINE_HOME",
+            Value::string(&machine.to_string_lossy()),
+        )]);
+        record_installed_revision(&environment, &root)?;
+        let installed = run_banner_git(&root, &["rev-parse", "--short", "HEAD"])?;
+        git(&root, &["checkout", "--quiet", "remote"])?;
+        assert_eq!(cached_update_status(&root, &environment).0, "available");
+        let facts = banner_for_branch(
+            &root,
+            &root,
+            &environment,
+            &Value::object(Vec::new()),
+            "remote",
+        );
+        assert_eq!(
+            facts
+                .get("version")
+                .and_then(Value::as_string)
+                .and_then(|value| value.to_utf8().ok()),
+            Some(installed)
+        );
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
 }

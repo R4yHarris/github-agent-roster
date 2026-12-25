@@ -1,8 +1,7 @@
 use crate::json::Value;
 use crate::shell::clean_display;
-use crate::text::{Text, trim};
+use crate::text::Text;
 use crate::{Error, MAX_SAFE_INTEGER, config, domain, paths, settings};
-use std::fs;
 use std::io::Write;
 use std::path::Path;
 
@@ -10,45 +9,7 @@ pub fn check_app_identity(cwd: &Path, env: Option<&Value>) -> Result<Value, Erro
     let env_val = env
         .cloned()
         .unwrap_or_else(crate::ask::environment_value_from_process);
-    let present = |key: &str| -> Option<String> {
-        env_val
-            .get(key)
-            .and_then(Value::as_string)
-            .and_then(|t| t.to_utf8().ok())
-            .filter(|s| !trim(&Text::from(s.as_str()).0).is_empty())
-    };
-    let app_id = present("GITHUB_APP_ID");
-    let key_path = present("GITHUB_APP_PRIVATE_KEY_PATH");
-    let env_present = app_id.is_some() && key_path.is_some();
-    let mut key_file_exists = false;
-    let mut key_warning: Option<&'static str> = None;
-    if let Some(key_path) = key_path {
-        let resolved = paths::resolve(cwd, Path::new(&key_path))?;
-        match fs::metadata(&resolved) {
-            Ok(entry) => {
-                key_file_exists = entry.is_file();
-                if !key_file_exists {
-                    key_warning = Some("App private-key path is not a regular file.");
-                }
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                key_warning = Some("App private-key file is missing.");
-            }
-            Err(_) => {
-                key_warning = Some(
-                    "App private-key file could not be checked; inspect local file permissions.",
-                );
-            }
-        }
-    }
-    let mut result = Value::object(vec![
-        ("envPresent", Value::Boolean(env_present)),
-        ("keyFileExists", Value::Boolean(key_file_exists)),
-    ]);
-    if let Some(warning) = key_warning {
-        domain::put(&mut result, "keyWarning", Value::string(warning))?;
-    }
-    Ok(result)
+    crate::app_identity::status(&env_val, cwd)
 }
 
 pub fn format_app_identity(result: &Value) -> Result<String, Error> {
@@ -62,10 +23,18 @@ pub fn format_app_identity(result: &Value) -> Result<String, Error> {
             "Expected App environment and key-file presence checks",
         ));
     };
-    let mut text = if *env_present {
+    let configured = result.get("configured") == Some(&Value::Boolean(true));
+    let source = result
+        .get("source")
+        .and_then(Value::as_string)
+        .and_then(|value| value.to_utf8().ok())
+        .unwrap_or_else(|| "environment".to_owned());
+    let mut text = if configured {
+        format!("App identity configured ({source})\n")
+    } else if *env_present {
         "App env present\n".to_owned()
     } else {
-        "App env missing\nWindows User environment (restart the shell after setx):\n  setx GITHUB_APP_ID \"<app-id>\"\n  setx GITHUB_APP_PRIVATE_KEY_PATH \"<absolute-path-to-existing-pem>\"\nUnix shell environment:\n  export GITHUB_APP_ID=\"<app-id>\"\n  export GITHUB_APP_PRIVATE_KEY_PATH=\"<absolute-path-to-existing-pem>\"\n".to_owned()
+        "App env missing; App identity not configured\nUse roster identity setup --id ID --key PATH, or set GITHUB_APP_ID and GITHUB_APP_PRIVATE_KEY_PATH in the trusted launcher.\n".to_owned()
     };
     if let Some(warning) = result
         .get("keyWarning")

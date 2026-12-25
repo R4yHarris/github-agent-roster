@@ -11,6 +11,9 @@ not App or policy authority. Managed denies remain immutable; a rule does not
 enable a tool, sandbox or publication route. The exact UX and persistence
 boundary is [PERMISSIONS.md](PERMISSIONS.md); the cross-harness decisions are
 [HARNESS_COMPARISON.md](HARNESS_COMPARISON.md).
+App identity state, passkey verification and OS-backed vault master keys are
+covered in [IDENTITY.md](IDENTITY.md); no key contents or tokens enter that
+configuration.
 
 ## Principal and trust boundaries
 

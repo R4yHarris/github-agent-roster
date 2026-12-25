@@ -7,13 +7,15 @@ use tokio::time::Instant;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::cancel::CancellationToken;
+#[cfg(test)]
+use crate::config;
 use crate::execution::{owned, tools};
 use crate::json::{self, Value};
 use crate::llm::http::{Body, Request, Transport};
 use crate::process::Limits;
 use crate::state::{redaction, secure};
 use crate::text::Text;
-use crate::{Error, config, domain, host, identity, paths, start};
+use crate::{Error, domain, host, identity, paths, start};
 
 #[cfg(test)]
 mod tests;
@@ -163,9 +165,16 @@ impl Credentials {
                 "GitHub intake requires complete GITHUB_APP_ID and GITHUB_APP_PRIVATE_KEY_PATH; human authentication is never substituted",
             )
         };
-        let app_id = config::environment_value(environment, "GITHUB_APP_ID")?
-            .ok_or_else(missing)?
-            .clone();
+        let (identity, source) = crate::app_identity::resolve(environment)
+            .map_err(|error| {
+                if error.code == Some("ROSTER_GITHUB_APP") {
+                    missing()
+                } else {
+                    error
+                }
+            })?
+            .ok_or_else(missing)?;
+        let app_id = Text::from(identity.app_id.as_deref().ok_or_else(missing)?);
         let id = app_id.to_utf8()?;
         if id.is_empty()
             || id.len() > 20
@@ -174,8 +183,11 @@ impl Credentials {
         {
             return Err(missing());
         }
-        let key =
-            host::selected_path(environment, "GITHUB_APP_PRIVATE_KEY_PATH")?.ok_or_else(missing)?;
+        let key = if source == "environment" {
+            host::selected_path(environment, "GITHUB_APP_PRIVATE_KEY_PATH")?.ok_or_else(missing)?
+        } else {
+            identity.private_key_path.ok_or_else(missing)?
+        };
         let node = host::selected_path(environment, "ROSTER_NODE20")?.ok_or_else(|| {
             error(
                 "ROSTER_GITHUB_HOST",

@@ -1,0 +1,214 @@
+use crate::shell::permissions::policy::{Action, Kind};
+use crate::shell::{ShellAction, ShellSession};
+use crate::{Error, app_identity, credential, local_cli};
+
+impl ShellSession {
+    pub(super) fn command_identity(&mut self, raw: &str) -> Result<ShellAction, Error> {
+        let args = split_args(raw)?;
+        let action = local_cli::parse_identity_args(&args)?;
+        let output = match action {
+            local_cli::IdentityCommand::Status => {
+                app_identity::format_status(&app_identity::status(&self.environment, &self.cwd)?)?
+            }
+
+            local_cli::IdentityCommand::Setup { id, key, replace } => {
+                self.require_passkey()?;
+                self.approve_action(
+                    Action::new(Kind::Tool, "identity:setup"),
+                    "Configure the machine GitHub App identity (ID and external key path only).",
+                )?;
+                let path = app_identity::setup(
+                    &self.environment,
+                    &self.cwd,
+                    &self.installation,
+                    &id,
+                    &key,
+                    replace,
+                )?;
+                format!(
+                    "Configured GitHub App identity in {}. Key contents were not stored.\n",
+                    path.display()
+                )
+            }
+            local_cli::IdentityCommand::Clear => {
+                self.require_passkey()?;
+                self.approve_action(Action::new(Kind::Tool, "identity:clear"), "Clear machine GitHub App identity configuration; preserve the external key file.")?;
+                let path = app_identity::clear(&self.environment)?;
+                format!(
+                    "Cleared GitHub App identity configuration in {}. The external key file was preserved.\n",
+                    path.display()
+                )
+            }
+        };
+        Ok(ShellAction::Continue(output))
+    }
+
+    pub(super) fn command_passkey(&mut self, raw: &str) -> Result<ShellAction, Error> {
+        let command = raw.trim().to_ascii_lowercase();
+        let provider = credential::Provider::native();
+        let output = match command.as_str() {
+            "" | "status" => {
+                let status = provider.status()?;
+                format!(
+                    "Credential store: {}. Passkey: {}. {}\n",
+                    if status.store {
+                        "available"
+                    } else {
+                        "unavailable"
+                    },
+                    if status.passkey {
+                        "available"
+                    } else {
+                        "unavailable"
+                    },
+                    status.detail
+                )
+            }
+            "verify" => {
+                self.approve_action(
+                    Action::new(Kind::Tool, "passkey:verify"),
+                    "Request native operator passkey or OS credential verification.",
+                )?;
+                provider.verify()?;
+                self.passkey_verified = true;
+                "Passkey verification succeeded.\n".to_owned()
+            }
+
+            _ => return Err(Error::type_error("Use /passkey status|verify.")),
+        };
+        Ok(ShellAction::Continue(output))
+    }
+}
+
+impl ShellSession {
+    pub(super) fn require_passkey(&self) -> Result<(), Error> {
+        if credential::required(&self.environment)? && !self.passkey_verified {
+            return Err(Error::type_error(
+                "Passkey verification is required for this action; run /passkey verify first.",
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn split_args(raw: &str) -> Result<Vec<String>, Error> {
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut quote = None;
+    for ch in raw.chars() {
+        if let Some(end) = quote {
+            if ch == end {
+                quote = None;
+            } else {
+                current.push(ch);
+            }
+        } else if matches!(ch, '"' | '\'') && current.is_empty() {
+            quote = Some(ch);
+        } else if ch.is_whitespace() {
+            if !current.is_empty() {
+                args.push(std::mem::take(&mut current));
+            }
+        } else {
+            current.push(ch);
+        }
+    }
+    if quote.is_some() {
+        return Err(Error::type_error(
+            "Use matching quotes around identity paths.",
+        ));
+    }
+    if !current.is_empty() {
+        args.push(current);
+    }
+    Ok(args)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::json::Value;
+    use crate::state::files;
+    use std::fs;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn identity_commands_are_explicit_and_inline_secrets_never_reach_history()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = std::env::temp_dir().join(format!("roster-identity-shell-{}", files::nonce()?));
+        let project = root.join("project");
+        let external = root.join("external");
+        files::create_private_directories(&project)?;
+        files::create_private_directories(&external)?;
+        let key = external.join("app.pem");
+        fs::write(&key, "fixture")?;
+        let environment = Value::object(vec![(
+            "ROSTER_MACHINE_HOME",
+            Value::string(&root.to_string_lossy()),
+        )]);
+        let mut session = ShellSession::new(&project, &project, &environment, false)?;
+        assert!(
+            session
+                .dispatch_line("/auth token PROOF inline-secret")
+                .await
+                .is_err()
+        );
+        assert!(
+            session
+                .history
+                .lines()
+                .iter()
+                .all(|line| !line.contains("inline-secret"))
+        );
+        assert!(
+            matches!(session.dispatch_line("/identity status").await?, ShellAction::Continue(ref out) if out.contains("not configured"))
+        );
+        session.environment = Value::object(vec![
+            (
+                "ROSTER_MACHINE_HOME",
+                Value::string(&root.to_string_lossy()),
+            ),
+            ("ROSTER_REQUIRE_PASSKEY", Value::string("true")),
+        ]);
+        let error = session
+            .dispatch_line(&format!(
+                "/identity setup --id 42 --key \"{}\"",
+                key.display()
+            ))
+            .await
+            .err()
+            .ok_or("missing passkey gate")?;
+        assert!(error.message.contains("Passkey verification is required"));
+        session.passkey_verified = true;
+        session.handle_permissions_command("allow Tool(identity:setup) --scope session")?;
+        assert!(
+            matches!(session.dispatch_line(&format!("/identity setup --id 42 --key \"{}\"", key.display())).await?, ShellAction::Continue(ref out) if out.contains("Configured GitHub App identity"))
+        );
+        assert!(
+            matches!(session.dispatch_line("/passkey status").await?, ShellAction::Continue(ref out) if out.contains("Credential store:"))
+        );
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn secret_input_fails_closed_without_hidden_terminal() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let root = std::env::temp_dir().join(format!("roster-hidden-input-{}", files::nonce()?));
+        files::create_private_directories(&root)?;
+        let history = crate::shell::ShellHistory::new(&root, None);
+        let mut stdout = std::io::stdout();
+        let error = crate::shell::terminal::read_interactive_line(
+            &mut stdout,
+            "Secret:",
+            &history,
+            true,
+            80,
+            &root,
+            None,
+        )
+        .err()
+        .ok_or("secret input unexpectedly accepted")?;
+        assert!(error.message.contains("echo disabled"));
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+}

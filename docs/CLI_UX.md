@@ -30,6 +30,8 @@ Permission UX is defined in [PERMISSIONS.md](PERMISSIONS.md): typed
 allow/ask/deny rules, directory grants, process-only modes, explicit scopes,
 keyboard aliases, no timeout and default deny. The tracked research list and
 adopted/rejected patterns are in [HARNESS_COMPARISON.md](HARNESS_COMPARISON.md).
+GitHub App identity setup, passkey verification and OS-backed vault migration
+are in [IDENTITY.md](IDENTITY.md).
 
 ## Local-only copy from WSL to a Windows Dev Drive
 

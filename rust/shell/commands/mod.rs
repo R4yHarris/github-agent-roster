@@ -2,6 +2,7 @@ mod ask;
 mod board;
 mod catalog;
 mod feedback;
+mod identity;
 mod media;
 mod model;
 mod queue;
@@ -80,6 +81,8 @@ enum Verb {
     Review,
     Retry,
     Auth,
+    Identity,
+    Passkey,
     Verbosity,
     Permissions,
     Directory,
@@ -154,6 +157,8 @@ impl<'a> Command<'a> {
             "review" => Verb::Review,
             "retry" => Verb::Retry,
             "auth" => Verb::Auth,
+            "identity" => Verb::Identity,
+            "passkey" => Verb::Passkey,
             "verbosity" => Verb::Verbosity,
             "permissions" => Verb::Permissions,
             "directory" => Verb::Directory,
@@ -176,6 +181,16 @@ impl<'a> Command<'a> {
 
     pub(super) fn ask_text(&self) -> Option<&'a str> {
         (self.verb == Verb::Ask).then_some(self.args)
+    }
+
+    pub(super) fn inline_secret(&self) -> bool {
+        self.verb == Verb::Auth
+            && self
+                .args
+                .split_whitespace()
+                .next()
+                .is_some_and(|verb| matches!(verb.to_ascii_lowercase().as_str(), "token" | "set"))
+            && self.args.split_whitespace().nth(2).is_some()
     }
 }
 
@@ -243,6 +258,8 @@ impl ShellSession {
             Verb::Review => self.command_review(args),
             Verb::Retry => self.command_retry(args).await,
             Verb::Auth => self.command_auth(args),
+            Verb::Identity => self.command_identity(args),
+            Verb::Passkey => self.command_passkey(args),
             Verb::Verbosity => self.command_verbosity(args),
             Verb::Permissions => self.command_permissions(args),
             Verb::Directory => self.command_directory(args),

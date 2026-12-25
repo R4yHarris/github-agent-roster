@@ -33,6 +33,9 @@ applyTo: "rust/shell/**/*.rs,rust/shell.rs,docs/CLI_UX.md,docs/PERMISSIONS.md"
   shell, elevation, network, MCP or publication authority.
 - Do not claim OS sandbox containment from a permission mode or status string.
   OpenShell readiness is separate and must be verified.
+- Passkey status is not user verification. Keep OS prompts explicit, never
+  store key contents in identity config, and mask/refuse inline secrets before
+  repaint or history persistence.
 - Keep prompt/rail repaint idempotent after approval, denial and failure.
   Preserve scrollback, cursor position and queued input; never paint a second
   empty prompt or rail.

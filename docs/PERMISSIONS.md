@@ -141,6 +141,10 @@ closed and reports the path. `/permissions list` shows IDs and scopes;
 revoke ID` removes an exact grant and also checks rules/directories. IDs accept
 unique prefixes of at least eight hexadecimal characters.
 
+Permission state contains action patterns and paths, not passwords or key
+contents. For OS-backed vault master keys, passkey verification and GitHub App
+identity setup, see [IDENTITY.md](IDENTITY.md).
+
 `/permissions reset` clears session grants, rules and directory grants and
 returns to prompt mode. It preserves project and machine configuration.
 `/permissions clear all` is explicit and clears all three rule scopes plus
