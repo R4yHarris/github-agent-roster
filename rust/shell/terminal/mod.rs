@@ -189,6 +189,11 @@ pub(super) fn read_interactive_line(
             }
         }
     }
+    if secret_mode {
+        return Err(Error::type_error(
+            "Secret input requires an interactive terminal with echo disabled; no value was read.",
+        ));
+    }
     let stdin = std::io::stdin();
     let mut reader = stdin.lock();
     let mut line = String::new();

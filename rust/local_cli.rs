@@ -43,6 +43,10 @@ pub const HELP: &str = "Usage:
   roster vault set NAME
   roster vault list
   roster vault get NAME
+  roster vault secure
+  roster identity status|clear
+  roster identity setup --id ID --key PATH [--replace]
+  roster passkey status|verify
   roster recommend --task-class feat|fix|docs|test [--difficulty 1-5] [--json]
   roster eval TARGET accept|reject|rework 1-5 y|n --local|--post [--minutes N] [--comment TEXT]
   roster run --seat coder --runtime builtin [--skip-review]
@@ -109,6 +113,18 @@ pub enum VaultCommand {
     Set(String),
     List,
     Get(String),
+    Secure,
+}
+
+#[derive(Debug, Clone)]
+pub enum IdentityCommand {
+    Status,
+    Setup {
+        id: String,
+        key: PathBuf,
+        replace: bool,
+    },
+    Clear,
 }
 
 #[derive(Debug, Clone)]
@@ -130,6 +146,8 @@ pub enum Command {
     Bench,
     LearnRecurring,
     Vault(VaultCommand),
+    Identity(IdentityCommand),
+    Passkey { verify: bool },
     Status(status::Options),
     Stats(Stats),
     Recommend(Recommend),
@@ -138,6 +156,62 @@ pub enum Command {
     Recipe(PathBuf),
     Arguments,
     Catalog { root: String, fields: Vec<String> },
+}
+
+pub fn parse_identity_args(args: &[String]) -> Result<IdentityCommand, Error> {
+    match args {
+        [] => Ok(IdentityCommand::Status),
+        [command] if command == "status" => Ok(IdentityCommand::Status),
+        [command] if command == "clear" => Ok(IdentityCommand::Clear),
+        [command, flags @ ..] if command == "setup" => {
+            let mut id = None;
+            let mut key = None;
+            let mut replace = false;
+            let mut index = 0;
+            while let Some(flag) = flags.get(index) {
+                match flag.as_str() {
+                    "--id" => {
+                        index += 1;
+                        if id.is_some()
+                            || flags.get(index).is_none_or(|value| value.starts_with('-'))
+                        {
+                            return Err(Error::type_error(
+                                "Use roster identity setup --id ID --key PATH [--replace].",
+                            ));
+                        }
+                        id = flags.get(index).cloned();
+                    }
+                    "--key" => {
+                        index += 1;
+                        if key.is_some()
+                            || flags.get(index).is_none_or(|value| value.starts_with('-'))
+                        {
+                            return Err(Error::type_error(
+                                "Use roster identity setup --id ID --key PATH [--replace].",
+                            ));
+                        }
+                        key = flags.get(index).map(PathBuf::from);
+                    }
+                    "--replace" if !replace => replace = true,
+                    _ => {
+                        return Err(Error::type_error(
+                            "Use roster identity setup --id ID --key PATH [--replace].",
+                        ));
+                    }
+                }
+                index += 1;
+            }
+            Ok(IdentityCommand::Setup {
+                id: id.ok_or_else(|| Error::type_error("App identity setup requires --id ID."))?,
+                key: key
+                    .ok_or_else(|| Error::type_error("App identity setup requires --key PATH."))?,
+                replace,
+            })
+        }
+        _ => Err(Error::type_error(
+            "Use roster identity status|setup --id ID --key PATH [--replace]|clear.",
+        )),
+    }
 }
 
 fn parse_stats(args: &[String]) -> Result<Stats, Error> {
@@ -331,6 +405,12 @@ pub fn subcommand_help(name: &str) -> Option<&'static str> {
         "doctor" => Some(
             "Usage:\n  roster doctor\n  roster doctor --copilot [--opt-in] [--runtime PATH] [--model ID]\n  roster doctor --openshell [--opt-in] [--approve-live] [--runtime PATH] [--prover PATH] [--gateway URL] [--policy PATH] [--provider ID]\n\nChecks local prerequisites offline without contacting GitHub or printing secret values.\n",
         ),
+        "identity" => Some(
+            "Usage:\n  roster identity status|clear\n  roster identity setup --id ID --key PATH [--replace]\n\nConfigures machine-scoped GitHub App identity from an external key path; status is offline and never prints key contents.\n",
+        ),
+        "passkey" => Some(
+            "Usage:\n  roster passkey status|verify\n\nReports native credential-store availability or explicitly requests OS passkey verification.\n",
+        ),
         "ask" => Some(
             "Usage:\n  roster ask \"TEXT\"\n  roster ask --pending|--cancel|--resume [\"TEXT\"]\n\nCreates a GitHub issue when gh is available, or saves a local ask draft.\nFor a local task use roster -p \"TEXT\". For a local repository copy use /copyrepo in the shell.\n",
         ),
@@ -356,7 +436,7 @@ pub fn subcommand_help(name: &str) -> Option<&'static str> {
             "Usage:\n  roster recommend --task-class feat|fix|docs|test [--difficulty 1-5] [--json]\n\nSuggests a model route from bounded local history.\n",
         ),
         "vault" => Some(
-            "Usage:\n  roster vault set NAME\n  roster vault list\n  roster vault get NAME\n\nManages encrypted local credentials without printing secrets on list.\n",
+            "Usage:\n  roster vault set NAME\n  roster vault list\n  roster vault get NAME\n  roster vault secure\n\nManages encrypted local credentials; secure migrates the master key to the native OS credential store.\n",
         ),
         "init" => Some(
             "Usage:\n  roster init\n\nCopies review-only example configs without overwriting human-owned agent-policy.yml.\n",
@@ -472,6 +552,23 @@ pub fn parse(args: &[String]) -> Result<Command, Error> {
         [command, operation, name] if command == "vault" && operation == "get" => {
             Ok(Command::Vault(VaultCommand::Get(name.clone())))
         }
+        [command, operation] if command == "vault" && operation == "secure" => {
+            Ok(Command::Vault(VaultCommand::Secure))
+        }
+        [command, args @ ..] if command == "identity" => {
+            Ok(Command::Identity(parse_identity_args(args)?))
+        }
+        [command, app, args @ ..] if command == "auth" && app == "app" => {
+            Ok(Command::Identity(parse_identity_args(args)?))
+        }
+        [command, operation]
+            if command == "passkey" && matches!(operation.as_str(), "status" | "verify") =>
+        {
+            Ok(Command::Passkey {
+                verify: operation == "verify",
+            })
+        }
+        [command] if command == "passkey" => Ok(Command::Passkey { verify: false }),
         [command, flags @ ..] if command == "status" => {
             Ok(Command::Status(status::Options::parse(flags)?))
         }

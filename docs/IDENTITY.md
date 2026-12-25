@@ -1,0 +1,108 @@
+# GitHub App identity, passkeys and secure storage
+
+This is the native Roster permission/identity boundary for
+[FEATURE_SPEC.md](FEATURE_SPEC.md) sections 3, 5.1, 5.7 and 5.8. Roster
+configures and verifies the GitHub App principal; it does not create a GitHub
+App, collect a private key, or substitute human GitHub authentication.
+
+## Default install and update setup
+
+The installer and updater keep the reviewed contracts submodule pinned. The
+first shell, doctor, update or identity command initializes a private,
+machine-scoped `~/.roster/app-identity.json` with empty fields when absent.
+The installer invokes `roster doctor`, so this default state is created during
+normal installation. Updates preserve configured identity state and refresh the
+contracts pin; they never overwrite an external private key.
+
+The file stores only the App ID and an absolute external key path. It never
+stores PEM contents, tokens, installation tokens or passwords. Environment
+`GITHUB_APP_ID` plus `GITHUB_APP_PRIVATE_KEY_PATH` takes precedence as a pair;
+Roster never mixes one environment field with a different machine field.
+
+## Commands
+
+```text
+roster identity status
+roster identity setup --id ID --key PATH [--replace]
+roster identity clear
+roster auth app status
+roster passkey status
+roster passkey verify
+roster vault secure
+
+/identity status
+/identity setup --id ID --key PATH [--replace]
+/identity clear
+/passkey status
+/passkey verify
+/vault secure
+```
+
+`setup` requires an existing regular single-link key outside the repository and
+installation checkout, bounded to 64 KiB. `--replace` is explicit. `clear`
+removes only Roster's machine configuration; it preserves the external key.
+Status is offline and distinguishes configured from authenticated. Actual
+authentication uses the reviewed contracts SDK at App-required operations;
+missing credentials fail closed without human fallback.
+
+## Passkey and OS credential storage
+
+| Platform | Credential store | Passkey verification |
+| --- | --- | --- |
+| Windows | Windows PasswordVault through PowerShell 5 WinRT | Windows Hello via `UserConsentVerifier`; explicit `/passkey verify` |
+| macOS | Keychain through `security` | Optional absolute `ROSTER_PASSKEY_COMMAND` operator verifier |
+| Linux | Secret Service through `secret-tool` when installed | Optional absolute `ROSTER_PASSKEY_COMMAND` operator verifier |
+
+`/passkey status` is read-only and never prompts. `/passkey verify` requests
+operator approval, then invokes the native verifier; success is process-local
+and never stored as a permanent grant. A status result is not proof of user
+presence. If a platform provider is unavailable, Roster reports it explicitly.
+Windows console hosts use the available `UserConsentVerifier` API; desktop
+hosts that require window interop can supply `ROSTER_PASSKEY_COMMAND`.
+Verification waits at most 30 seconds and reports timeout or cancellation.
+Windows Credential Locker roaming follows the user's Microsoft account policy;
+Roster does not override it.
+
+Set `ROSTER_REQUIRE_PASSKEY=true` to require verification before shell
+identity setup/clear, vault migration, or hidden credential entry. Top-level
+mutations with this flag require an interactive terminal. `false` is the
+default to preserve unattended local operation; it never claims passkey
+verification occurred.
+
+## Vault and permission persistence
+
+`roster vault set NAME` reads a secret from stdin; `roster vault get NAME`
+refuses terminal stdout and must be piped. `/vault set NAME` and
+`/auth token NAME` use hidden input. Inline `/auth token NAME VALUE` is
+refused, masked while typed, and omitted from shell history.
+
+The existing vault encrypts values with AES-256-GCM and authenticates secret
+names. `roster vault secure` or `/vault secure` moves the 32-byte master key
+to the native OS credential store, verifies a round trip, records a bounded
+provider marker and removes the adjacent `.key`. It preserves encrypted entries.
+If the provider is unavailable or loses the key, the vault fails closed; do not
+clear the OS credential entry while encrypted vault data is still needed.
+
+Permission rules and exact grants are owner-only, single-link JSON under
+`~/.roster/permissions` or the canonical project `.roster/permissions`.
+They contain action patterns and paths, not passwords or key contents. Managed
+deny remains immutable; a credential-store grant never grants policy,
+workflow, publication or OS elevation.
+
+## Startup update warnings
+
+Startup checks only the cached `origin/main` ref; it never fetches on shell
+load. `/update --check` refreshes that ref explicitly. If cached `origin/main`
+is ahead of the installed revision, the banner warns and points to `/update`.
+After a successful native update, Roster records the installed Git revision
+privately so a failed later build cannot make the source checkout look like the
+running binary.
+
+## Official references
+
+- [GitHub App installation authentication](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/authenticating-as-a-github-app-installation)
+- [Windows PasswordVault](https://learn.microsoft.com/windows/uwp/security/credential-locker)
+- [Windows Hello UserConsentVerifier](https://learn.microsoft.com/en-us/uwp/api/windows.security.credentials.ui.userconsentverifier?view=winrt-28000)
+- [Apple Keychain Services](https://developer.apple.com/documentation/security/keychain-services)
+- [freedesktop Secret Service](https://specifications.freedesktop.org/secret-service/latest/)
+- [Yubico libfido2](https://developers.yubico.com/libfido2/)

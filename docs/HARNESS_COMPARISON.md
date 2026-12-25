@@ -48,6 +48,13 @@ is [PERMISSIONS.md](PERMISSIONS.md); product boundaries are
 | Host command gate | Working | `!COMMAND` and `/exec COMMAND` share the same permission gate; compound allow patterns fail closed unless exact. |
 | Network/MCP rules | Evaluation only | Rules can be tested and stored; native shell has no network/MCP execution surface, so no tool is enabled or claimed. |
 
+## Identity and passkey storage
+
+Identity and passkey storage follow the platform boundaries in
+[IDENTITY.md](IDENTITY.md): Windows PasswordVault/Hello, macOS Keychain,
+Linux Secret Service and explicit operator verifiers. GitHub App identity
+remains separate from human GitHub authentication.
+
 ## Human-interface references
 
 - [Apple HIG: Accessibility](https://developer.apple.com/design/human-interface-guidelines/accessibility.md): keyboard access, no color-only signals, adaptable feedback.

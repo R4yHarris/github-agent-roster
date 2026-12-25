@@ -146,6 +146,41 @@ fn composer_cap(rows: usize) -> usize {
     }
 }
 
+fn sensitive_command(chars: &[char]) -> bool {
+    let text = chars.iter().collect::<String>().to_ascii_lowercase();
+    let text = text.trim_start();
+    ["/auth token ", "/auth set ", "/vault set "]
+        .iter()
+        .any(|prefix| text.starts_with(prefix))
+}
+
+fn inline_secret_start(chars: &[char]) -> Option<usize> {
+    if !sensitive_command(chars) {
+        return None;
+    }
+    let mut index = chars
+        .iter()
+        .position(|ch| !ch.is_whitespace())
+        .unwrap_or(chars.len());
+    let mut words = 0;
+    while index < chars.len() {
+        while index < chars.len() && chars[index].is_whitespace() {
+            index += 1;
+        }
+        if index == chars.len() {
+            break;
+        }
+        if words == 3 {
+            return Some(index);
+        }
+        while index < chars.len() && !chars[index].is_whitespace() {
+            index += 1;
+        }
+        words += 1;
+    }
+    None
+}
+
 impl LineEditor {
     pub fn new(history: Vec<String>, secret_mode: bool) -> Self {
         Self::with_history(Arc::new(history), secret_mode)
@@ -197,7 +232,11 @@ impl LineEditor {
         let collapsed = self
             .pastes_dir
             .as_ref()
-            .filter(|_| !self.secret_mode)
+            .filter(|_| {
+                !self.secret_mode
+                    && !sensitive_command(&self.chars)
+                    && !sensitive_command(&normalized.chars().collect::<Vec<_>>())
+            })
             .and_then(|dir| {
                 crate::attachments::collapse_large_paste(&normalized, self.paste_counter + 1, dir)
             });
@@ -215,7 +254,7 @@ impl LineEditor {
     }
 
     pub fn tab_candidates(&self) -> Vec<String> {
-        if self.secret_mode {
+        if self.secret_mode || inline_secret_start(&self.chars).is_some() {
             return Vec::new();
         }
         let current = self.text();
@@ -259,6 +298,18 @@ impl LineEditor {
 
     pub fn text(&self) -> String {
         self.chars.iter().collect()
+    }
+
+    fn visible_chars(&self) -> Vec<char> {
+        let mut visible = self.chars.clone();
+        if let Some(start) = inline_secret_start(&visible) {
+            for ch in &mut visible[start..] {
+                if !ch.is_whitespace() {
+                    *ch = '*';
+                }
+            }
+        }
+        visible
     }
 
     pub fn cursor(&self) -> usize {
@@ -512,7 +563,7 @@ impl LineEditor {
     }
 
     pub fn tab_complete(&mut self) -> bool {
-        if self.secret_mode {
+        if self.secret_mode || inline_secret_start(&self.chars).is_some() {
             return false;
         }
         let current = self.text();
@@ -819,7 +870,8 @@ pub(in crate::shell) fn format_multiline_editor_repaint(
     let mut col = prompt_len % wrap_width;
     let mut target_row = row;
     let mut target_col = col;
-    for (idx, &ch) in editor.chars.iter().enumerate() {
+    let visible = editor.visible_chars();
+    for (idx, &ch) in visible.iter().enumerate() {
         if idx == editor.cursor() {
             target_row = row;
             target_col = col;
@@ -870,7 +922,8 @@ fn format_capped_editor(
     cap: usize,
 ) -> String {
     let width = cols.saturating_sub(prompt_width + 1).max(1);
-    let lines = visual_lines(&editor.chars, width);
+    let visible = editor.visible_chars();
+    let lines = visual_lines(&visible, width);
     let (cursor_row, cursor_col) = cursor_line(&lines, editor.cursor());
     let overflow = lines.len() > cap;
     let content_rows = if overflow {
@@ -958,6 +1011,19 @@ pub(super) fn repaint_editor_line(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inline_secret_values_are_masked_before_repaint() {
+        let mut editor = LineEditor::new(Vec::new(), false).with_layout(80, 24, "roster> ");
+        for ch in "/auth token PROOF hidden-value".chars() {
+            editor.insert_char(ch);
+        }
+        let mut previous = 0;
+        let output = format_multiline_editor_repaint("roster> ", &editor, &mut previous, 80);
+        assert!(output.contains("/auth token PROOF"));
+        assert!(!output.contains("hidden-value"));
+        assert!(output.contains("************"));
+    }
 
     #[test]
     fn editor_caps_visible_rows_and_navigates_explicit_lines_before_history() {

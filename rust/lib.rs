@@ -1,3 +1,4 @@
+pub mod app_identity;
 pub mod arguments;
 pub mod ask;
 pub mod attachments;
@@ -6,6 +7,7 @@ pub mod capabilities;
 pub mod catalog;
 pub mod clock;
 pub mod config;
+pub mod credential;
 pub mod delivery;
 pub mod diagnostics;
 mod domain;

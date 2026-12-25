@@ -162,7 +162,14 @@ impl ShellSession {
         let ParsedLine { text, intent } = line;
         let recorded = match &intent {
             Intent::Secret | Intent::Copy(_) | Intent::Clarification | Intent::Empty => Ok(()),
+            Intent::Translated(cmd)
+                if crate::shell::commands::Command::parse(cmd)
+                    .is_some_and(|command| command.inline_secret()) =>
+            {
+                Ok(())
+            }
             Intent::Translated(cmd) => self.history.record_entries(&[text, cmd]),
+            Intent::Command(command) if command.inline_secret() => Ok(()),
             _ => self.history.record(text, false),
         };
         if let Err(error) = recorded {

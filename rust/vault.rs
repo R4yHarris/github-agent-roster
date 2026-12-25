@@ -344,6 +344,17 @@ impl FileVault {
         directory: &platform::Directory,
         create: bool,
     ) -> Result<Zeroizing<Vec<u8>>, VaultError> {
+        if let Some(marker) = directory.read(".provider", 64)? {
+            let marker = std::str::from_utf8(marker.as_slice()).map_err(|_| VaultError::KeySize)?;
+            let account = marker
+                .strip_prefix("os-credential:")
+                .and_then(|value| value.strip_suffix('\n'))
+                .ok_or(VaultError::KeySize)?;
+            let provider = crate::credential::Provider::native();
+            let value = provider.get(account).map_err(|_| VaultError::MissingKey)?;
+            let value = value.ok_or(VaultError::MissingKey)?;
+            return Self::decode_provider_key(&value);
+        }
         let mut key = directory.read(".key", 33)?;
         if key.is_none() && create {
             if !Self::names(directory)?.is_empty() {
@@ -361,6 +372,133 @@ impl FileVault {
         let key = key.ok_or(VaultError::MissingKey)?;
         if key.len() != 32 {
             return Err(VaultError::KeySize);
+        }
+        Ok(key)
+    }
+
+    pub fn secure(&self) -> Result<(), Error> {
+        crate::state::secure::private_directory(&self.directory, true)?;
+        let marker = self.directory.join(".provider");
+        let mut gate = None;
+        for _ in 0..20 {
+            gate = crate::state::locks::Gate::try_acquire(&marker)?;
+            if gate.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let gate = gate.ok_or_else(|| Error::type_error("Vault migration is busy in another Roster process; retry after it releases the lock."))?;
+        let result = self.secure_inner();
+        crate::state::locks::finish(result, gate.finish())
+    }
+
+    fn secure_inner(&self) -> Result<(), Error> {
+        let provider = crate::credential::Provider::native();
+        let status = provider.status()?;
+        if !status.store {
+            return Err(Error::type_error(format!(
+                "OS credential storage is unavailable: {}",
+                status.detail
+            )));
+        }
+        crate::state::secure::private_directory(&self.directory, false)?;
+        let marker = self.directory.join(".provider");
+        let key_path = self.directory.join(".key");
+        let normalized = crate::paths::absolute(&self.directory)?
+            .to_string_lossy()
+            .replace('\\', "/");
+        let normalized = if cfg!(windows) {
+            normalized.to_ascii_lowercase()
+        } else {
+            normalized
+        };
+        let hash = crate::identity::sha256_hex(normalized.as_bytes());
+        let prefix = hash.get(..16).ok_or_else(|| {
+            Error::type_error("Cannot derive a bounded vault credential account.")
+        })?;
+        let account = format!("vault-{prefix}");
+        if marker.exists() {
+            let saved = crate::state::secure::read(&marker, 64)?
+                .ok_or_else(|| Error::type_error("Vault credential marker disappeared."))?;
+            if crate::paths::file_information(&marker)?.links != 1 {
+                return Err(Error::type_error(
+                    "Vault credential marker must be single-link.",
+                ));
+            }
+            if saved.bytes != format!("os-credential:{account}\n").as_bytes() {
+                return Err(Error::type_error(
+                    "Vault credential marker does not match this vault; preserve it and inspect the provider.",
+                ));
+            }
+            let stored = provider.get(&account)?;
+            let stored = stored.ok_or_else(|| Error::type_error("OS credential store no longer contains the vault master key; restore it before using the vault."))?;
+            let decoded = Self::decode_provider_key(&stored).map_err(Error::from)?;
+            if key_path.exists() {
+                let file = crate::state::secure::read(&key_path, 33)?.ok_or_else(|| {
+                    Error::type_error("Vault file key disappeared during migration.")
+                })?;
+                if file.bytes != decoded.as_slice() {
+                    return Err(Error::type_error(
+                        "OS credential key and file key differ; preserve both and inspect the vault.",
+                    ));
+                }
+                std::fs::remove_file(&key_path).map_err(|error| {
+                    crate::state::secure::io_error("Remove migrated vault key", &key_path, error)
+                })?;
+            }
+            return Ok(());
+        }
+        let key = match crate::state::secure::read(&key_path, 33)? {
+            Some(snapshot) => {
+                if crate::paths::file_information(&key_path)?.links != 1 {
+                    return Err(Error::type_error(
+                        "Vault file key must be single-link before migration.",
+                    ));
+                }
+                snapshot.bytes
+            }
+            None if self.list()?.is_empty() => {
+                let mut generated = vec![0; 32];
+                getrandom::fill(&mut generated).map_err(|_| VaultError::Random)?;
+                generated
+            }
+            None => return Err(VaultError::MissingKey.into()),
+        };
+        if key.len() != 32 {
+            return Err(VaultError::KeySize.into());
+        }
+        let encoded = key
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        provider.set(&account, &encoded)?;
+        let stored = provider.get(&account)?;
+        if stored.as_deref() != Some(encoded.as_str()) {
+            return Err(Error::type_error(
+                "OS credential store did not round-trip the vault master key; file key was preserved.",
+            ));
+        }
+        crate::state::files::atomic_write_bytes(
+            &marker,
+            format!("os-credential:{account}\n").as_bytes(),
+            64,
+        )?;
+        crate::state::secure::sync_directory(&self.directory)?;
+        if key_path.exists() {
+            std::fs::remove_file(&key_path).map_err(|error| {
+                crate::state::secure::io_error("Remove migrated vault key", &key_path, error)
+            })?;
+        }
+        Ok(())
+    }
+    fn decode_provider_key(value: &str) -> Result<Zeroizing<Vec<u8>>, VaultError> {
+        if value.len() != 64 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(VaultError::KeySize);
+        }
+        let mut key = Zeroizing::new(Vec::with_capacity(32));
+        for pair in value.as_bytes().chunks_exact(2) {
+            let text = std::str::from_utf8(pair).map_err(|_| VaultError::KeySize)?;
+            key.push(u8::from_str_radix(text, 16).map_err(|_| VaultError::KeySize)?);
         }
         Ok(key)
     }

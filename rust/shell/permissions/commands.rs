@@ -143,6 +143,7 @@ fn status(session: &mut ShellSession) -> Result<String, Error> {
         format!("Permission gate mode: {}", session.permission_mode),
         "Precedence: managed deny > operator deny > ask > allow > directory grant > exact grant > mode > default ask.".to_owned(),
         "Default: deny selection; no timeout; no blanket auto/YOLO. Protected edits and secrets stay denied.".to_owned(),
+        "Storage: owner-only private state; permission rules never store passwords or key contents.".to_owned(),
         format!("Session: {}; {} session / {} permanent exact grants.", session.permission_store.session_id(), session.permission_store.grants(GrantScope::Session).len(), session.permission_store.grants(GrantScope::Permanent).len()),
     ];
     for scope in [RuleScope::Session, RuleScope::Project, RuleScope::Machine] {

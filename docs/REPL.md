@@ -13,7 +13,9 @@ Git describe, falling back to the Cargo package version. A configured `base_url`
 `endpoint configured`; it does not prove reachability. The banner reuses
 the active session's branch, shows `-` for missing facts and reports
 contracts warnings. Startup skips network probes (`update skipped`).
-Use `/doctor warm` or `/update --check` for an explicit check.
+Use `/doctor warm` or `/update --check` for an explicit check. Startup reads
+the cached `origin/main` ref without fetching and warns when it is ahead of
+the installed revision.
 On a TTY, startup clears only the visible primary screen and places Roster at
 row 1; it never erases terminal scrollback. Exit clears the Roster viewport
 and restores the shell. `ROSTER_ALT_SCREEN=1` explicitly opts into the alternate
@@ -108,6 +110,8 @@ in their respective modules. [Onboarding](../rust/onboard.rs) and
 The complete permission UX and command grammar are in
 [PERMISSIONS.md](PERMISSIONS.md); its research and feature matrix are in
 [HARNESS_COMPARISON.md](HARNESS_COMPARISON.md).
+GitHub App identity, passkey verification and OS-backed vault migration are
+documented in [IDENTITY.md](IDENTITY.md).
 
 ## Local workspace and OS permissions
 
