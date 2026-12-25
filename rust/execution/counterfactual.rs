@@ -477,6 +477,194 @@ fn observed(run: &backend::Run, name: &str, owner: backend::Owner<'_>) -> Result
     ]))
 }
 
+const BUILD_CFG_DIRECTIVE: &str = r#"^\s*(?:std::)?(?:println!|print!)\s*\(\s*"cargo:rustc-cfg=([A-Za-z_][A-Za-z0-9_]*)(?:\\n)?"\s*\)\s*;?\s*(?://.*)?$"#;
+
+fn build_cfgs(source: &str) -> Result<Vec<String>, Error> {
+    let pattern = regex(BUILD_CFG_DIRECTIVE)?;
+    let mut names = Vec::new();
+    for line in source.lines() {
+        for capture in pattern.captures_iter(line) {
+            if let Some(name) = capture.get(1).map(|value| value.as_str())
+                && !names.iter().any(|existing| existing == name)
+            {
+                names.push(name.to_owned());
+            }
+        }
+    }
+    Ok(names)
+}
+
+fn cfg_reference(source: &str, name: &str) -> Result<bool, Error> {
+    let name = regex_lite::escape(name);
+    let expression = regex(r"(?s)(?:#\s*\[\s*cfg(?:_attr)?\s*\(([^]]*)\)|\bcfg!\s*\(([^)]*)\))")?;
+    let identifier = regex(&format!(r"\b{name}\b"))?;
+    let quoted = regex(r#""(?:\\.|[^"\\])*""#)?;
+    let code = source
+        .lines()
+        .filter(|line| {
+            let trimmed = line.trim_start();
+            !trimmed.starts_with("//") && !trimmed.starts_with("/*") && !trimmed.starts_with('*')
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    for capture in expression.captures_iter(&code) {
+        let Some(value) = capture.get(1).or_else(|| capture.get(2)) else {
+            continue;
+        };
+        let value = quoted.replace_all(value.as_str(), "\"\"");
+        for found in identifier.find_iter(&value) {
+            let before = value[..found.start()].trim_end().chars().next_back();
+            let after = value[found.end()..].trim_start().chars().next();
+            if !matches!(before, Some('=' | '"' | '.' | ':'))
+                && !matches!(after, Some('=' | '"' | '.' | ':'))
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn only_cfg_lines_removed(
+    previous: &str,
+    current: &str,
+    removed: &[String],
+) -> Result<bool, Error> {
+    let pattern = regex(BUILD_CFG_DIRECTIVE)?;
+    let stripped = previous
+        .lines()
+        .filter(|line| {
+            let Some(name) = pattern
+                .captures(line)
+                .and_then(|capture| capture.get(1).map(|value| value.as_str()))
+            else {
+                return true;
+            };
+            !removed.iter().any(|removed| removed == name)
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    Ok(stripped.trim() == current.trim())
+}
+
+fn only_cfg_references_removed(
+    previous: &str,
+    current: &str,
+    removed: &[String],
+) -> Result<bool, Error> {
+    let attribute = regex(r"^\s*#\s*\[\s*cfg\s*\(([^]]*)\)\s*\]\s*(?://.*)?$")?;
+    let syntax = regex(r"^[A-Za-z0-9_(),\s]*$")?;
+    let identifier = regex(r"[A-Za-z_][A-Za-z0-9_]*")?;
+    let mut found = false;
+    let stripped = previous
+        .lines()
+        .filter(|line| {
+            let Some(expression) = attribute
+                .captures(line)
+                .and_then(|capture| capture.get(1).map(|value| value.as_str()))
+            else {
+                return true;
+            };
+            if !syntax.is_match(expression) {
+                return true;
+            }
+            let names = identifier
+                .find_iter(expression)
+                .map(|found| found.as_str())
+                .collect::<Vec<_>>();
+            if !names
+                .iter()
+                .any(|name| removed.iter().any(|item| item.as_str() == *name))
+                || names.iter().any(|name| {
+                    !matches!(*name, "not" | "any" | "all")
+                        && !removed.iter().any(|item| item.as_str() == *name)
+                })
+            {
+                return true;
+            }
+            found = true;
+            false
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    Ok(found && stripped.trim() == current.trim())
+}
+
+fn test_change(file: &str) -> Result<bool, Error> {
+    Ok(substance::is_test_file(file)? || file.starts_with("tests/"))
+}
+
+async fn pure_rust_build_cfg_cleanup(
+    boundary: &tools::Boundary,
+    owner: backend::Owner<'_>,
+    changes: &evidence::Changes,
+    files: &[String],
+) -> Result<bool, Error> {
+    let builds = files
+        .iter()
+        .filter(|file| *file == "build.rs" || file.ends_with("/build.rs"))
+        .collect::<Vec<_>>();
+    let others = files
+        .iter()
+        .filter(|file| *file != "build.rs" && !file.ends_with("/build.rs"))
+        .collect::<Vec<_>>();
+    if builds.is_empty() || others.is_empty() || files.iter().any(|file| !file.ends_with(".rs")) {
+        return Ok(false);
+    }
+    let mut removed = Vec::new();
+    for file in builds {
+        let previous = changes
+            .head_product(boundary, file)
+            .await?
+            .unwrap_or_default()
+            .to_utf8()?;
+        let Some(current) = evidence::read_product(owner.root(), file, MAX_FILE_BYTES)? else {
+            return Ok(false);
+        };
+        let current = current.to_utf8()?;
+        let previous_cfgs = build_cfgs(&previous)?;
+        let current_cfgs = build_cfgs(&current)?;
+        let delta = previous_cfgs
+            .into_iter()
+            .filter(|name| !current_cfgs.contains(name))
+            .collect::<Vec<_>>();
+        if delta.is_empty() || !only_cfg_lines_removed(&previous, &current, &delta)? {
+            return Ok(false);
+        }
+        for name in delta {
+            if !removed.contains(&name) {
+                removed.push(name);
+            }
+        }
+    }
+    if removed.is_empty() || removed.len() > 64 {
+        return Ok(false);
+    }
+    for file in others {
+        let previous = changes
+            .head_product(boundary, file)
+            .await?
+            .unwrap_or_default()
+            .to_utf8()?;
+        let current = evidence::read_product(owner.root(), file, MAX_FILE_BYTES)?
+            .unwrap_or_default()
+            .to_utf8()?;
+        let mut related = false;
+        for name in &removed {
+            if cfg_reference(&previous, name)? {
+                related = true;
+                if cfg_reference(&current, name)? {
+                    return Ok(false);
+                }
+            }
+        }
+        if !related || !only_cfg_references_removed(&previous, &current, &removed)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 pub(crate) fn node_test_name_pattern(names: &[Text]) -> Option<String> {
     let mut parts = Vec::new();
     for name in names {
@@ -514,12 +702,27 @@ pub async fn run(
         });
     }
     let mut product = false;
+    let mut non_test_files = Vec::new();
+    let mut test_changes = false;
     for file in files {
-        product |= !substance::is_test_file(file)?
-            && !file.starts_with("tests/")
-            && regex(r"\.[cm]?[jt]sx?$|\.rs$|\.py$")?.is_match(file);
+        let is_test = test_change(file)?;
+        test_changes |= is_test;
+        let is_product = !is_test && regex(r"\.[cm]?[jt]sx?$|\.rs$|\.py$")?.is_match(file);
+        product |= is_product;
+        if is_product {
+            non_test_files.push(file.clone());
+        }
     }
     if !product {
+        return Ok(Report {
+            stamp,
+            value: value("exempt", &[], Vec::new(), Vec::new()),
+            pass: true,
+        });
+    }
+    if !test_changes
+        && pure_rust_build_cfg_cleanup(boundary, owner, changes, &non_test_files).await?
+    {
         return Ok(Report {
             stamp,
             value: value("exempt", &[], Vec::new(), Vec::new()),
@@ -531,14 +734,6 @@ pub async fn run(
     for file in files {
         if !(substance::is_test_file(file)? || file.ends_with(".rs"))
             || crate::planning::forbidden_read(file)
-            || (file.ends_with(".rs")
-                && (!owner.root().join("Cargo.toml").is_file()
-                    || file.starts_with("src/")
-                    || file
-                        .split_once("/src/")
-                        .or_else(|| file.split_once("/tests/"))
-                        .is_some_and(|(sc, _)| owner.root().join(sc).join("Cargo.toml").is_file()))
-                && !file.starts_with("tests/"))
         {
             continue;
         }
@@ -888,6 +1083,69 @@ pub fn graft_inline_rust_tests_onto_base(
 #[cfg(test)]
 mod inline_tests {
     use super::*;
+
+    #[test]
+    fn build_cfg_cleanup_requires_real_removed_references() -> Result<(), Error> {
+        let previous = "println!(\"cargo:rustc-cfg=legacy\");\nprintln!(\"cargo:rustc-cfg=kept\");";
+        let current = "println!(\"cargo:rustc-cfg=kept\");";
+        assert_eq!(
+            build_cfgs(previous)?,
+            vec!["legacy".to_owned(), "kept".to_owned()]
+        );
+        assert!(only_cfg_lines_removed(
+            previous,
+            current,
+            &["legacy".to_owned()]
+        )?);
+        assert!(!only_cfg_lines_removed(
+            previous,
+            "println!(\"other\");",
+            &["legacy".to_owned()]
+        )?);
+        assert!(!only_cfg_lines_removed(
+            "println!(\"cargo:rustc-cfg=legacy\"); unrelated();",
+            "",
+            &["legacy".to_owned()]
+        )?);
+        assert!(only_cfg_lines_removed(
+            "println!(\"cargo:rustc-cfg=legacy\");\nprintln!(\"cargo:rustc-cfg=legacy_extra\");",
+            "println!(\"cargo:rustc-cfg=legacy_extra\");",
+            &["legacy".to_owned()]
+        )?);
+        assert!(cfg_reference("#[cfg(legacy)]\nfn old() {}", "legacy")?);
+        assert!(cfg_reference("#[cfg(not(legacy))]\nfn old() {}", "legacy")?);
+        assert!(cfg_reference("if cfg!(legacy) {}", "legacy")?);
+        assert!(!cfg_reference("// #[cfg(legacy)]\nfn old() {}", "legacy")?);
+        assert!(!cfg_reference(
+            "#[cfg(feature = \"legacy\")]\nfn old() {}",
+            "legacy"
+        )?);
+        assert!(only_cfg_references_removed(
+            "#[cfg(legacy)]\nfn old() {}",
+            "fn old() {}",
+            &["legacy".to_owned()]
+        )?);
+        assert!(!only_cfg_references_removed(
+            "#[cfg(legacy)]\nfn old() { 1 }",
+            "fn old() { 2 }",
+            &["legacy".to_owned()]
+        )?);
+        assert!(!only_cfg_references_removed(
+            "#[cfg(any(legacy, kept))]\nfn old() {}",
+            "fn old() {}",
+            &["legacy".to_owned()]
+        )?);
+        assert!(!only_cfg_references_removed(
+            "if cfg!(legacy) {}\nfn old() {}",
+            "fn old() {}",
+            &["legacy".to_owned()]
+        )?);
+        assert!(test_change("tests/proof.rs")?);
+        assert!(test_change("tests/fixture.txt")?);
+        assert!(test_change("rust/feature_tests.rs")?);
+        assert!(!test_change("src/lib.rs")?);
+        Ok(())
+    }
 
     #[test]
     fn inline_rust_test_extraction_grafts_only_test_module_onto_untouched_base_production()

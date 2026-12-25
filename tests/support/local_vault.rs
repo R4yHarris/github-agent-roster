@@ -564,7 +564,7 @@ fn actual_local_cli_resolves_required_primary_and_effective_critic_from_native_v
     assert!(recordings.contains("actual-local-coder"));
     assert!(recordings.contains("actual-local-reviewer"));
     assert!(recordings.contains("AI-Run: 1|local|actual-local-coder@-|-|0/-|0|"));
-    assert!(recordings.contains("AI-Run: 1|local|actual-local-reviewer@-|m|0/-|0|"));
+    assert!(recordings.contains("AI-Run: 1|local|actual-local-reviewer@-|-|0/-|0|"));
     assert_eq!(primary.len(), 6);
     assert_eq!(critic.len(), 1);
     assert!(

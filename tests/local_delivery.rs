@@ -45,6 +45,92 @@ mod vault_controls;
 #[path = "support/local_continuations.rs"]
 mod continuation_controls;
 
+#[tokio::test(flavor = "current_thread")]
+async fn contracts_gitlink_accepts_windows_checkout_line_endings_but_rejects_content_changes()
+-> Result<(), Error> {
+    let fixture = Fixture::new()?;
+    let contracts = fixture.root.join("vendor").join("github-agent-contracts");
+    secure::private_directory(&contracts.join("scripts"), true)?;
+    fixture.git_at(&contracts, &["init", "--quiet", "--initial-branch=main"])?;
+    fs::write(
+        contracts.join("scripts").join("agent-pr.mjs"),
+        b"export {};\n",
+    )
+    .map_err(io)?;
+    fs::write(contracts.join("README.md"), b"owned\n").map_err(io)?;
+    fixture.git_at(&contracts, &["add", "."])?;
+    fixture.git_at(&contracts, &["commit", "--quiet", "-m", "Owned contracts"])?;
+    let commit = fixture.git_at(&contracts, &["rev-parse", "HEAD"])?;
+    let commit = commit.trim();
+    fixture.git(&[
+        "update-index",
+        "--add",
+        "--cacheinfo",
+        &format!("160000,{commit},vendor/github-agent-contracts"),
+    ])?;
+    fixture.git(&["commit", "--quiet", "-m", "Pin owned contracts"])?;
+    let pin = fixture.git(&["ls-tree", "HEAD", "--", "vendor/github-agent-contracts"])?;
+    assert!(pin.contains(commit), "{pin}");
+    fs::write(
+        contracts.join("scripts").join("agent-pr.mjs"),
+        b"export {};\r\n",
+    )
+    .map_err(io)?;
+    assert!(
+        !fixture
+            .git_at(
+                &contracts,
+                &["status", "--porcelain=v1", "--untracked-files=all"]
+            )?
+            .is_empty()
+    );
+    let normalized = fixture.git_at(
+        &contracts,
+        &[
+            "-c",
+            "core.autocrlf=input",
+            "diff",
+            "--no-ext-diff",
+            "--raw",
+            "-z",
+        ],
+    )?;
+    assert!(normalized.is_empty(), "{normalized:?}");
+    let no_hooks = fixture.container.join("no-hooks");
+    secure::private_directory(&no_hooks, true)?;
+    let git = start::Git::new(
+        tools::Host {
+            git: fixture.git.clone(),
+            ..tools::Host::default()
+        },
+        no_hooks,
+    )?;
+    let source = CancellationSource::default();
+    let seal = start::Contracts::open(&fixture.root, &contracts, &git, &source.token()).await?;
+    fs::write(contracts.join("README.md"), b"changed\n").map_err(io)?;
+    assert!(
+        seal.require_current(&git, &source.token())
+            .await
+            .is_err_and(|error| error.message.contains("must be clean"))
+    );
+    fs::write(contracts.join("README.md"), b"owned\n").map_err(io)?;
+    fs::write(contracts.join("untracked.txt"), b"owned\n").map_err(io)?;
+    assert!(
+        seal.require_current(&git, &source.token())
+            .await
+            .is_err_and(|error| error.message.contains("must be clean"))
+    );
+    fs::remove_file(contracts.join("untracked.txt")).map_err(io)?;
+    fs::write(contracts.join("README.md"), b"staged\n").map_err(io)?;
+    fixture.git_at(&contracts, &["add", "README.md"])?;
+    assert!(
+        seal.require_current(&git, &source.token())
+            .await
+            .is_err_and(|error| error.message.contains("must be clean"))
+    );
+    Ok(())
+}
+
 #[test]
 fn invocation_defaults_are_validated_and_private_target_precedes_installation_without_mutation()
 -> Result<(), Error> {

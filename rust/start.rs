@@ -1316,8 +1316,16 @@ impl Drop for Pending<'_> {
     }
 }
 
+fn git_command<'a>(args: &[&'a str]) -> Option<&'a str> {
+    let mut index = 0;
+    while args.get(index) == Some(&"-c") && args.get(index + 1).is_some() {
+        index += 2;
+    }
+    args.get(index).copied()
+}
+
 fn git_failure_facts(root: &Path, args: &[&str], failure: &crate::process::Failure) -> Error {
-    let operation = match args.first().copied() {
+    let operation = match git_command(args) {
         Some("rev-parse") => "revision",
         Some("status") => "status",
         Some("config") => "configuration",
@@ -1420,7 +1428,7 @@ impl Git {
         token: &CancellationToken,
     ) -> Result<Vec<u8>, Error> {
         use crate::execution::timing::Label;
-        let label = match args.first().copied() {
+        let label = match git_command(args) {
             Some("rev-parse")
                 if args
                     == [
@@ -1460,7 +1468,7 @@ impl Git {
             )
             .coded("ROSTER_PROCESS_CLEANUP"));
         }
-        let mut scoped = if args.first() == Some(&"check-ignore") {
+        let mut scoped = if git_command(args) == Some("check-ignore") {
             Vec::new()
         } else {
             [
@@ -2574,6 +2582,44 @@ pub struct Contracts {
 }
 
 impl Contracts {
+    async fn clean(&self, git: &Git, token: &CancellationToken) -> Result<bool, Error> {
+        let status = git
+            .run(
+                &self.root,
+                &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+                token,
+            )
+            .await?;
+        if status.is_empty() || !cfg!(windows) {
+            return Ok(status.is_empty());
+        }
+        for args in [
+            &[
+                "-c",
+                "core.autocrlf=input",
+                "diff",
+                "--no-ext-diff",
+                "--raw",
+                "-z",
+            ][..],
+            &[
+                "-c",
+                "core.autocrlf=input",
+                "diff",
+                "--cached",
+                "--no-ext-diff",
+                "--raw",
+                "-z",
+            ][..],
+            &["ls-files", "--others", "--exclude-standard", "-z"][..],
+        ] {
+            if !git.run(&self.root, args, token).await?.is_empty() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     pub async fn open(
         installation: &Path,
         root: &Path,
@@ -2648,16 +2694,7 @@ impl Contracts {
                 token,
             )
             .await?;
-        if actual != self.commit
-            || !git
-                .run(
-                    &self.root,
-                    &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
-                    token,
-                )
-                .await?
-                .is_empty()
-        {
+        if actual != self.commit || !self.clean(git, token).await? {
             return Err(Error::type_error(
                 "Contracts dependency must be clean at the installation's exact reviewed gitlink; initialize the pinned submodule explicitly, without editing vendor sources",
             ));

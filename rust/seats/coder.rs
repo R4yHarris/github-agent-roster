@@ -605,7 +605,11 @@ pub(crate) fn classify_infrastructure_failure(output: &str) -> Option<&'static s
         return Some("Maven plugin/dependency resolution");
     }
     if output.contains("ModuleNotFoundError: No module named") {
-        let suite_ran = output.contains(" passed") || output.contains("Ran ");
+        let suite_ran = output.contains(" passed")
+            || output.contains(" skipped")
+            || output.contains(" failed in ")
+            || output.contains(" failed, ")
+            || output.contains("Ran ");
         if output.contains("No module named 'pytest'") || !suite_ran {
             return Some("missing Python module");
         }
@@ -1669,8 +1673,7 @@ impl<T: Transport, O: Observer> Driver<'_, T, O> {
                     .ends_with(".html");
             let force_write = !wrote_in_this_attempt
                 && (is_html_single
-                    || (is_single_docs
-                        && (progress.no_write_turns >= 3 || options.continuation.is_some()))
+                    || (is_single_docs && progress.no_write_turns >= 3)
                     || (exploration > 4 && progress.no_write_turns + 2 >= exploration));
             let mut synth_summary: Option<Text> = None;
             let mut synth_completion: Option<Completion> = None;

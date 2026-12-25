@@ -905,7 +905,7 @@ async fn outer_incomplete_or_malformed_review_is_not_a_completed_semantic_failur
         );
         if audit {
             script.truncate(3);
-            script.push(malformed);
+            script.extend([malformed.clone(), malformed]);
         } else {
             script.truncate(4);
             script.extend([malformed.clone(), malformed]);

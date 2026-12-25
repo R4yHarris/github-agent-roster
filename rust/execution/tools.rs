@@ -6759,7 +6759,7 @@ impl Boundary {
                     "--manifest-path".to_owned(),
                     manifest_rel.clone(),
                 ];
-                if sub_integration_stems.is_empty() {
+                if !full && sub_integration_stems.is_empty() {
                     check_step.push(target_flag.to_owned());
                 } else {
                     check_step.push("--tests".to_owned());
@@ -6770,7 +6770,9 @@ impl Boundary {
                     "--manifest-path".to_owned(),
                     manifest_rel.clone(),
                 ];
-                if sub_integration_stems.is_empty() {
+                if full {
+                    test_step.push("--tests".to_owned());
+                } else if sub_integration_stems.is_empty() {
                     test_step.push(target_flag.to_owned());
                 } else {
                     for stem in &sub_integration_stems {
@@ -6886,7 +6888,7 @@ impl Boundary {
                 [first_step, check_step, test_step]
             } else if !is_roster_self && !had_root_lock {
                 let mut test_step = vec!["test".to_owned()];
-                if integration_stems.is_empty() {
+                if full || integration_stems.is_empty() {
                     test_step.push("--lib".to_owned());
                     test_step.push("--tests".to_owned());
                 } else {
@@ -6926,7 +6928,7 @@ impl Boundary {
                         }
                     }
                     let mut t_args = vec!["test".to_owned()];
-                    if !integration_stems.is_empty() {
+                    if !full && !integration_stems.is_empty() {
                         for stem in &integration_stems {
                             t_args.push("--test".to_owned());
                             t_args.push(stem.clone());
@@ -7022,7 +7024,11 @@ impl Boundary {
                 .any(|file| file.starts_with("benches/") || file.contains("/benches/"));
             let mut fetched_online = false;
             let mut promoted_all_features = false;
-            cargo_full_equiv = full || (filter.is_none() && !is_roster_self && sub_crate.is_none());
+            cargo_full_equiv = full
+                || (filter.is_none()
+                    && !is_roster_self
+                    && sub_crate.is_none()
+                    && integration_stems.is_empty());
             let mut scope_rs: Vec<String> = requirements
                 .files
                 .iter()
