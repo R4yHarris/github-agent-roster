@@ -591,6 +591,21 @@ fn grounding_rejects_duplicate_owners_and_unknown_cited_names() -> Result<(), Er
     Ok(())
 }
 
+#[test]
+fn grounding_allows_unindexed_test_helpers_without_weakening_production() -> Result<(), Error> {
+    let index = grounding::Index {
+        files: vec!["tests/helper.rs".to_owned(), "src/lib.rs".to_owned()],
+        ..grounding::Index::default()
+    };
+    let design = grounding::normalize_design(Some(&parse(
+        r#"{"extend":[{"file":"tests/helper.rs","exports":["fixture"]},{"file":"src/lib.rs","exports":["fixture"]}]}"#,
+    )?))?;
+    let errors = grounding::errors(&[], design.as_ref(), &[], "", Some(&index))?;
+    assert_eq!(errors.len(), 1);
+    assert!(errors[0].contains("src/lib.rs"));
+    Ok(())
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn configured_draft_uses_only_artifact_tools_and_response_backed_metrics() -> Result<(), Error>
 {

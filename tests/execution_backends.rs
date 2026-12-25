@@ -564,6 +564,11 @@ async fn actual_rust_integration_counterfactual_never_overlays_candidate_product
             review(&mut attempt, &boundary).await?;
             let finalized = attempt.finish(&boundary, &evidence::Projection::default()).await?;
             assert_eq!(finalized.status(), if variant == "red" {finalization::Status::Pass} else {finalization::Status::Unavailable}, "{}", finalized.report().json());
+            if variant == "inline" {
+                let red = finalized.result().get("redGreen").ok_or_else(|| Error::new("Error", "Inline counterfactual report missing"))?;
+                assert_eq!(red.get("status"), Some(&Value::string("unavailable")));
+                assert!(red.json().contains("mixes production/inline"));
+            }
             assert_eq!(fs::read_to_string(fixture.root.join("src").join("lib.rs")).map_err(io)?, app);
             Ok(())
         }.await;
@@ -3253,6 +3258,11 @@ async fn recovery_restored_rust_requires_new_cargo_and_keeps_the_failed_full_obl
         let failed = boundary.verify(true).await?;
         assert_eq!(failed.get("native"), Some(&Value::Boolean(true)));
         assert_eq!(failed.get("exit_code"), Some(&Value::Number(101.0)));
+        assert!(
+            failed
+                .json()
+                .contains("cargo test --lib --tests --locked --offline")
+        );
         let approval = recovery_restore::prepare(&boundary, None)
             .await?
             .confirm(&boundary, recovery_restore::Publication::Unpublished, true)
@@ -3271,6 +3281,11 @@ async fn recovery_restored_rust_requires_new_cargo_and_keeps_the_failed_full_obl
         .await?;
         assert_eq!(checks.get("native"), Some(&Value::Boolean(true)));
         assert_eq!(checks.get("exit_code"), Some(&Value::Number(0.0)));
+        assert!(
+            checks
+                .json()
+                .contains("cargo test --test native --locked --offline")
+        );
         assert_eq!(
             review68_finish(scoped, &mut boundary).await?.status(),
             finalization::Status::Fail

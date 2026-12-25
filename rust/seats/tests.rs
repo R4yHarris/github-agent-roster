@@ -2178,6 +2178,18 @@ fn infrastructure_failure_classifier_and_diagnostic_extractor_separate_env_error
     );
     assert_eq!(
         coder::classify_infrastructure_failure(
+            "E   ModuleNotFoundError: No module named 'codehilite'\n35 failed in 0.14s"
+        ),
+        None
+    );
+    assert_eq!(
+        coder::classify_infrastructure_failure(
+            "E   ModuleNotFoundError: No module named 'optional'\n2 skipped in 0.10s"
+        ),
+        None
+    );
+    assert_eq!(
+        coder::classify_infrastructure_failure(
             "ModuleNotFoundError: No module named 'pytest'\n0 passed"
         ),
         Some("missing Python module")
@@ -2201,6 +2213,12 @@ fn infrastructure_failure_classifier_and_diagnostic_extractor_separate_env_error
     assert!(!detector.record(0, "search_text", r#"{"query":"foo"}"#));
     assert!(detector.record(0, "search_text", r#"{"query":"foo"}"#));
     assert!(!detector.record(1, "search_text", r#"{"query":"foo"}"#));
+}
+
+#[test]
+fn reviewer_retry_names_every_required_check_id() {
+    assert_eq!(reviewer::required_check_ids(3), "1, 2, 3");
+    assert_eq!(reviewer::required_check_ids(0), "");
 }
 
 #[test]

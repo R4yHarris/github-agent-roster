@@ -28,6 +28,32 @@ Ordinary checks do not install dependencies or toolchains. Restore missing
 dependencies only after the manifest/lock is defined or a missing-dependency
 failure. Keep build output outside the source tree or in ignored `target`.
 
+On Windows, the large native local-delivery integration suite may need
+`RUST_MIN_STACK=16777216` for its test threads. If MSVC telemetry keeps owned
+compiler jobs alive, select Rust's bundled `rust-lld.exe` with `RUSTFLAGS` and
+explicit `-Lnative` paths to the installed Windows SDK and MSVC libraries.
+These are process-local test settings, not global toolchain changes.
+
+## Reliability controls
+
+- A counterfactual can be exempt for a pure Rust `build.rs` cfg cleanup only
+  when the changed Rust sources also remove every referenced cfg and no other
+  production or test file changes are present. Unrelated edits and remaining
+  references still require normal counterfactual handling. New inline Rust tests
+  mixed with production source are unavailable, never a passing `none` result.
+- `design.extend` may cite tracked test helpers that are not indexed exports.
+  Production exports remain validated against the grounding index.
+- Reviewer JSON retries name every required check ID. Pytest summaries with
+  skipped or failed tests are evidence that the suite ran; a missing `pytest`
+  module itself remains an infrastructure failure. A malformed Original Ask
+  audit may retry once, but never synthesizes a passing verdict.
+- Explicit full Cargo verification runs all library and integration targets;
+  scoped green checks cannot clear an earlier failed full obligation.
+- Windows contracts verification normalizes checkout line endings without
+  accepting content changes to the pinned dependency.
+- Markdown continuations keep model-directed repair tools; only HTML or a
+  three-turn no-write stall may synthesize a single document directly.
+
 ## External consumer fixtures
 
 Some native process, tool and execution tests operate owned JavaScript consumer
