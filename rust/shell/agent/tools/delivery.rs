@@ -33,10 +33,16 @@ impl ShellSession {
                 | "move"
                 | "set_status"
         ) {
-            if let Err(e) = self.approve_operation(&format!(
-                "Change GitHub Project #{proj_num} for {repo_slug}: {}",
-                args.json()
-            )) {
+            if let Err(e) = self.approve_action(
+                crate::shell::permissions::policy::Action::new(
+                    crate::shell::permissions::policy::Kind::Tool,
+                    format!("board:{action}"),
+                ),
+                &format!(
+                    "Change GitHub Project #{proj_num} for {repo_slug}: {}",
+                    args.json()
+                ),
+            ) {
                 return self.block_tool(e);
             }
         }

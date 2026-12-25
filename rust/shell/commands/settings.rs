@@ -204,6 +204,11 @@ impl ShellSession {
         let out = self.handle_permissions_command(raw_args)?;
         Ok(ShellAction::Continue(out))
     }
+
+    pub(super) fn command_directory(&mut self, raw_args: &str) -> Result<ShellAction, Error> {
+        let out = self.handle_directory_command(raw_args)?;
+        Ok(ShellAction::Continue(out))
+    }
 }
 
 impl ShellSession {

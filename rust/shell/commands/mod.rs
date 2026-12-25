@@ -82,6 +82,8 @@ enum Verb {
     Auth,
     Verbosity,
     Permissions,
+    Directory,
+    Exec,
 }
 
 pub(super) struct Command<'a> {
@@ -154,6 +156,8 @@ impl<'a> Command<'a> {
             "auth" => Verb::Auth,
             "verbosity" => Verb::Verbosity,
             "permissions" => Verb::Permissions,
+            "directory" => Verb::Directory,
+            "exec" => Verb::Exec,
             _ => return None,
         };
         Some(Self {
@@ -241,6 +245,8 @@ impl ShellSession {
             Verb::Auth => self.command_auth(args),
             Verb::Verbosity => self.command_verbosity(args),
             Verb::Permissions => self.command_permissions(args),
+            Verb::Directory => self.command_directory(args),
+            Verb::Exec => self.request_shell_command(args),
         }
     }
 }

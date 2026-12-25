@@ -51,6 +51,9 @@ At `roster>`, type a task, `/question` with a question, or `/plan` with a task
 to review before coding. Use `/status`, `/usage`, `/queue` and `/steer` while
 working. See the [operator guide and CLI research](docs/CLI_UX.md) for
 examples, including a local-only WSL to Windows repository copy.
+See [PERMISSIONS.md](docs/PERMISSIONS.md) for the exact approval UX and
+[HARNESS_COMPARISON.md](docs/HARNESS_COMPARISON.md) for the tracked harness
+permission feature comparison.
 
 ### Machine-Scoped `~/.roster/` Configuration
 
@@ -164,7 +167,7 @@ drives help and completion. The [shell guide](docs/REPL.md) covers the
 | `/copy [code\|N]` | — | **Working** | Copy the last assistant response, last fenced code block (`/copy code`), or Nth turn (`/copy N`) to the system clipboard (with OSC 52 fallback for remote terminals). |
 | `/export [PATH]` | — | **Working** | Export the current multi-turn session conversation, attachments, and routing telemetry to a redacted Markdown file (`ROSTER_SESSION_EXPORT.md`). |
 | `/voice [SECONDS\|file PATH\|ask ...\|status]` | — | **Working** | Capture live microphone speech-to-text (`/voice [SECONDS]`) or transcribe an audio file (`/voice file <PATH>`) and optionally dispatch it directly (`/voice ask ...`). |
-| `!<command>` | — | **Working** | Review a local command and its working directory, then deny or allow it once. Executed commands return redacted output. |
+| `!<command>` | `/exec` | **Working** | Review a local command and its working directory, then deny or allow it once/session/permanent when safe. Executed commands return redacted output. |
 | `/clear` | — | **Working** | Clear the terminal screen, reset loaded subdirectory context-hint tracking, and redraw the pinned status rail. |
 | `/redraw` | — | **Working** | Repaint the status rail and prompt at the current terminal width. |
 | `/quit` | `/q`, `exit` | **Working** | Exit the interactive shell cleanly. |
@@ -180,7 +183,8 @@ drives help and completion. The [shell guide](docs/REPL.md) covers the
 | `/plan TEXT` | — | **Working** | Preview a private draft (`TASK.md` and `RECIPE.yml` for slices, `PLAN.md` for larger work). Enter accepts a bounded slice; `/stop` keeps the draft without application writes. |
 | `/queue [TEXT\|list\|next N\|move FROM TO\|drop N\|pause\|resume\|run\|clear]` | `/qs` | **Working** | Manage 16 session Asks. Enter starts the next ready Ask; `/queue run` explicitly starts one even while paused. |
 | `/copyrepo SOURCE DESTINATION` | | **Working** | Copy a standalone local Git repository into a new directory with explicit, optionally recorded approval and byte verification. |
-| `/permissions [status\|prompt\|list\|revoke\|clear]` | `/permission` | **Working** | Inspect or revoke exact recorded approvals for this session or machine. No blanket approvals or automatic privilege elevation. |
+| `/permissions [status\|rules\|list\|dirs\|sandbox\|mode MODE\|allow RULE\|ask RULE\|deny RULE\|test ACTION TARGET [--json]\|remove ID\|revoke ID\|clear SCOPE\|reset]` | `/permission` | **Working** | Inspect typed allow/ask/deny rules and exact grants, evaluate without execution, and revoke by scope. No blanket approvals or automatic privilege elevation. |
+| `/directory [list\|add PATH [--read-only\|--write] [--scope session\|project\|machine]\|remove PATH\|ID]` | `/add-dir` | **Working** | Grant bounded external read or read/write access. A directory grant never grants shell, elevation, network or publication authority. |
 | `/verbosity [quiet\|normal\|verbose]` | | **Working** | Choose results, progress, or detailed tools and streaming output for this session. |
 | `/remediate [TEST ...]` | — | **Working** | Build a test-only remediation task and select the largest-context fleet profile. |
 | `/publish [SUBJECT] [--model ID]` | — | **Preview only** | Print publication metadata and the App SDK command. Does not verify, stage, commit, push or open a PR. |

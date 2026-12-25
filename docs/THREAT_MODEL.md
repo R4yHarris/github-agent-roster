@@ -6,6 +6,12 @@ through the contracts dependency. It defines the required boundaries for the
 later unattended WSL worker; it does not claim that the roster CLI is a sandbox.
 See [principals](PRINCIPALS.md) for the seat-to-role mapping.
 
+Terminal permission rules and directory grants are operator configuration,
+not App or policy authority. Managed denies remain immutable; a rule does not
+enable a tool, sandbox or publication route. The exact UX and persistence
+boundary is [PERMISSIONS.md](PERMISSIONS.md); the cross-harness decisions are
+[HARNESS_COMPARISON.md](HARNESS_COMPARISON.md).
+
 ## Principal and trust boundaries
 
 The **GitHub App is the principal, not the LLM**. The operator chooses the App

@@ -105,6 +105,10 @@ aliases and completion, then route the typed verb to its
 in their respective modules. [Onboarding](../rust/onboard.rs) and
 [updates](../rust/update.rs) also run independently of the shell.
 
+The complete permission UX and command grammar are in
+[PERMISSIONS.md](PERMISSIONS.md); its research and feature matrix are in
+[HARNESS_COMPARISON.md](HARNESS_COMPARISON.md).
+
 ## Local workspace and OS permissions
 
 Roster can perform local filesystem and Git setup without a coding seat:
@@ -156,6 +160,13 @@ store passwords, approve itself, or retry with human credentials.
 Generic `/sudo` accepts direct OS executables and arguments, not shell/script
 interpreters or disk-destructive tools; use `/fs` for guarded file actions.
 
+Use `/permissions allow|ask|deny Kind(pattern) [--scope session|project|machine]`
+for typed rules and `/permissions test ACTION TARGET [--json]` to inspect
+without executing. `/directory add PATH [--read-only|--write]` grants bounded
+external access; write implies read, and neither grants shell/elevation.
+`/permissions mode prompt|read-only|accept-edits` is process-only. `/exec`
+shares the `!` approval gate. Managed hard denies stay immutable.
+
 File copies preserve bytes and verify them; cross-device moves verify the copy
 before removing the source. Deleting directories requires `--recursive` and
 refuses repository roots and protected descendants. File edits are bounded,
@@ -206,7 +217,9 @@ Without a configured endpoint the stub does not implement or claim delivery.
 | `TEXT` (no slash) | Classify a direct local ask without `gh` or issue creation. In a local Git worktree, slices print the task summary and run planner/coder/reviewer to RESULT.md and REVIEW.md; features and initiatives write PLAN.md and stop. |
 | `/ask TEXT` | Submit a local Ask rather than issue intake. Clarification and planning may stop before coding. CLI `roster ask` keeps its issue/draft behavior except for recognized local copies. |
 | `/copyrepo SOURCE DESTINATION` | Show the local copy scope and the four-choice approval menu. Quote paths containing spaces. |
-| `/permissions [status\|prompt\|list]` | Inspect approval policy and recorded grants; `revoke [session\|permanent] ID` and `clear session\|permanent\|all` remove them. Operator approval is not OS or GitHub authorization. |
+| `/permissions [status\|rules\|list\|dirs\|sandbox\|mode MODE\|allow RULE\|ask RULE\|deny RULE\|test ACTION TARGET [--json]\|remove ID\|revoke ID\|clear SCOPE\|reset]` | Inspect typed policy and exact grants, evaluate without execution, or revoke scopes. Operator approval is not OS or GitHub authorization. |
+| `/directory [list\|add PATH [--read-only\|--write] [--scope session\|project\|machine]\|remove PATH\|ID]` | Grant bounded external read or read/write access. `/add-dir` is an alias. |
+| `/exec COMMAND [ARGS]` | Discoverable alias for `!COMMAND`; it uses the same permission gate. |
 | `/verbosity [quiet\|normal\|verbose]` | Inspect or change session narration. |
 | `/queue [TEXT\|list\|next N\|move FROM TO\|drop N\|clear\|pause\|resume\|run]` | Manage the 16-entry session queue. `/qs` is an alias. Positions start at 1. `next` promotes, `run` starts one even when paused. |
 | `/plan TEXT` | Preview a local Ask. The planner may write a private draft. Enter accepts a bounded slice; `/stop` keeps the draft without running it. Features and initiatives remain plans. |

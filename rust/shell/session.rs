@@ -3,6 +3,7 @@ use crate::shell::ask::{AskMode, WorkspacePlan};
 use crate::shell::banner::current_branch;
 use crate::shell::configuration::endpoint_host;
 use crate::shell::permissions::PendingPermission;
+use crate::shell::permissions::rules::RuleStore;
 use crate::shell::permissions::store::PermissionStore;
 use crate::shell::terminal::LiveRunInputGuard;
 use crate::shell::{ShellHistory, clean_display};
@@ -70,6 +71,7 @@ pub struct ShellSession {
     pub pending_retry_command: Option<String>,
     pub(super) pending_permission: Option<PendingPermission>,
     pub(super) permission_store: PermissionStore,
+    pub(super) permission_rules: RuleStore,
     pub(super) suppress_empty_until: Option<std::time::Instant>,
     pub(super) verbosity: Verbosity,
     pub permission_mode: String,
@@ -170,6 +172,14 @@ impl ShellSession {
             .join(".roster");
         let permission_store =
             PermissionStore::open(&permission_root, &crate::state::files::nonce()?)?;
+        let project_root = config::shared_config_root(cwd)?;
+        let workspace_root = paths::resolve_project_root(cwd)?;
+        let permission_rules = RuleStore::open(
+            &permission_root,
+            &project_root,
+            &workspace_root,
+            permission_store.session_id(),
+        )?;
         let debug = crate::diagnostics::DebugLog::new(
             Some(environment),
             if debug_enabled { Some(true) } else { None },
@@ -192,6 +202,7 @@ impl ShellSession {
             pending_retry_command: None,
             pending_permission: None,
             permission_store,
+            permission_rules,
             suppress_empty_until: None,
             permission_mode: "prompt".to_owned(),
             verbosity: Verbosity::Normal,

@@ -26,6 +26,11 @@ While idle, use `/queue pause`, `/queue list`, `/queue move 2 1` and
 `normal` shows progress and `verbose` includes tools and streaming. For
 all controls see the [shell reference](REPL.md).
 
+Permission UX is defined in [PERMISSIONS.md](PERMISSIONS.md): typed
+allow/ask/deny rules, directory grants, process-only modes, explicit scopes,
+keyboard aliases, no timeout and default deny. The tracked research list and
+adopted/rejected patterns are in [HARNESS_COMPARISON.md](HARNESS_COMPARISON.md).
+
 ## Local-only copy from WSL to a Windows Dev Drive
 
 From the Windows `roster>` prompt, with an existing `D:\dev` directory:
@@ -44,7 +49,8 @@ A trailing separator appends the source directory name. Roster shows the
 source and destination before copying. **Deny** is selected by default.
 Use Up/Down (or Tab) to move the highlight, then Enter to confirm. Direct
 keys are `1` Deny, `2` Allow once, `3` Allow for this session and `4` Allow
-permanently when offered. The menu waits without a timer. Ctrl+C or Ctrl+D
+permanently when offered; `n/y/s/a` are aliases and `?` shows scope help.
+The menu waits without a timer. Esc, Ctrl+C or Ctrl+D
 denies. A pipe, queued Ask, model response or `--yes` cannot approve. The
 menu ignores bracketed pastes and resets the selection to Deny. Denial
 leaves the destination untouched. Change the request and retry for a fresh
@@ -59,6 +65,13 @@ scope. Grants match exact actions, paths and, for shell commands, the working
 directory; file mutations are scoped to the operation and path, not contents.
 They never widen policy or replace OS/GitHub authority. Unsafe
 shell commands and project deletion cannot be permanently approved.
+
+Use `/permissions test ACTION TARGET [--json]` to inspect a decision without
+executing it, `/directory add PATH [--read-only|--write]` for explicit
+external access, and `/exec COMMAND` as the discoverable alias for `!`.
+`/permissions mode read-only|accept-edits` is process-only. No mode or rule
+can override managed hard denies, and `/permissions sandbox` reports status
+only; it does not claim OS containment.
 
 Approval runs as the current OS user. It cannot elevate privileges, mount a
 drive, change ACLs, override policy or collect an OS password. If access fails,

@@ -1,6 +1,7 @@
 use crate::json::Value;
 use crate::shell::elevation;
 use crate::shell::local_copy;
+use crate::shell::permissions::policy::{Action, Kind};
 use crate::state::secure;
 use crate::text::Text;
 use crate::{Error, cancel::CancellationToken, paths};
@@ -103,7 +104,7 @@ fn clean_path(value: &str) -> &str {
     }
 }
 
-fn local_path(cwd: &Path, value: &str) -> Result<PathBuf, Error> {
+pub(super) fn local_path(cwd: &Path, value: &str) -> Result<PathBuf, Error> {
     if value.is_empty() || value.chars().any(char::is_control) || value.contains("://") {
         return Err(Error::type_error(
             "Supply a local filesystem path, not a URL or shell command.",
@@ -811,6 +812,48 @@ impl Request {
         .json()
     }
 
+    pub(super) fn permission_actions(&self) -> Vec<Action> {
+        let mut actions = Vec::new();
+        for operation in &self.operations {
+            match operation {
+                Operation::Copy(request) => {
+                    actions.push(Action::path(Kind::Read, request.source()));
+                    actions.push(Action::path(Kind::Write, request.target()));
+                }
+                Operation::Move { source, target } => {
+                    actions.push(Action::path(Kind::Read, source));
+                    actions.push(Action::path(Kind::Write, target));
+                    actions.push(Action::path(Kind::Delete, source));
+                }
+                Operation::Mkdir(path)
+                | Operation::Create { path, .. }
+                | Operation::Write { path, .. }
+                | Operation::Edit { path, .. } => actions.push(Action::path(Kind::Write, path)),
+                Operation::Delete { path, .. } => actions.push(Action::path(Kind::Delete, path)),
+                Operation::Read(path) => actions.push(Action::path(Kind::Read, path)),
+                Operation::CopyFile { source, target } => {
+                    actions.push(Action::path(Kind::Read, source));
+                    actions.push(Action::path(Kind::Write, target));
+                }
+                Operation::GitInit(_) => actions.push(Action::new(Kind::Git, "init")),
+                Operation::GitStatus(_) => actions.push(Action::new(Kind::Git, "status")),
+                Operation::Worktrees(_) => actions.push(Action::new(Kind::Git, "worktrees")),
+                Operation::Worktree { .. } => actions.push(Action::new(Kind::Git, "worktree add")),
+                Operation::Elevated(command) => {
+                    let mut action = Action::new(Kind::Shell, command.join(" "));
+                    action.elevated = true;
+                    actions.push(action);
+                }
+            }
+        }
+        if self.elevated {
+            for action in &mut actions {
+                action.elevated = true;
+            }
+        }
+        actions
+    }
+
     pub(super) fn from_tool(cwd: &Path, args: ToolArgs) -> Result<Self, Error> {
         let source = args.source.as_str();
         let destination = args.destination.as_str();
@@ -1185,10 +1228,19 @@ fn available_worktree_path(path: &Path) -> Result<PathBuf, Error> {
 }
 
 fn protected_path(path: &Path) -> bool {
-    path.components().any(|part| matches!(part, std::path::Component::Normal(name) if [".git", ".roster", ".github", "vendor"].iter().any(|blocked| name.eq_ignore_ascii_case(blocked)))) ||
+    path.components().any(|part| matches!(part, std::path::Component::Normal(name) if [".git", ".roster", "vendor"].iter().any(|blocked| name.eq_ignore_ascii_case(blocked)))) ||
+        crate::shell::permissions::policy::workflow_path(path) ||
         path.file_name().and_then(|name| name.to_str()).is_some_and(|name| {
             let name = name.to_ascii_lowercase();
             name == ".env" || name.starts_with(".env.") || name == "agent-policy.yml" || name.ends_with(".pem") || name.ends_with(".key") || name.ends_with(".pfx")
+        })
+}
+
+fn protected_read_path(path: &Path) -> bool {
+    path.components().any(|part| matches!(part, std::path::Component::Normal(name) if [".git", ".roster"].iter().any(|blocked| name.eq_ignore_ascii_case(blocked)))) ||
+        path.file_name().and_then(|name| name.to_str()).is_some_and(|name| {
+            let name = name.to_ascii_lowercase();
+            name == ".env" || (name.starts_with(".env.") && name != ".env.example") || name.ends_with(".pem") || name.ends_with(".key") || name.ends_with(".pfx") || name.contains("firebase-adminsdk")
         })
 }
 
@@ -1286,7 +1338,7 @@ fn safe_source(path: &Path) -> Result<(), Error> {
 }
 
 fn read_source(path: &Path) -> Result<String, Error> {
-    if protected_path(path) || path.components().count() <= 1 {
+    if protected_read_path(path) || path.components().count() <= 1 {
         return Err(Error::type_error("Refusing a protected file or root."));
     }
     let snapshot = secure::read(path, 512 * 1024)?.ok_or_else(|| {
@@ -2243,6 +2295,10 @@ mod tests {
         assert!(run("/fs delete moved.txt --recursive").is_ok());
         assert!(run("/fs write .env secret").is_err());
         assert!(run("/fs delete .git").is_err());
+        fs::write(root.join(".env"), "secret")?;
+        assert!(run("/fs read .env").is_err());
+        fs::write(root.join("agent-policy.yml"), "policy body")?;
+        assert_eq!(run("/fs read agent-policy.yml")?, "policy body\n");
         fs::remove_dir_all(root)?;
         Ok(())
     }
