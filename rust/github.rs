@@ -7,7 +7,7 @@ use tokio::time::Instant;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::cancel::CancellationToken;
-#[cfg(test)]
+#[cfg(all(test, windows))]
 use crate::config;
 use crate::execution::{owned, tools};
 use crate::json::{self, Value};
