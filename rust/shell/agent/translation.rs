@@ -1,5 +1,6 @@
 use crate::json::Value;
 use crate::shell::chat::{TextTask, text_request};
+use crate::shell::configuration::model_settings_explain;
 use crate::shell::workspace::wants_html_report;
 use crate::shell::{ShellSession, commands};
 use crate::state::secure;
@@ -30,7 +31,7 @@ impl ShellSession {
         ])
         .json();
         let request = text_request(
-            "Translate the user's natural-language request into a single JSON object (no markdown fences) with keys:\n- \"intent\": one of \"command\", \"workspace_inventory\", \"direct_file_task\", \"question\", or \"delivery_task\"\n- \"command\": read-only slash command if intent==\"command\" (\"/fleet list\", \"/doctor\", \"/status\", \"/usage\", \"/recap\", \"/agents\", \"/settings\")\n- \"outcome\": concise single-sentence imperative software delivery outcome\n- \"target_file\": relative filename (e.g. \"SUMMARY.md\") if creating/writing a file\n- \"files\": array of 1 to 6 relative file paths in scope\n- \"checks\": array of 1 to 3 concrete observable acceptance checks",
+            "Translate the user's natural-language request into a single JSON object (no markdown fences) with keys:\n- \"intent\": one of \"command\", \"workspace_inventory\", \"direct_file_task\", \"question\", or \"delivery_task\"\n- \"command\": read-only slash command if intent==\"command\" (\"/fleet list\", \"/doctor\", \"/status\", \"/usage\", \"/recap\", \"/agents\", \"/settings\", \"/settings explain KEY\")\n- \"outcome\": concise single-sentence imperative software delivery outcome\n- \"target_file\": relative filename (e.g. \"SUMMARY.md\") if creating/writing a file\n- \"files\": array of 1 to 6 relative file paths in scope\n- \"checks\": array of 1 to 3 concrete observable acceptance checks",
             &prompt,
         );
         let response = self.complete_text(TextTask::Translation, &request).await?;
@@ -64,6 +65,9 @@ pub enum NaturalLanguageTranslation {
 }
 
 pub(in crate::shell) fn model_read_only_command(command: &str) -> bool {
+    if model_settings_explain(command) {
+        return true;
+    }
     if matches!(
         command,
         "/status"

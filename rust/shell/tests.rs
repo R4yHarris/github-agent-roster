@@ -28,6 +28,17 @@ fn shell_commands_help_tray_usage_and_settings_preserve_contracts() -> Result<()
     assert_eq!(canonical_command("exit"), "quit");
     let map_help = format_help("/map").ok_or_else(|| Error::new("TestError", "map help"))?;
     assert!(map_help.contains("Write a filename-only repo map"));
+    let settings_help =
+        format_help("settings").ok_or_else(|| Error::new("TestError", "settings help"))?;
+    assert!(settings_help.contains("explain KEY"));
+    assert!(settings_help.contains("protected keys are refused"));
+    let settings_group =
+        format_help("Settings").ok_or_else(|| Error::new("TestError", "settings group"))?;
+    assert!(settings_group.starts_with("Commands:\nSettings\n"));
+    let model_help = format_help("model").ok_or_else(|| Error::new("TestError", "model help"))?;
+    assert!(model_help.starts_with("Usage: /model"));
+    let model_group = format_help("Model").ok_or_else(|| Error::new("TestError", "model group"))?;
+    assert!(model_group.starts_with("Commands:\nModel\n"));
     assert!(format_help("unknown-command").is_none());
     assert!(format_help("//").is_none());
     assert!(format_help("//run").is_none());

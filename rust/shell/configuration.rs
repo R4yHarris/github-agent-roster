@@ -76,6 +76,212 @@ pub struct ConfigSetting {
     pub value: ConfigSettingValue,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SettingKey {
+    Model,
+    Profile,
+    Host,
+    Effort,
+    ContextBudget,
+    Statusbar,
+    Debug,
+    Verbosity,
+    PermissionMode,
+    OpenShell,
+    OpenShellRuntimePath,
+    OpenShellProverPath,
+    OpenShellGatewayUrl,
+    OpenShellSandboxImage,
+    Queue,
+    QueueCount,
+    QueuePaused,
+    Steering,
+}
+
+impl SettingKey {
+    pub(super) fn parse(key: &str) -> Option<Self> {
+        match key {
+            "model" | "llm.model" => Some(Self::Model),
+            "profile" | "llm.profile" => Some(Self::Profile),
+            "host" | "llm.base_url" => Some(Self::Host),
+            "effort" | "llm.effort" => Some(Self::Effort),
+            "context" | "context-budget" | "context_budget" | "context.budget"
+            | "context_chars" | "contextBudget" | "seat.context_chars" => Some(Self::ContextBudget),
+            "statusbar" => Some(Self::Statusbar),
+            "debug" => Some(Self::Debug),
+            "verbosity" => Some(Self::Verbosity),
+            "permissionMode" | "permission_mode" | "permissions.mode" => Some(Self::PermissionMode),
+            "openshell" | "openshell.enabled" | "openshell_enabled" => Some(Self::OpenShell),
+            "openshell.runtime_path" => Some(Self::OpenShellRuntimePath),
+            "openshell.prover_path" => Some(Self::OpenShellProverPath),
+            "openshell.gateway_url" => Some(Self::OpenShellGatewayUrl),
+            "openshell.sandbox_image" => Some(Self::OpenShellSandboxImage),
+            "queue" => Some(Self::Queue),
+            "queue.count" | "queueCount" => Some(Self::QueueCount),
+            "queue.paused" | "queuePaused" => Some(Self::QueuePaused),
+            "steering" => Some(Self::Steering),
+            _ => None,
+        }
+    }
+
+    pub(super) fn canonical(self) -> &'static str {
+        match self {
+            Self::Model => "model",
+            Self::Profile => "profile",
+            Self::Host => "host",
+            Self::Effort => "effort",
+            Self::ContextBudget => "contextBudget",
+            Self::Statusbar => "statusbar",
+            Self::Debug => "debug",
+            Self::Verbosity => "verbosity",
+            Self::PermissionMode => "permissionMode",
+            Self::OpenShell => "openshell",
+            Self::OpenShellRuntimePath => "openshell.runtime_path",
+            Self::OpenShellProverPath => "openshell.prover_path",
+            Self::OpenShellGatewayUrl => "openshell.gateway_url",
+            Self::OpenShellSandboxImage => "openshell.sandbox_image",
+            Self::Queue => "queue",
+            Self::QueueCount => "queue.count",
+            Self::QueuePaused => "queue.paused",
+            Self::Steering => "steering",
+        }
+    }
+
+    pub(super) fn value_type(self) -> &'static str {
+        match self {
+            Self::Model
+            | Self::Profile
+            | Self::Host
+            | Self::Effort
+            | Self::Verbosity
+            | Self::PermissionMode
+            | Self::OpenShellRuntimePath
+            | Self::OpenShellProverPath
+            | Self::OpenShellGatewayUrl
+            | Self::OpenShellSandboxImage => "string",
+            Self::ContextBudget | Self::QueueCount | Self::Steering => "integer",
+            Self::Statusbar | Self::Debug | Self::OpenShell | Self::QueuePaused => "boolean",
+            Self::Queue => "object",
+        }
+    }
+
+    pub(super) fn scope(self) -> &'static str {
+        match self {
+            Self::Model => "session; private config with --save",
+            Self::Profile | Self::Host => "session; private fleet or config selection",
+            Self::Effort => "session via /effort; private config via /settings set",
+            Self::ContextBudget => "private config (effective in this session)",
+            Self::Statusbar
+            | Self::Debug
+            | Self::Verbosity
+            | Self::PermissionMode
+            | Self::Queue
+            | Self::QueueCount
+            | Self::QueuePaused
+            | Self::Steering => "session (process only)",
+            Self::OpenShell
+            | Self::OpenShellRuntimePath
+            | Self::OpenShellProverPath
+            | Self::OpenShellGatewayUrl
+            | Self::OpenShellSandboxImage => "private config (effective in this session)",
+        }
+    }
+
+    pub(super) fn setter(self) -> Option<&'static str> {
+        match self {
+            Self::Model => Some("/model ID|clear [--save]"),
+            Self::Profile | Self::Host => Some("/fleet use ID"),
+            Self::Effort => Some("/effort l|m|h|x|none; /settings set effort VALUE"),
+            Self::ContextBudget => Some("/settings set context.budget VALUE"),
+            Self::Statusbar => Some("/statusbar on|off; /settings set statusbar VALUE"),
+            Self::Debug => Some("/debug on|off; /settings set debug VALUE"),
+            Self::Verbosity => Some("/verbosity quiet|normal|verbose"),
+            Self::PermissionMode => Some("/permissions mode prompt|read-only|accept-edits"),
+            Self::OpenShell => Some("/settings set openshell.enabled true|false"),
+            Self::OpenShellRuntimePath => Some("/settings set openshell.runtime_path PATH"),
+            Self::OpenShellProverPath => Some("/settings set openshell.prover_path PATH"),
+            Self::OpenShellGatewayUrl => Some("/settings set openshell.gateway_url URL"),
+            Self::OpenShellSandboxImage => Some("/settings set openshell.sandbox_image IMAGE"),
+            Self::Queue => Some("/queue TEXT|pause|resume|drop N|clear"),
+            Self::QueueCount => None,
+            Self::QueuePaused => Some("/queue pause|resume"),
+            Self::Steering => Some("/steer TEXT|drop N|clear"),
+        }
+    }
+
+    pub(super) fn permission_required(self) -> bool {
+        matches!(
+            self,
+            Self::OpenShell
+                | Self::OpenShellRuntimePath
+                | Self::OpenShellProverPath
+                | Self::OpenShellGatewayUrl
+                | Self::OpenShellSandboxImage
+        )
+    }
+
+    pub(super) fn permission(self) -> &'static str {
+        if self.permission_required() {
+            "scoped Tool approval; an explicit rule may decide; no blanket bypass"
+        } else if self == Self::QueueCount {
+            "none; derived from queue entries"
+        } else {
+            "none for this setting"
+        }
+    }
+
+    pub(super) fn note(self) -> Option<&'static str> {
+        match self {
+            Self::Model => {
+                Some("No model is silently selected; ROSTER_LLM_MODEL can override at startup.")
+            }
+            Self::Profile => Some("A custom endpoint is shown as (custom)."),
+            Self::Host => Some(
+                "Only the endpoint host and optional port are shown; ROSTER_LLM_BASE_URL can override at startup.",
+            ),
+            Self::ContextBudget => {
+                Some("Character pack budget, not measured model context tokens.")
+            }
+            Self::PermissionMode => Some("No blanket auto/YOLO; protected surfaces remain denied."),
+            Self::OpenShell
+            | Self::OpenShellRuntimePath
+            | Self::OpenShellProverPath
+            | Self::OpenShellGatewayUrl
+            | Self::OpenShellSandboxImage => Some(
+                "Readiness is separate; /doctor openshell --opt-in inspects it and does not prove containment.",
+            ),
+            _ => None,
+        }
+    }
+}
+
+pub(super) fn settings_explain_args(raw_args: &str) -> Option<(&str, bool)> {
+    let mut words = raw_args.split_ascii_whitespace();
+    if words.next()? != "explain" {
+        return None;
+    }
+    let key = words.next()?;
+    if key.len() > 64 || key == "--json" {
+        return None;
+    }
+    let json = match (words.next(), words.next()) {
+        (None, None) => false,
+        (Some("--json"), None) => true,
+        _ => return None,
+    };
+    Some((key, json))
+}
+
+pub(super) fn model_settings_explain(command: &str) -> bool {
+    if command.chars().any(char::is_control) {
+        return false;
+    }
+    command
+        .strip_prefix("/settings ")
+        .and_then(settings_explain_args)
+        .is_some_and(|(key, _)| SettingKey::parse(key).is_some())
+}
+
 pub fn config_setting(
     key: &str,
     value: &str,

@@ -253,7 +253,7 @@ pub fn nlp_agent_tool_definitions() -> Value {
         ),
         make_tool(
             "run_roster_command",
-            "Execute a read-only Roster slash command (/fleet list, /doctor, /status, /usage, /recap).",
+            "Execute a read-only Roster slash command (/fleet list, /doctor, /status, /usage, /recap, /agents show N, /settings explain KEY).",
             vec![("command", str_prop("Slash command starting with /"))],
             &["command"],
         ),
