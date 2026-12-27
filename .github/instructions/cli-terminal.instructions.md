@@ -1,6 +1,6 @@
 ---
-description: "Use when implementing or testing terminal CLI permissions, approval cards, scrolling, and host filesystem UX."
-applyTo: "rust/shell/**/*.rs,rust/shell.rs,docs/CLI_UX.md,docs/PERMISSIONS.md"
+description: "Use when implementing or testing terminal CLI steering, queues, agents, settings, permissions, scrolling, and host filesystem UX."
+applyTo: "rust/shell/**/*.rs,rust/shell.rs,docs/CLI_UX.md,docs/PERMISSIONS.md,docs/NEXT_GENERATION_CLI.md"
 ---
 
 # CLI terminal development
@@ -20,6 +20,17 @@ applyTo: "rust/shell/**/*.rs,rust/shell.rs,docs/CLI_UX.md,docs/PERMISSIONS.md"
   exact operator contract; `docs/HARNESS_COMPARISON.md` is the reference list.
 - The primary screen is the default. Never erase scrollback with `3J` or
   switch to an alternate screen unless explicitly opted in.
+- Queue recall is nonexecuting: remove a matching entry only in an attached
+  terminal, prefill the editor and wait for Enter. Shift+Left recalls only
+  from an empty editor; never overwrite a draft.
+- Keep steering separate from queued Asks. Live edit/drop controls must not
+  race a drained steering note; expose them only while idle.
+- `/agents` and `/processes` are read-only projections of native seats and
+  observed child waves. Never invent OS PIDs or start another runtime.
+- `/settings` reports effective safe values. Sensitive OpenShell changes use
+  the existing permission gate; secrets, PEM contents and policy stay hidden.
+- Ctrl+J is the portable multiline fallback. Preserve primary-screen wheel
+  scrollback and do not interpret queued/piped input as approval.
 
 ## Standards and boundaries
 

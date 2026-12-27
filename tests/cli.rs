@@ -58,6 +58,20 @@ fn piped_input_cannot_approve_a_local_copy_or_submit_it_to_the_board() -> TestRe
 }
 
 #[test]
+fn piped_queue_recall_never_removes_or_executes_an_ask() -> TestResult {
+    let output = invoke(
+        &["shell"],
+        b"/queue Keep this Ask\n/queue recall 1\n/queue list\n/quit\n",
+    )?;
+    assert!(output.status.success());
+    let stdout = String::from_utf8(output.stdout)?;
+    assert!(stdout.contains("Recall requires an interactive terminal"));
+    assert!(stdout.contains("1. Keep this Ask"));
+    assert!(!stdout.contains("Recalled queued Ask"));
+    Ok(())
+}
+
+#[test]
 fn onboard_rejects_piped_answers_before_starting_the_wizard() -> TestResult {
     for args in [&["onboard"][..], &["onboard", "--discover"][..]] {
         let output = invoke(args, b"yes\n")?;

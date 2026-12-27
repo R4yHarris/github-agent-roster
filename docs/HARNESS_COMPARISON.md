@@ -5,6 +5,8 @@ Git history and refreshed against current public documentation. It is a
 feature comparison, not a parity claim or a benchmark. The operator contract
 is [PERMISSIONS.md](PERMISSIONS.md); product boundaries are
 [FEATURE_SPEC.md](FEATURE_SPEC.md) sections 3, 5.1, 5.4, 5.7, 5.8 and 7.
+For steering, queues, agents/processes, settings and terminal UX beyond
+permissions, use [NEXT_GENERATION_CLI.md](NEXT_GENERATION_CLI.md).
 
 ## Tracked harnesses
 

@@ -45,6 +45,11 @@ pub(in crate::shell) fn route_busy(
             "[Running] Queue: {count}/16 | Steering: {notes} pending | /steer TEXT, /queue TEXT, /stop\n"
         ));
     }
+    if trimmed == "/steer list --json" {
+        return Some(
+            "Use /steer list for live counts; --json is available when idle.\n".to_owned(),
+        );
+    }
     let input = Text::from(trimmed);
     if redaction::evidence(&input, config) != input {
         return Some("[Not saved: input contains secret material]\n".to_owned());
@@ -59,7 +64,20 @@ pub(in crate::shell) fn route_busy(
             || ask.len() > 4096
             || matches!(
                 ask.split_whitespace().next(),
-                Some("pause" | "resume" | "clear" | "next" | "move" | "drop" | "run" | "list")
+                Some(
+                    "pause"
+                        | "resume"
+                        | "clear"
+                        | "next"
+                        | "move"
+                        | "drop"
+                        | "run"
+                        | "list"
+                        | "show"
+                        | "edit"
+                        | "duplicate"
+                        | "recall"
+                )
             )
         {
             return Some(
@@ -85,6 +103,25 @@ pub(in crate::shell) fn route_busy(
             .unwrap_or_else(|e| e.into_inner())
             .clear();
         return Some("Pending steering notes cleared.\n".to_owned());
+    }
+    if let Some(number) = trimmed.strip_prefix("/steer show ").map(str::trim) {
+        let guard = steering_inbox.lock().unwrap_or_else(|e| e.into_inner());
+        let index = number
+            .parse::<usize>()
+            .ok()
+            .filter(|index| (1..=guard.len()).contains(index));
+        return Some(match index.and_then(|index| guard.get(index - 1)) {
+            Some(note) => format!("Steering note {}:\n{note}\n", index.unwrap_or(0)),
+            None => "No pending steering note at that position.\n".to_owned(),
+        });
+    }
+    if matches!(trimmed.split_whitespace().nth(1), Some("edit" | "drop"))
+        && trimmed.starts_with("/steer ")
+    {
+        return Some(
+            "Edit or drop steering notes when idle; /steer clear is available while running.\n"
+                .to_owned(),
+        );
     }
     if note.starts_with('/') || note.is_empty() || note.len() > 2048 {
         return Some(

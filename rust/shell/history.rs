@@ -116,6 +116,16 @@ impl ShellHistory {
         recent
     }
 
+    pub(super) fn search(&self, environment: &Value, query: &str, limit: usize) -> Vec<&str> {
+        let query = query.to_lowercase();
+        self.recent(environment, MAX_HISTORY_LINES)
+            .into_iter()
+            .rev()
+            .filter(|line| line.to_lowercase().contains(&query))
+            .take(limit)
+            .collect()
+    }
+
     pub fn load(&mut self) -> Result<Vec<String>, Error> {
         self.read_existing()?;
         Ok(self.lines.as_ref().clone())

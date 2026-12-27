@@ -30,7 +30,7 @@ impl ShellSession {
         ])
         .json();
         let request = text_request(
-            "Translate the user's natural-language request into a single JSON object (no markdown fences) with keys:\n- \"intent\": one of \"command\", \"workspace_inventory\", \"direct_file_task\", \"question\", or \"delivery_task\"\n- \"command\": read-only slash command if intent==\"command\" (\"/fleet list\", \"/doctor\", \"/status\", \"/usage\", \"/recap\")\n- \"outcome\": concise single-sentence imperative software delivery outcome\n- \"target_file\": relative filename (e.g. \"SUMMARY.md\") if creating/writing a file\n- \"files\": array of 1 to 6 relative file paths in scope\n- \"checks\": array of 1 to 3 concrete observable acceptance checks",
+            "Translate the user's natural-language request into a single JSON object (no markdown fences) with keys:\n- \"intent\": one of \"command\", \"workspace_inventory\", \"direct_file_task\", \"question\", or \"delivery_task\"\n- \"command\": read-only slash command if intent==\"command\" (\"/fleet list\", \"/doctor\", \"/status\", \"/usage\", \"/recap\", \"/agents\", \"/settings\")\n- \"outcome\": concise single-sentence imperative software delivery outcome\n- \"target_file\": relative filename (e.g. \"SUMMARY.md\") if creating/writing a file\n- \"files\": array of 1 to 6 relative file paths in scope\n- \"checks\": array of 1 to 3 concrete observable acceptance checks",
             &prompt,
         );
         let response = self.complete_text(TextTask::Translation, &request).await?;
@@ -64,7 +64,7 @@ pub enum NaturalLanguageTranslation {
 }
 
 pub(in crate::shell) fn model_read_only_command(command: &str) -> bool {
-    matches!(
+    if matches!(
         command,
         "/status"
             | "/usage"
@@ -79,7 +79,40 @@ pub(in crate::shell) fn model_read_only_command(command: &str) -> bool {
             | "/steer list"
             | "/doctor"
             | "/model"
-    )
+            | "/agents"
+            | "/agents status"
+            | "/agents tree"
+            | "/agents --json"
+            | "/agents status --json"
+            | "/agents tree --json"
+            | "/processes"
+            | "/processes --json"
+            | "/settings"
+            | "/settings status"
+            | "/settings path"
+            | "/settings --json"
+            | "/settings status --json"
+            | "/history"
+            | "/queue list --json"
+            | "/steer list --json"
+    ) {
+        return true;
+    }
+    if let Some(query) = command.strip_prefix("/history search ") {
+        return !query.trim().is_empty()
+            && query.len() <= 120
+            && !query.chars().any(char::is_control);
+    }
+    let mut words = command.split_whitespace();
+    match (words.next(), words.next(), words.next()) {
+        (Some("/queue" | "/steer"), Some("show"), Some(number)) => {
+            number
+                .parse::<usize>()
+                .is_ok_and(|number| (1..=16).contains(&number))
+                && words.next().is_none()
+        }
+        _ => false,
+    }
 }
 
 pub(in crate::shell) fn is_direct_file_creation_request(text: &str) -> bool {

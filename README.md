@@ -54,6 +54,8 @@ examples, including a local-only WSL to Windows repository copy.
 See [PERMISSIONS.md](docs/PERMISSIONS.md) for the exact approval UX and
 [HARNESS_COMPARISON.md](docs/HARNESS_COMPARISON.md) for the tracked harness
 permission feature comparison.
+See [NEXT_GENERATION_CLI.md](docs/NEXT_GENERATION_CLI.md) for the broader
+steering, queue, agent/process, settings and terminal UX feature matrix.
 See [IDENTITY.md](docs/IDENTITY.md) for GitHub App setup, passkeys and
 OS-backed vault master keys.
 
@@ -102,6 +104,9 @@ roster>
   `/ask `) to classify (`clarify` | `slice` | `feature` | `initiative`), draft
   `RECIPE.yml` + `TASK.md` (or `PLAN.md`), or answer scoped read-only repository
   questions.
+- **Terminal controls**: Ctrl+J inserts a newline; Shift+Left recalls queued Ask
+  #1 only from an empty editor. `/agents`, `/settings`, and `/history search`
+  expose read-only state without starting another runtime.
 
 ---
 
@@ -165,7 +170,8 @@ drives help and completion. The [shell guide](docs/REPL.md) covers the
 | --- | --- | --- | --- |
 | `/help [GROUP\|COMMAND]` | `/` | **Working** | Show all command groups (`Session`, `Ask`, `Model`, `Board`, `Human`, `Settings`) or a detailed command page (`/help fleet`). |
 | `/status [N] [--offline]` | — | **Working** | Show current session state (`Issue`, `Branch`, `Seat`, `State`, `Model`, `Host`, `Effort`, `Review`, `Worktree`) or query issue `#N`. |
-| `/history` | — | **Working** | Display the last 20 secret-scrubbed commands from `.roster/history`. |
+| `/agents [status\|tree] [--json]` | `/processes` | **Working** | Show observed sequential seats and child issue waves, queue/steering counts, and the active worktree. Read-only; no separate agent runtime or OS PID list. |
+| `/history [search QUERY]` | — | **Working** | Display the last 20 secret-scrubbed commands or search the latest 20 safe matches, newest first. |
 | `/context` | — | **Working** | Show last seat context readout (`Seat`, `Provider`, `Model`, `Effort`, `Input`, `Output`, `Context max`, `Finish reason`, `Pack budget`). |
 | `/usage` | — | **Working** | Show token usage, cached tokens, tool calls, elapsed time, and thinking state. |
 | `/compact [--aggressive]` | — | **Working** | Two-stage context compaction: prunes bulky older tool outputs and condenses multi-turn conversation history into a rolling digest while preserving byte-stable system prompt caching. |
@@ -187,7 +193,7 @@ drives help and completion. The [shell guide](docs/REPL.md) covers the
 | `/btw QUESTION` | — | **Working** | Ask a single-turn, tool-free side question about the active task (`TASK.md`, `PLAN.md`, `REVIEW.md`). |
 | `/clarify [show\|cancel\|continue\|TEXT]` | — | **Working** | Inspect, cancel, or resume a pending private clarification checkpoint with explicit Allowed Files. |
 | `/plan TEXT` | — | **Working** | Preview a private draft (`TASK.md` and `RECIPE.yml` for slices, `PLAN.md` for larger work). Enter accepts a bounded slice; `/stop` keeps the draft without application writes. |
-| `/queue [TEXT\|list\|next N\|move FROM TO\|drop N\|pause\|resume\|run\|clear]` | `/qs` | **Working** | Manage 16 session Asks. Enter starts the next ready Ask; `/queue run` explicitly starts one even while paused. |
+| `/queue [TEXT\|list [--json]\|show N\|edit N TEXT\|duplicate N\|recall N\|next N\|move FROM TO\|drop N\|pause\|resume\|run\|clear]` | `/qs` | **Working** | Manage 16 session Asks. Recall prefills without executing; Shift+Left recalls #1 from an empty editor. Enter starts a ready Ask; `/queue run` explicitly starts one even while paused. |
 | `/copyrepo SOURCE DESTINATION` | | **Working** | Copy a standalone local Git repository into a new directory with explicit, optionally recorded approval and byte verification. |
 | `/permissions [status\|rules\|list\|dirs\|sandbox\|mode MODE\|allow RULE\|ask RULE\|deny RULE\|test ACTION TARGET [--json]\|remove ID\|revoke ID\|clear SCOPE\|reset]` | `/permission` | **Working** | Inspect typed allow/ask/deny rules and exact grants, evaluate without execution, and revoke by scope. No blanket approvals or automatic privilege elevation. |
 | `/directory [list\|add PATH [--read-only\|--write] [--scope session\|project\|machine]\|remove PATH\|ID]` | `/add-dir` | **Working** | Grant bounded external read or read/write access. A directory grant never grants shell, elevation, network or publication authority. |
@@ -201,7 +207,7 @@ drives help and completion. The [shell guide](docs/REPL.md) covers the
 | `/recap` | — | **Working** | Print a one-line recap (`Outcome \| Files \| Last test \| Review \| Finish reason`) from the active worktree's artifacts. |
 | `/worktrees` | — | **Working** | List registered issue worktrees (`path \| branch \| seat \| status`) from `git worktree list`. |
 | `/stop` | — | **Working** | Cancel an active run or pending confirmation. |
-| `/steer TEXT` | — | **Scoped** | Add a note for the next coder turn without interrupting a request or widening `TASK.md` scope. |
+| `/steer [TEXT\|list [--json]\|show N\|edit N TEXT\|drop N\|clear]` | — | **Scoped** | Add or inspect notes for the next coder turn without interrupting a request or widening `TASK.md` scope. Edit/drop while idle; list/show/clear remain available live. |
 | `/run [N]` | — | **Working** | Run a saved Ask or use open issue `N` as local input. Verified consumer outputs are applied locally by default. Use `--review-before-post` with an issue to retain them only in its worktree. |
 | `/retry` | — | **Working** | Retry the saved Ask, or the last Ask text if no draft exists. Does not accept a pending plan or guarantee worktree reuse. |
 | `/review` | — | **Inspection** | Show repository contribution requirements and any saved reviewer report. Does not run a fresh reviewer. |
@@ -248,7 +254,8 @@ drives help and completion. The [shell guide](docs/REPL.md) covers the
 | `/identity [status\|setup --id ID --key PATH [--replace]\|clear]` | — | **Working** | Configure machine GitHub App identity from an external key path; mutations are permissioned. |
 | `/passkey [status\|verify]` | — | **Working** | Inspect or explicitly verify native passkey/OS credential access; verification is process-local. |
 | `/doctor [warm\|copilot\|openshell [FLAGS]]` | — | **Working** | Run offline prerequisite checks (`/doctor`), probe `/v1/models` with the configured request timeout (`/doctor warm`), or run offline Copilot/OpenShell diagnostics (`/doctor copilot`, `/doctor openshell`). |
-| `/config [path\|set KEY VALUE]` | — | **Working** | Display redacted `.roster/config.yml`, print its path (`/config path`), or update `effort`, `context.budget`, `statusbar`, or `debug`. |
+| `/config [path\|set KEY VALUE]` | — | **Working** | Display redacted `.roster/config.yml`, print its path (`/config path`), or update effort, context budget, process toggles, or explicit OpenShell fields. Sensitive OpenShell changes ask for approval. |
+| `/settings [status\|path\|set KEY VALUE] [--json]` | — | **Working** | Show grouped effective model, profile, effort, context, queue, permission and OpenShell values. Sensitive OpenShell changes ask for approval. |
 | `/vault [list\|get NAME\|set NAME\|secure]` | — | **Working** | List stored secret names, verify presence without printing the secret, prompt with hidden input, or migrate the master key to the OS credential store (`/vault secure`). |
 
 ---

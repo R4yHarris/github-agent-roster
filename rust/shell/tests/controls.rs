@@ -410,3 +410,204 @@ async fn live_and_idle_controls_preserve_capacity_pause_and_secrets()
     fs::remove_dir_all(root)?;
     Ok(())
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn next_generation_queue_and_steering_controls_are_bounded_and_nonexecuting()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = std::env::temp_dir().join(format!("roster-nextgen-controls-{}", files::nonce()?));
+    files::create_private_directories(&root)?;
+    let env = Value::object(vec![("API_KEY", Value::string("private-example"))]);
+    let mut session = ShellSession::new(&root, &root, &env, false)?;
+    session.dispatch_line("/queue First ask").await?;
+    session.dispatch_line("/queue Second ask").await?;
+    session.dispatch_line("/queue edit 2 Revised ask").await?;
+    session.dispatch_line("/queue duplicate 1").await?;
+    assert_eq!(session.ask_queue, ["First ask", "Revised ask", "First ask"]);
+    let shown = session.dispatch_line("/queue show 2").await?;
+    assert!(matches!(shown, ShellAction::Continue(ref text) if text.contains("Revised ask")));
+    let json = session.dispatch_line("/queue list --json").await?;
+    let ShellAction::Continue(json) = json else {
+        return Err("Queue JSON did not return text".into());
+    };
+    let parsed = crate::json::parse(&crate::text::Text::from(json.trim()))?;
+    assert_eq!(parsed.get("paused"), Some(&Value::Boolean(false)));
+    assert_eq!(
+        parsed
+            .get("asks")
+            .and_then(crate::domain::items)
+            .map(<[Value]>::len),
+        Some(3)
+    );
+    let recalled = session.dispatch_line("/queue recall 2").await?;
+    assert_eq!(
+        recalled,
+        ShellAction::RecallQueue {
+            position: 2,
+            text: "Revised ask".to_owned(),
+        }
+    );
+    assert_eq!(session.ask_queue.len(), 3);
+    assert!(session.dispatch_line("/queue edit 0 no").await.is_err());
+    assert!(
+        session
+            .dispatch_line("/queue edit 1 private-example")
+            .await
+            .is_err()
+    );
+    session.pending_confirm = true;
+    assert!(session.dispatch_line("/queue recall 1").await.is_err());
+    assert_eq!(session.ask_queue.len(), 3);
+    session.pending_confirm = false;
+    for index in 4..=16 {
+        session
+            .dispatch_line(&format!("/queue Capacity {index}"))
+            .await?;
+    }
+    assert!(session.dispatch_line("/queue duplicate 1").await.is_err());
+    assert_eq!(session.ask_queue.len(), 16);
+    session.dispatch_line("/steer First note").await?;
+    session.dispatch_line("/steer Second note").await?;
+    session.dispatch_line("/steer edit 2 Revised note").await?;
+    let shown = session.dispatch_line("/steer show 2").await?;
+    assert!(matches!(shown, ShellAction::Continue(ref text) if text.contains("Revised note")));
+    session.dispatch_line("/steer drop 1").await?;
+    let json = session.dispatch_line("/steer list --json").await?;
+    let ShellAction::Continue(json) = json else {
+        return Err("Steering JSON did not return text".into());
+    };
+    let parsed = crate::json::parse(&crate::text::Text::from(json.trim()))?;
+    assert_eq!(
+        parsed
+            .get("notes")
+            .and_then(crate::domain::items)
+            .map(<[Value]>::len),
+        Some(1)
+    );
+    assert!(
+        session
+            .dispatch_line("/steer edit 1 private-example")
+            .await
+            .is_err()
+    );
+    let live = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let redaction = redaction::Config::default();
+    assert!(
+        route_busy(
+            "/queue edit 1 changed",
+            &session.steering_inbox,
+            &live,
+            &redaction,
+            0,
+        )
+        .is_some_and(|text| text.contains("when idle"))
+    );
+    assert!(
+        route_busy(
+            "/steer drop 1",
+            &session.steering_inbox,
+            &live,
+            &redaction,
+            0,
+        )
+        .is_some_and(|text| text.contains("when idle"))
+    );
+    assert!(live.lock().map_err(|_| "live queue lock")?.is_empty());
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn agents_settings_and_history_views_are_safe_read_only_snapshots()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = std::env::temp_dir().join(format!("roster-nextgen-views-{}", files::nonce()?));
+    files::create_private_directories(&root)?;
+    let env = Value::object(vec![("API_KEY", Value::string("private-example"))]);
+    let mut session = ShellSession::new(&root, &root, &env, false)?;
+    session
+        .history
+        .record_entries(&["/queue first", "/status", "/queue second"])?;
+    let history = session.dispatch_line("/history search queue").await?;
+    assert!(
+        matches!(history, ShellAction::Continue(ref text) if text.contains("1. /queue second") && text.contains("2. /queue first"))
+    );
+    let secret_search = session
+        .dispatch_line("/history search private-example")
+        .await?;
+    assert!(
+        matches!(secret_search, ShellAction::Continue(ref text) if !text.contains("private-example"))
+    );
+    session.display = Value::object(vec![
+        ("busy", Value::Boolean(true)),
+        ("seat", Value::string("coder")),
+        ("state", Value::string("drafting")),
+        ("model", Value::string("served-model")),
+        (
+            "waves",
+            Value::Array(vec![Value::object(vec![
+                ("issue", Value::Number(42.0)),
+                ("wave", Value::Number(2.0)),
+                ("seat", Value::string("reviewer")),
+                ("state", Value::string("waiting")),
+                ("model", Value::string("child-model")),
+            ])]),
+        ),
+    ]);
+    session.last_measured_seat = Some(Value::object(vec![("seat", Value::string("planner"))]));
+    let agents = session.dispatch_line("/agents tree").await?;
+    assert!(
+        matches!(agents, ShellAction::Continue(ref text) if text.contains("planner -> coder -> reviewer") && text.contains("#42 wave:2"))
+    );
+    let json = session.dispatch_line("/processes --json").await?;
+    let ShellAction::Continue(json) = json else {
+        return Err("Agents JSON did not return text".into());
+    };
+    let parsed = crate::json::parse(&crate::text::Text::from(json.trim()))?;
+    assert_eq!(parsed.get("active"), Some(&Value::Boolean(true)));
+    assert_eq!(parsed.get("seat"), Some(&Value::string("coder")));
+    assert_eq!(parsed.get("lastSeat"), Some(&Value::string("planner")));
+    assert_eq!(
+        parsed
+            .get("children")
+            .and_then(crate::domain::items)
+            .map(<[Value]>::len),
+        Some(1)
+    );
+    let settings = session.dispatch_line("/settings").await?;
+    assert!(
+        matches!(settings, ShellAction::Continue(ref text) if text.contains("Settings (effective session values)") && text.contains("Permission mode: prompt"))
+    );
+    let json = session.dispatch_line("/settings --json").await?;
+    let ShellAction::Continue(json) = json else {
+        return Err("Settings JSON did not return text".into());
+    };
+    let parsed = crate::json::parse(&crate::text::Text::from(json.trim()))?;
+    assert_eq!(parsed.get("permissionMode"), Some(&Value::string("prompt")));
+    assert!(!json.contains("private-example"));
+    assert!(model_read_only_command("/agents tree --json"));
+    assert!(model_read_only_command("/settings status --json"));
+    assert!(model_read_only_command("/history search queue"));
+    assert!(model_read_only_command("/queue show 2"));
+    assert!(!model_read_only_command("/queue edit 2 changed"));
+    assert!(!model_read_only_command("/settings set effort h"));
+    assert_eq!(
+        crate::shell::translation::translate_natural_language_command("show agents"),
+        Some("/agents".to_owned())
+    );
+    assert_eq!(
+        crate::shell::translation::translate_natural_language_command("show settings"),
+        Some("/settings".to_owned())
+    );
+    assert_eq!(
+        crate::shell::translation::translate_natural_language_command("search history for queue"),
+        Some("/history search queue".to_owned())
+    );
+    assert!(
+        session
+            .dispatch_line("/settings set openshell.enabled true")
+            .await
+            .is_err()
+    );
+    assert!(!root.join(".roster").join("config.yml").exists());
+    fs::remove_dir_all(root)?;
+    Ok(())
+}

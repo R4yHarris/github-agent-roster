@@ -300,6 +300,19 @@ impl LineEditor {
         self.chars.iter().collect()
     }
 
+    pub(in crate::shell) fn set_queue_draft(&mut self, text: &str) -> Result<(), Error> {
+        if self.secret_mode || text.len() > 4096 {
+            return Err(Error::type_error(
+                "Queue recall requires a nonsecret editor and an Ask of at most 4096 bytes.",
+            ));
+        }
+        self.chars = text.chars().collect();
+        self.cursor = self.chars.len();
+        self.history_index = None;
+        self.saved_draft.clear();
+        Ok(())
+    }
+
     fn visible_chars(&self) -> Vec<char> {
         let mut visible = self.chars.clone();
         if let Some(start) = inline_secret_start(&visible) {
@@ -642,7 +655,7 @@ impl LineEditor {
         while !pending.is_empty() {
             let b = pending[0];
             match b {
-                b'\r' | b'\n' => {
+                b'\r' => {
                     if pending.starts_with(b"\r\n") {
                         pending.drain(0..2);
                     } else {
@@ -665,6 +678,14 @@ impl LineEditor {
                         continue;
                     }
                     return EditorStep::Submit(self.text());
+                }
+                b'\n' => {
+                    pending.drain(0..1);
+                    if self.in_bracketed_paste {
+                        self.paste_buffer.push('\n');
+                    } else {
+                        changed |= self.insert_char('\n');
+                    }
                 }
                 0x03 => {
                     pending.drain(0..1);
@@ -777,6 +798,15 @@ impl LineEditor {
                             b"3~" => changed |= self.delete_forward(),
                             b"1;5D" | b"1;3D" | b"5D" => changed |= self.move_word_left(),
                             b"1;5C" | b"1;3C" | b"5C" => changed |= self.move_word_right(),
+                            b"1;2D"
+                                if self.chars.is_empty()
+                                    && !self.secret_mode
+                                    && !self.in_bracketed_paste
+                                    && pending.is_empty() =>
+                            {
+                                return EditorStep::Submit("/queue recall 1".to_owned());
+                            }
+                            b"1;2D" => changed |= self.move_left(),
                             b"3;5~" => changed |= self.delete_word_left(),
                             _ => {}
                         }
@@ -1115,6 +1145,40 @@ mod tests {
             format_multiline_editor_repaint("roster> ", &ml_editor, &mut prev_row, 80);
         assert!(painted_down.starts_with("\x1b[2A\r\x1b[J"));
         assert_eq!(prev_row, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn shift_left_recalls_only_an_empty_editor_and_queue_drafts_prefill_safely() -> Result<(), Error>
+    {
+        let mut editor = LineEditor::new(Vec::new(), false);
+        let mut pending = Vec::new();
+        assert_eq!(
+            editor.feed_bytes(&mut pending, b"\x1b[1;2D"),
+            EditorStep::Submit("/queue recall 1".to_owned())
+        );
+        editor.set_queue_draft("Queued Ask\nSecond line")?;
+        assert_eq!(editor.text(), "Queued Ask\nSecond line");
+        assert_eq!(editor.cursor(), "Queued Ask\nSecond line".chars().count());
+        let _ = editor.feed_bytes(&mut pending, b"\x1b[1;2D");
+        assert_eq!(editor.text(), "Queued Ask\nSecond line");
+        assert_eq!(
+            editor.cursor(),
+            "Queued Ask\nSecond line".chars().count() - 1
+        );
+        let mut secret = LineEditor::new(Vec::new(), true);
+        assert!(secret.set_queue_draft("not allowed").is_err());
+        assert_eq!(
+            secret.feed_bytes(&mut pending, b"\x1b[1;2D"),
+            EditorStep::Continue { changed: false }
+        );
+        let mut multiline = LineEditor::new(Vec::new(), false);
+        let _ = multiline.feed_bytes(&mut pending, b"first\nsecond");
+        assert_eq!(multiline.text(), "first\nsecond");
+        assert_eq!(
+            multiline.feed_bytes(&mut pending, b"\r"),
+            EditorStep::Submit("first\nsecond".to_owned())
+        );
         Ok(())
     }
 }

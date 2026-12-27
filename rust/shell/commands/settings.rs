@@ -1,8 +1,9 @@
+use crate::json::Value;
 use crate::shell::board::resolve_gh_token_for_owner;
 use crate::shell::environment::ensure_delivery_tool_env;
 use crate::shell::{
-    ConfigSettingValue, ShellAction, ShellSession, config_setting, private_config_path,
-    public_config, set_config_value,
+    ConfigSettingValue, ShellAction, ShellSession, clean_display, config_setting,
+    private_config_path, public_config, set_config_value,
 };
 use crate::text::Text;
 use crate::update::run_self_update;
@@ -10,6 +11,88 @@ use crate::{Error, arguments};
 use std::path::Path;
 
 impl ShellSession {
+    pub(super) async fn command_settings(&mut self, raw_args: &str) -> Result<ShellAction, Error> {
+        if raw_args == "path" || raw_args.starts_with("set ") {
+            return self.command_config(raw_args).await;
+        }
+        if !matches!(raw_args, "" | "status" | "--json" | "status --json") {
+            return Err(Error::type_error(
+                "Use /settings [status|path|set KEY VALUE] [--json].",
+            ));
+        }
+        let llm = self.config.get("llm");
+        let model = llm
+            .and_then(|value| value.get("model"))
+            .map(|value| clean_display(Some(value), "-"))
+            .unwrap_or_else(|| "-".to_owned());
+        let effort = llm
+            .and_then(|value| value.get("effort"))
+            .map(|value| clean_display(Some(value), "-"))
+            .unwrap_or_else(|| "-".to_owned());
+        let profile = self.fleet_profile_id.clone().unwrap_or_else(|| {
+            llm.and_then(|value| value.get("profile"))
+                .map(|value| clean_display(Some(value), "(custom)"))
+                .unwrap_or_else(|| "(custom)".to_owned())
+        });
+        let context = self
+            .config
+            .get("seat")
+            .and_then(|value| value.get("context_chars"))
+            .and_then(|value| crate::domain::safe_integer(Some(value)));
+        let openshell = self
+            .config
+            .get("openshell")
+            .and_then(|value| value.get("enabled"))
+            == Some(&Value::Boolean(true));
+        let steering = self
+            .steering_inbox
+            .lock()
+            .map_err(|_| Error::new("Error", "Cannot inspect steering notes"))?
+            .len();
+        if raw_args.contains("--json") {
+            let value = Value::object(vec![
+                ("model", Value::string(&model)),
+                ("profile", Value::string(&profile)),
+                ("host", Value::string(&self.host_str())),
+                ("effort", Value::string(&effort)),
+                (
+                    "contextBudget",
+                    context.map_or(Value::Null, |value| Value::Number(value as f64)),
+                ),
+                ("statusbar", Value::Boolean(self.statusbar)),
+                ("debug", Value::Boolean(self.debug.enabled())),
+                ("verbosity", Value::string(self.verbosity.label())),
+                ("permissionMode", Value::string(&self.permission_mode)),
+                ("openshell", Value::Boolean(openshell)),
+                (
+                    "queue",
+                    Value::object(vec![
+                        ("count", Value::Number(self.ask_queue.len() as f64)),
+                        ("paused", Value::Boolean(self.queue_paused)),
+                    ]),
+                ),
+                ("steering", Value::Number(steering as f64)),
+            ]);
+            return Ok(ShellAction::Continue(format!(
+                "{}\n",
+                self.redact_text(&value.json())?
+            )));
+        }
+        let context = context.map_or_else(|| "-".to_owned(), |value| value.to_string());
+        let out = format!(
+            "Settings (effective session values)\nModel: {model} | Profile: {profile} | Host: {}\nEffort: {effort} | Context budget: {context} characters\nStatus bar: {} | Debug: {} | Verbosity: {}\nPermission mode: {} | OpenShell: {} (readiness is separate)\nQueue: {}/16 ({}) | Steering: {steering} pending\nUse /settings set KEY VALUE for safe fields; /model --save, /fleet, /permissions, /identity and /vault are dedicated controls.\n",
+            self.host_str(),
+            if self.statusbar { "on" } else { "off" },
+            if self.debug.enabled() { "on" } else { "off" },
+            self.verbosity.label(),
+            self.permission_mode,
+            if openshell { "enabled" } else { "disabled" },
+            self.ask_queue.len(),
+            if self.queue_paused { "paused" } else { "ready" },
+        );
+        Ok(ShellAction::Continue(self.redact_text(&out)?))
+    }
+
     pub(super) fn command_update(&mut self, raw_args: &str) -> Result<ShellAction, Error> {
         if !raw_args.is_empty() && raw_args != "--check" {
             return Err(Error::type_error("Use /update [--check]."));
@@ -46,6 +129,18 @@ impl ShellSession {
             Some(&self.environment),
             api_key_env.as_deref(),
         )?;
+        if setting.field.starts_with("openshell.") {
+            self.approve_action(
+                crate::shell::permissions::policy::Action::new(
+                    crate::shell::permissions::policy::Kind::Tool,
+                    format!("settings:{}", setting.field),
+                ),
+                &format!(
+                    "Change OpenShell setting {} to {}.",
+                    setting.field, words[2]
+                ),
+            )?;
+        }
         match setting.field {
             "statusbar" => {
                 self.statusbar = setting.value == ConfigSettingValue::Boolean(true);

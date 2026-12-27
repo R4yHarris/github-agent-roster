@@ -102,7 +102,9 @@ impl RawTerminalGuard {
             return None;
         }
         let status = StdCommand::new("stty")
-            .args(["-icanon", "-echo", "-isig", "min", "1", "time", "0"])
+            .args([
+                "-icanon", "-echo", "-isig", "-icrnl", "min", "1", "time", "0",
+            ])
             .stdin(Stdio::inherit())
             .status()
             .ok()?;

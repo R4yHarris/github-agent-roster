@@ -24,6 +24,14 @@ pub(super) use screen::ScreenGuard;
 pub use busy::route_live_run_line;
 pub use editor::{EditorStep, LineEditor};
 
+pub(super) struct InteractiveLineOptions<'a> {
+    pub(super) secret_mode: bool,
+    pub(super) cols: usize,
+    pub(super) cwd: &'a Path,
+    pub(super) pastes_dir: Option<&'a Path>,
+    pub(super) draft: Option<&'a str>,
+}
+
 pub(super) fn terminal_columns() -> usize {
     terminal_dimensions().0
 }
@@ -84,7 +92,34 @@ pub(super) fn read_interactive_line(
     cwd: &Path,
     pastes_dir: Option<&Path>,
 ) -> Result<Option<String>, Error> {
+    read_interactive_line_with_options(
+        stdout,
+        prompt_str,
+        history,
+        InteractiveLineOptions {
+            secret_mode,
+            cols,
+            cwd,
+            pastes_dir,
+            draft: None,
+        },
+    )
+}
+
+pub(super) fn read_interactive_line_with_options(
+    stdout: &mut std::io::Stdout,
+    prompt_str: &str,
+    history: &ShellHistory,
+    options: InteractiveLineOptions<'_>,
+) -> Result<Option<String>, Error> {
     use std::io::{BufRead, IsTerminal};
+    let InteractiveLineOptions {
+        secret_mode,
+        cols,
+        cwd,
+        pastes_dir,
+        draft,
+    } = options;
     if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
         if let Some(guard) = RawTerminalGuard::enter() {
             let mut editor = if secret_mode {
@@ -99,6 +134,10 @@ pub(super) fn read_interactive_line(
             }
             let mut prev_cursor_row = 0_usize;
             let mut pending = Vec::new();
+            if let Some(text) = draft {
+                editor.set_queue_draft(text)?;
+                repaint_editor_line(stdout, prompt_str, &editor, &mut prev_cursor_row, cols)?;
+            }
             loop {
                 let chunk = guard.read_chunk()?;
                 if chunk.is_empty() {

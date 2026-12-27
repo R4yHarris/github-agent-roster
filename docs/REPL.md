@@ -225,7 +225,7 @@ Without a configured endpoint the stub does not implement or claim delivery.
 | `/directory [list\|add PATH [--read-only\|--write] [--scope session\|project\|machine]\|remove PATH\|ID]` | Grant bounded external read or read/write access. `/add-dir` is an alias. |
 | `/exec COMMAND [ARGS]` | Discoverable alias for `!COMMAND`; it uses the same permission gate. |
 | `/verbosity [quiet\|normal\|verbose]` | Inspect or change session narration. |
-| `/queue [TEXT\|list\|next N\|move FROM TO\|drop N\|clear\|pause\|resume\|run]` | Manage the 16-entry session queue. `/qs` is an alias. Positions start at 1. `next` promotes, `run` starts one even when paused. |
+| `/queue [TEXT\|list [--json]\|show N\|edit N TEXT\|duplicate N\|recall N\|next N\|move FROM TO\|drop N\|clear\|pause\|resume\|run]` | Manage the 16-entry session queue. `/qs` is an alias. Positions start at 1. `next` promotes, `run` starts one even when paused, and `recall` prefills the editor without executing. |
 | `/plan TEXT` | Preview a local Ask. The planner may write a private draft. Enter accepts a bounded slice; `/stop` keeps the draft without running it. Features and initiatives remain plans. |
 | `/model [ID\|clear] [--save]` | Show the session model and host, or change only this process. `--save` explicitly writes the private model setting; `clear` lets the next run route. |
 | `/effort [l\|m\|h\|x\|none\|status]` | Show or select session effort without writing config; docs still cap at high and their truncation retry drops reasoning. |
@@ -237,9 +237,10 @@ Without a configured endpoint the stub does not implement or claim delivery.
 | `/run` or `/run N` | Run a saved local Ask or read open issue `N` with `gh` and run it locally. Use `/run N --review-before-post` to keep results in the worktree for inspection. |
 | `/retry` | Rerun the saved Ask, or resubmit the most recent Ask text when no draft exists. This is not a resume operation. |
 | `/stop` | Request cancellation of the active seat and wait for cleanup, or cancel a pending plan handoff. |
-| `/steer TEXT` | Queue scoped guidance for the next coder turn. Does not interrupt an in-flight model response or change TASK or Allowed Files. `/steer list` inspects notes and `/steer clear` removes unsent notes. |
+| `/steer [TEXT\|list [--json]\|show N\|edit N TEXT\|drop N\|clear]` | Queue scoped guidance for the next coder turn. Does not interrupt an in-flight model response or change TASK or Allowed Files. `list`, `show` and `clear` work live; edit/drop require idle input. |
 | `/status [N] [--offline]` | With no number, show cached issue, branch, seat, state, model, host, effort, last finish reason, last test name, and review. Current and previously run issue snapshots use no model/GitHub request. An uncached explicit issue uses the existing status reader; `--offline` prohibits GitHub. |
-| `/history` | Show the last 20 stored safe commands, without vault or secret lines. |
+| `/agents [status\|tree] [--json]` | Read the native sequential topology, active seat, queue/steering counts and observed child issue waves. `/processes` is an alias; no OS PID list or separate agent runtime is started. |
+| `/history [search QUERY]` | Show the last 20 stored safe commands, or the newest 20 safe matches for a bounded query. |
 | `/resume` or `/resume N` | List local issue runs or attach to an existing `.worktrees/issue-N` for inspection. Does not start a seat or restore files. |
 | `/worktrees` | List registered issue worktree path, branch, last known seat and Git dirty/clean state. Duplicate issue branch registration is refused; missing seat evidence stays `-`. Creation initializes contracts recursively before tests. |
 | `/batch` | Refuse with `One seat at a time. Worktrees are isolated.`; no parallel seat or second board is started. |
@@ -269,7 +270,8 @@ Without a configured endpoint the stub does not implement or claim delivery.
 | `/doctor copilot [FLAGS]` | Run offline Copilot worker readiness diagnostics (`--opt-in`, `--runtime PATH`, `--model ID`). |
 | `/doctor openshell [FLAGS]` | Run offline NVIDIA OpenShell sandbox, policy, and inference provider readiness diagnostics (`--opt-in`, `--runtime PATH`, `--gateway URL`, `--policy PATH`, `--provider ID`). |
 | `/config` or `/config path` | Show validated private config with secret material and PEM paths redacted, or only its resolved path. An absent private file is explicitly identified before showing installed defaults. |
-| `/config set KEY VALUE` | Save only effort or positive context budget (character budget, not model token capacity). Supported context aliases include `context.budget` and `seat.context_chars`. Debug/statusbar changes are process-only. Endpoint keys, model selection, PEM paths, secrets and policy are refused; use dedicated model/fleet commands for their deliberate actions. |
+| `/config set KEY VALUE` | Save effort, positive context budget (character budget, not model token capacity), or explicit OpenShell fields. Sensitive OpenShell changes ask for approval. Debug/statusbar changes are process-only. Endpoint keys, model selection, PEM paths, secrets and policy are refused; use dedicated model/fleet commands for their deliberate actions. |
+| `/settings [status\|path\|set KEY VALUE] [--json]` | Show grouped effective session settings or machine-readable safe values. `path` and `set` share the existing config authority; sensitive OpenShell changes ask for approval. |
 | `/vault` or `/vault list` | List vault entry names, never values. |
 | `/vault get NAME` | Check whether an entry exists without revealing its value; use piped `roster vault get NAME` to retrieve it. |
 | `/vault set NAME` | Read the next line without terminal echo or history, then store it in the file vault. |
@@ -333,6 +335,14 @@ credential-like values, passwords, and known secret environment values are
 excluded from both saved and editor history. Consumer repositories must
 ignore `.roster/history` (and its atomic temporary files) before saving history.
 History is a protected harness artifact, not a coder-readable source file.
+`/history search QUERY` is case-insensitive, bounded to 120 bytes and returns
+the newest 20 safe matches without repeating the current search command.
+
+Ctrl+J inserts a newline; Shift/Alt/Ctrl+Enter are accepted when the terminal
+emits modifier sequences, and Esc then Enter is another newline fallback.
+Shift+Left recalls queued Ask #1 only when the editor is empty. It prefills
+the editor, removes the matching queue entry only in an attached terminal, and
+does not execute until Enter. Non-TTY recall leaves the queue unchanged.
 
 Tab completes slash commands from the shared registry; a second Tab lists
 matches. Ctrl+C aborts the active seat/model request/test process and returns
