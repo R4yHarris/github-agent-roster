@@ -342,10 +342,13 @@ pub fn commands() -> &'static [CommandPage] {
         CommandPage {
             name: "ask",
             group: "Ask",
-            usage: "/ask TEXT",
-            description: "Run a local Ask through planner, coder and reviewer without creating a GitHub issue.",
+            usage: "/ask [TEXT|--last [--json]|--reuse]",
+            description: "Run a local Ask without creating a GitHub issue, inspect the last submitted Ask, or append an exact copy to the queue without running it.",
             example: "/ask Add a Status section to README.md.",
-            flags: &[],
+            flags: &[
+                "--last [--json]: read-only inspection of the last Ask; secrets are redacted",
+                "--reuse: append the last Ask to the queue without executing it",
+            ],
             aliases: &[],
         },
         CommandPage {

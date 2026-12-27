@@ -30,7 +30,7 @@ with Roster authority, safety or the one-runtime/one-board product.
 | Area | Best external patterns | Roster decision and status |
 | --- | --- | --- |
 | Steering versus queue | Hermes separates interrupt/queue/steer; Codex uses Enter to steer and Tab to queue; OpenCode uses Ctrl+X, Enter; Gemini uses Tab; Copilot uses Ctrl+Q. [Hermes](https://hermesagent.com/docs/user-guide/cli), [Codex](https://learn.chatgpt.com/docs/developer-commands?surface=cli), [OpenCode](https://opencode.ai/docs/cli/tui/), [Gemini](https://geminicli.com/docs/reference/keyboard-shortcuts/), [Copilot](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference) | **Adopted:** explicit `/steer` and `/queue` remain distinct. Plain text while busy steers; `/queue TEXT` is a separate Ask. Roster keeps Enter for submission and Tab for completion. **Added:** edit, show, drop and JSON inspection; queue recall is explicit and nonexecuting. |
-| Ask and side questions | Claude AskUserQuestion offers choices plus Other and waits; Copilot `/ask`/`/btw` is separate from conversation history; OpenCode has `/btw`. [Claude](https://code.claude.com/docs/en/tools-reference#askuserquestion-tool-behavior), [Copilot](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference), [OpenCode](https://opencode.ai/docs/cli/tui/) | **Working:** `/question`, `/plan`, `/clarify`, `/btw`; pending clarification is durable and explicit. **Rejected:** timeout auto-advance or silently answering a pending question. |
+| Ask and side questions | Claude AskUserQuestion offers choices plus Other and waits; Copilot `/ask`/`/btw` is separate from conversation history; OpenCode has `/btw`. [Claude](https://code.claude.com/docs/en/tools-reference#askuserquestion-tool-behavior), [Copilot](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference), [OpenCode](https://opencode.ai/docs/cli/tui/) | **Working:** `/question`, `/plan`, `/clarify`, `/btw`; pending clarification is durable and explicit. **Added:** explicit last-Ask inspection and nonexecuting queue reuse. **Rejected:** timeout auto-advance or silently answering a pending question. |
 | Queue editing and recall | Cursor exposes safe-boundary steering and explicit review; the tracked gallery also demonstrated recall and in-place queue edits. [Cursor](https://cursor.com/docs/cli/using) | **Added:** `/queue show/edit/duplicate/recall`; Shift+Left recalls #1 only when the editor is empty. **Rejected:** priority queues, parallel queue draining, a second scheduler or a durable task board. |
 | Agents and child visibility | Hermes Ctrl+T/F6 opens a worker monitor; Copilot `/tasks` shows a nested tree; Codex `/subagents` switches threads and supports a concurrency cap. [Hermes](https://hermesagent.com/docs/user-guide/cli), [Copilot](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference), [Codex](https://learn.chatgpt.com/docs/agent-configuration/subagents) | **Added:** `/agents [status|tree] [--json]` and `/processes` show observed sequential seats and child issue waves. **Rejected:** shell-driven spawn/broadcast/kill-all, independent board-owning chats, or claiming OS PIDs. |
 | Process cancellation | Codex `/ps` shows commands and recent output; `/stop` stops session background terminals. Gemini `/shells` has a targeted kill shortcut. [Codex](https://learn.chatgpt.com/docs/developer-commands?surface=cli), [Gemini](https://geminicli.com/docs/reference/keyboard-shortcuts/) | **Working:** `/stop` cancels the active Roster run only; cleanup is awaited. **Rejected:** ambiguous global kill, detached work, or claiming descendant containment from a leader PID. |
@@ -47,6 +47,30 @@ with Roster authority, safety or the one-runtime/one-board product.
 | Open-source and framework references | OpenHands exposes grouped tool calls, process/workspace views and compact context; Cline documents JSON events and model controls; Microsoft exposes workflow visualization/checkpoints. [OpenHands](https://enyst.github.io/openhands-features/index.html), [OpenHands CLI](https://github.com/OpenHands/OpenHands-CLI/blob/main/README.md), [Cline](https://docs.cline.bot/cli/cli-reference), [Microsoft](https://learn.microsoft.com/en-us/agent-framework/workflows/) | **Adopted patterns:** grouped evidence, read-only process views, explicit model controls and machine-readable snapshots. **Rejected:** Cline blanket auto-approval defaults, a second board, or a general chatbot crew. |
 
 ## Exact Roster UX
+
+### Last Ask
+
+```text
+/ask TEXT
+/ask --last [--json]
+/ask --reuse
+```
+
+- `/ask --last` prints the complete last submitted Ask in this shell session;
+  it does not start an Ask or change the queue. It includes bare and explicit
+  Asks, plans and clarification resumes, even when they end early. A separate
+  `/question`, `/btw`, explicit workspace command, or merely adding an Ask to
+  the queue does not replace it. These controls are available while idle;
+  `/status` remains available during a seat.
+- `--json` emits `{"text":"..."}`, or `{"text":null}` if no Ask has been
+  submitted. Inspection is read-only and redacts known secrets; it does not
+  change the stored Ask.
+- `/ask --reuse` appends an exact copy to the existing Ask queue without
+  executing it or changing the last Ask, a pending plan/clarification, or queue
+  pause. It does not answer clarification. The queue's 16-entry/4096-byte limit
+  applies; secret-bearing or overlong Asks fail without truncation or queue
+  mutation. `/retry` remains the separate saved-draft retry.
+- Product trace: FEATURE_SPEC 5.7 (human interface) and 5.3 (bounded Asks).
 
 ### Steering and queued Asks
 

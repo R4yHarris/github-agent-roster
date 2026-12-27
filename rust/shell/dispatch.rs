@@ -28,6 +28,16 @@ pub(super) struct ParsedLine<'a> {
     intent: Intent<'a>,
 }
 
+fn submitted_ask(text: &str) -> Option<&str> {
+    if text.starts_with('/') {
+        Command::parse(text).and_then(|command| command.ask_text())
+    } else if text.starts_with('!') {
+        None
+    } else {
+        Some(text)
+    }
+}
+
 impl ParsedLine<'_> {
     pub(super) fn starts_work(&self, session: &ShellSession) -> bool {
         match &self.intent {
@@ -180,10 +190,20 @@ impl ShellSession {
         }
         match intent {
             Intent::Secret => self.store_secret(text).await,
-            Intent::Copy(request) => self
-                .request_permission(PendingPermission::Copy(request))
-                .map(ShellAction::Continue),
+            Intent::Copy(request) => {
+                if let Some(ask) = submitted_ask(text) {
+                    self.last_ask_text = Some(ask.to_owned());
+                }
+                self.request_permission(PendingPermission::Copy(request))
+                    .map(ShellAction::Continue)
+            }
             Intent::Workspace(request) => {
+                if let Some(ask) = submitted_ask(text)
+                    && (!request.read_only()
+                        || Command::parse(text).is_some_and(|command| command.ask_text().is_some()))
+                {
+                    self.last_ask_text = Some(ask.to_owned());
+                }
                 if request.read_only() && !request.outside_read(&self.cwd)? {
                     let decision = self.evaluate_actions(&request.permission_actions())?;
                     if decision.effect == crate::shell::permissions::policy::Effect::Deny {
