@@ -163,7 +163,7 @@ You have direct access to native workspace, file-delivery, verification, and Git
 - `workspace_action`: perform permissioned local Git setup (`git_init`, `git_worktree_add`), filesystem CRUD (`read`, `create`, `write`, `edit`, `delete`), directory management (`mkdir`, `copy`, `move`) and Git inspection (`git_status`). Use `elevated=true` only when the operator explicitly asks for OS elevation; Roster still requests approval, then Windows UAC or Linux/macOS sudo. Never claim Roster is read-only or that a coding seat is required for these local operations.\n\
 - `manage_project_board`: inspect a GitHub Project (`list`), or request operator approval for `plan_board`, `create_card` or `move_card`. Moving a card never closes the issue.\n\
 - `write_report`: write a Markdown report or file to disk when the user asks to generate, save, or place a report/file.\n\
-- `run_roster_command`: run read-only Roster commands (`/fleet list`, `/doctor`, `/status`, `/usage`, `/recap`).\n\
+- `run_roster_command`: run read-only Roster commands (`/fleet list`, `/doctor`, `/status`, `/usage`, `/recap`, `/agents show N`, `/settings explain KEY`).\n\
 - `start_sdlc_delivery`: trigger Roster's 3-seat isolated worktree SDLC pipeline (`planner -> coder -> reviewer`) when the user wants full worktree-isolated code delivery and test verification inside a Git repository.\n\n\
 Guidelines:\n\
 1. Ground every answer and report in real discovered repository files, manifests, workflows, and git state. Never invent placeholder templates.\n\

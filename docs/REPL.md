@@ -271,7 +271,7 @@ Without a configured endpoint the stub does not implement or claim delivery.
 | `/doctor openshell [FLAGS]` | Run offline NVIDIA OpenShell sandbox, policy, and inference provider readiness diagnostics (`--opt-in`, `--runtime PATH`, `--gateway URL`, `--policy PATH`, `--provider ID`). |
 | `/config` or `/config path` | Show validated private config with secret material and PEM paths redacted, or only its resolved path. An absent private file is explicitly identified before showing installed defaults. |
 | `/config set KEY VALUE` | Save effort, positive context budget (character budget, not model token capacity), or explicit OpenShell fields. Sensitive OpenShell changes ask for approval. Debug/statusbar changes are process-only. Endpoint keys, model selection, PEM paths, secrets and policy are refused; use dedicated model/fleet commands for their deliberate actions. |
-| `/settings [status\|path\|set KEY VALUE] [--json]` | Show grouped effective session settings or machine-readable safe values. `path` and `set` share the existing config authority; sensitive OpenShell changes ask for approval. |
+| `/settings [status\|path\|explain KEY\|set KEY VALUE] [--json]` | Show grouped effective session settings or machine-readable safe values. `explain` reports value, type, scope, setter and permission without mutation; `path` and `set` share existing config authority. Sensitive OpenShell changes ask for approval. |
 | `/vault` or `/vault list` | List vault entry names, never values. |
 | `/vault get NAME` | Check whether an entry exists without revealing its value; use piped `roster vault get NAME` to retrieve it. |
 | `/vault set NAME` | Read the next line without terminal echo or history, then store it in the file vault. |
@@ -303,6 +303,15 @@ terminal permission or secret prompt still owns input until resolved. The
 selected entry is removed when execution starts; failure or denial stops
 draining and does not requeue it. Resolve or use `/retry` deliberately;
 uncertain mutations are not automatically repeated.
+
+`/settings explain KEY [--json]` is a bounded read-only schema for safe keys
+and aliases such as `llm.model`, `seat.context_chars`, `openshell.enabled`,
+`queue.count` and `queue.paused`. It reports the effective value, type, scope,
+dedicated setter and permission requirement. Missing optional OpenShell values
+are `-` in text and `null` in JSON; PEM paths and credential-bearing URLs are
+masked. Unknown or protected keys are refused without echoing the input.
+Model tools may inspect known safe keys and propose an exact setter; they do
+not auto-write policy, workflows, vendor sources, secrets or publication.
 
 `!command`, `/copyrepo` and external output writes require an explicit decision.
 Exact safe shell commands and local workspace actions can be recorded for a

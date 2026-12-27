@@ -628,10 +628,13 @@ pub fn commands() -> &'static [CommandPage] {
         CommandPage {
             name: "settings",
             group: "Settings",
-            usage: "/settings [status|path|set KEY VALUE] [--json]",
-            description: "Show effective model, profile, effort, context, queue, permission and OpenShell settings. Set safe fields explicitly; sensitive OpenShell changes ask for approval.",
+            usage: "/settings [status|path|explain KEY|set KEY VALUE] [--json]",
+            description: "Show effective model, profile, effort, context, queue, permission and OpenShell settings. Explain a safe key's value, type, scope, setter and permission without changing it; sensitive OpenShell changes ask for approval.",
             example: "/settings status",
-            flags: &["--json: machine-readable effective session values"],
+            flags: &[
+                "explain KEY: safe grouped keys and aliases such as llm.model, seat.context_chars and openshell.enabled",
+                "--json: machine-readable status or explain output; protected keys are refused",
+            ],
             aliases: &[],
         },
         CommandPage {
@@ -682,14 +685,15 @@ pub fn format_help(target: &str) -> Option<String> {
     let command = commands()
         .iter()
         .find(|entry| entry.name == selected || entry.aliases.contains(&selected.as_str()));
-    let group = (!trimmed.starts_with('/'))
-        .then(|| {
-            COMMAND_GROUPS
-                .iter()
-                .copied()
-                .find(|name| name.eq_ignore_ascii_case(&selected))
-        })
-        .flatten();
+    let group = (!trimmed.starts_with('/')
+        && (command.is_none() || trimmed.chars().any(char::is_uppercase)))
+    .then(|| {
+        COMMAND_GROUPS
+            .iter()
+            .copied()
+            .find(|name| name.eq_ignore_ascii_case(&selected))
+    })
+    .flatten();
     if let Some(command) = command.filter(|_| group.is_none()) {
         let aliases = if command.aliases.is_empty() {
             "(none)".to_owned()

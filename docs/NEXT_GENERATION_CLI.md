@@ -198,22 +198,36 @@ with Roster authority, safety or the one-runtime/one-board product.
 ### Settings and model/hardware sources
 
 ```text
-/settings [status|path|set KEY VALUE] [--json]
+/settings [status|path|explain KEY|set KEY VALUE] [--json]
 ```
 
 - No arguments shows effective model/profile/host, effort, context budget,
   status bar, debug, verbosity, permission mode, OpenShell state, queue and
   steering. `--json` emits those safe values; `path` shows the private config
   path. It never prints keys or PEM contents.
+- `/settings explain KEY [--json]` inspects one safe key without changing
+  session state or private config. It shows `key`, `canonicalKey`, `value`,
+  `type`, `scope`, `setter`, `permission`, `permissionRequired` and `note`.
+  Text output also labels the canonical key, type and yes/no permission
+  requirement; help lists safe aliases and protected keys stay dedicated.
+  Grouped keys and configuration aliases are accepted, including
+  `seat.context_chars`, `llm.model` and `openshell.enabled`; `queue.count` and
+  `queue.paused` are inspectable separately. Missing optional OpenShell values
+  are `null` in JSON (`-` in text); `queue.count` has no direct setter.
+  Unknown or protected keys are refused without echoing the input. It does not
+  probe a model or hardware.
 - Safe setters are `effort`, `context.budget`/`seat.context_chars`,
   process-only `statusbar`/`debug`, and explicit OpenShell fields:
   `openshell.enabled`, `runtime_path`, `prover_path`, `gateway_url` and
   `sandbox_image`. OpenShell changes ask for a scoped Tool approval; a rule
-  may decide it, but no blanket bypass exists.
+  may decide it, but no blanket bypass exists. Explain reports that requirement
+  without requesting approval; optional OpenShell paths/URLs are safe values
+  only, and PEM paths are masked.
 - `/model --save`, `/fleet`, `/identity`, `/vault` and `/permissions` remain
-  dedicated controls. A model may inspect `/settings` or propose an exact
-  command; it cannot auto-write policy, workflows, vendor sources, secrets or
-  GitHub publication. OpenShell status is readiness, not OS containment.
+  dedicated controls. A model may inspect `/settings` or `/settings explain
+  KEY [--json]` for known safe keys, or propose an exact command; it cannot
+  auto-write policy, workflows, vendor sources, secrets or GitHub publication.
+  OpenShell status is readiness, not OS containment.
 
 ## Human-interface and authority rules
 
@@ -235,9 +249,14 @@ with Roster authority, safety or the one-runtime/one-board product.
 - `cargo fmt --all -- --check`
 - `cargo clippy --all-targets --locked --offline -- -D warnings`
 - `cargo test --all-targets --locked --offline -- --test-threads=4`
-- Real Windows ConPTY: queue recall, Ctrl+J multiline input, agents/settings
-  JSON, and sensitive OpenShell setting denial.
+- Real Windows ConPTY: queue recall, Ctrl+J multiline input, last-Ask
+  inspection/reuse, FIFO queue blockers and outcomes, registered child worktree
+  inspection, settings explain JSON/text, and sensitive OpenShell setting denial.
 
-The full native suite passed 934 tests on Windows with the bundled Rust LLD
-linker and `RUST_MIN_STACK=16777216`. This is not a live model/hardware,
-macOS/Linux terminal, or OS containment claim.
+The initial matrix baseline passed 934 native tests on Windows; steering passed
+937 and queue lifecycle passed 944 in full local runs. Child visibility passed
+13 focused native tests and settings passed 20 focused native tests; each
+published increment also requires the full GitHub `tests` check. The identity,
+vault and update baseline passed 38 focused native tests. Windows runs used the
+bundled Rust LLD linker and `RUST_MIN_STACK=16777216`. This is not a live
+model/hardware, macOS/Linux terminal, or OS containment claim.
