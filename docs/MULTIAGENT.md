@@ -122,6 +122,13 @@ Cycles, open dependencies, claims and review labels remain blocked/not ready;
 lookup errors fail closed. There is no persistent scheduler or task database.
 
 Each child has prefixed live output, its own log and shell status-rail row.
+`/agents show N [--json]` (also `/processes show N`) inspects an existing
+registered ordinary issue worktree without resuming it. It reports Git state,
+known artifact names, bounded log metadata and matching session observations;
+it does not read arbitrary files or fall back to another repository's logs.
+Missing, prunable, foreign or mismatched worktrees are refused. Local evidence
+does not prove worker liveness, verification or publication (FEATURE_SPEC
+sections 5.4, 5.7 and 5.8).
 An exclusive repository-common claim lock prevents another local invocation
 writing that issue, including ordinary single-issue runs. Locks are released
 on success/error/cancellation. Crash recovery requires a recorded positive

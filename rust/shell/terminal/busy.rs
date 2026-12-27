@@ -68,6 +68,12 @@ pub(in crate::shell) fn route_busy(
                 .to_owned(),
         );
     }
+    if trimmed.starts_with("/agents show ") || trimmed.starts_with("/processes show ") {
+        return Some(
+            "Child worktree inspection is available when idle; use /status while running.\n"
+                .to_owned(),
+        );
+    }
     let input = Text::from(trimmed);
     if redaction::evidence(&input, config) != input {
         return Some("[Not saved: input contains secret material]\n".to_owned());

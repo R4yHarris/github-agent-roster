@@ -103,6 +103,20 @@ pub(in crate::shell) fn model_read_only_command(command: &str) -> bool {
             && query.len() <= 120
             && !query.chars().any(char::is_control);
     }
+    if let Some(args) = command
+        .strip_prefix("/agents show ")
+        .or_else(|| command.strip_prefix("/processes show "))
+    {
+        if command.chars().any(char::is_control) {
+            return false;
+        }
+        let mut words = args.split_ascii_whitespace();
+        return words
+            .next()
+            .is_some_and(|number| crate::start::parse_issue_number(number).is_ok())
+            && matches!(words.next(), None | Some("--json"))
+            && words.next().is_none();
+    }
     let mut words = command.split_whitespace();
     match (words.next(), words.next(), words.next()) {
         (Some("/queue" | "/steer"), Some("show"), Some(number)) => {
