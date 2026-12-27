@@ -20,6 +20,13 @@ pub fn route_live_run_line(
     )
 }
 
+fn live_queue_outcome(display: &Value, config: &redaction::Config) -> String {
+    let line = ShellSession::format_queue_outcome(display.get("lastQueueOutcome"));
+    redaction::evidence(&Text::from(line.as_str()), config)
+        .to_utf8()
+        .unwrap_or_else(|_| "Last queue outcome: unavailable".to_owned())
+}
+
 pub(in crate::shell) fn route_busy(
     raw_line: &str,
     steering_inbox: &crate::seats::coder::SteeringInbox,
@@ -266,11 +273,36 @@ impl LiveRunInputGuard {
                                                 )
                                                 .unwrap_or_default();
                                                 Some(format!(
-                                                    "{} | {} | {counts}",
+                                                    "{} | {} | {} | {}\n",
                                                     clean_display(state.get("seat"), "-"),
-                                                    clean_display(state.get("state"), "running")
+                                                    clean_display(state.get("state"), "running"),
+                                                    counts.trim_end(),
+                                                    live_queue_outcome(&state, &config),
                                                 ))
                                             }
+                                        } else if matches!(
+                                            line,
+                                            "/queue" | "/queue list" | "/qs" | "/qs list"
+                                        ) {
+                                            route_busy(
+                                                line,
+                                                &steering_inbox,
+                                                &queue,
+                                                &config,
+                                                queued,
+                                            )
+                                            .map(
+                                                |counts| {
+                                                    let state = busy_display
+                                                        .lock()
+                                                        .unwrap_or_else(|e| e.into_inner());
+                                                    format!(
+                                                        "{} | {}\n",
+                                                        counts.trim_end(),
+                                                        live_queue_outcome(&state, &config)
+                                                    )
+                                                },
+                                            )
                                         } else {
                                             route_busy(
                                                 line,
@@ -348,5 +380,46 @@ impl Drop for LiveRunInputGuard {
         {
             eprintln!("Cannot restore terminal; run stty sane.");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_queue_outcome_is_bounded_and_redacted() -> Result<(), Error> {
+        let config = redaction::Config {
+            environment: Value::object(vec![("API_KEY", Value::string("private-example"))]),
+            ..Default::default()
+        };
+        let display = Value::object(vec![(
+            "lastQueueOutcome",
+            Value::object(vec![
+                ("outcome", Value::string("waiting")),
+                ("text", Value::string("private-example")),
+                ("detail", Value::string("permission")),
+            ]),
+        )]);
+        let out = live_queue_outcome(&display, &config);
+        assert!(out.contains("Last queue outcome: waiting (permission)"));
+        assert!(!out.contains("private-example"));
+        assert!(!out.contains('\n'));
+        assert_eq!(
+            live_queue_outcome(&Value::object(Vec::new()), &config),
+            "Last queue outcome: -"
+        );
+        let display = Value::object(vec![(
+            "lastQueueOutcome",
+            Value::object(vec![
+                ("outcome", Value::string("started")),
+                ("text", Value::string(&"x".repeat(200))),
+            ]),
+        )]);
+        assert_eq!(
+            live_queue_outcome(&display, &config),
+            format!("Last queue outcome: started: {}", "x".repeat(120))
+        );
+        Ok(())
     }
 }

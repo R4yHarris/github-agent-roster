@@ -82,6 +82,8 @@ impl ShellSession {
             .lock()
             .map_err(|_| Error::new("Error", "Cannot inspect steering notes"))?
             .len();
+        let queue_readiness = self.queue_readiness();
+        let queue_outcome = self.queue_outcome()?;
         let children = child_rows(&self.display);
         if json {
             let value = Value::object(vec![
@@ -105,6 +107,8 @@ impl ShellSession {
                     Value::object(vec![
                         ("count", Value::Number(self.ask_queue.len() as f64)),
                         ("paused", Value::Boolean(self.queue_paused)),
+                        ("readiness", Value::string(&queue_readiness)),
+                        ("lastOutcome", queue_outcome.clone().unwrap_or(Value::Null)),
                     ]),
                 ),
                 ("steering", Value::Number(steering as f64)),
@@ -119,9 +123,13 @@ impl ShellSession {
             "Agents (native sequential seats)\nTopology: planner -> coder -> reviewer\nActive: {} | {state}\nLast measured seat: {last_seat}\nModel: {model}\nWorktree: {worktree}\nQueue: {}/16 ({}) | Steering: {steering} pending\nChildren: {} observed\n",
             if active { seat.as_str() } else { "none" },
             self.ask_queue.len(),
-            if self.queue_paused { "paused" } else { "ready" },
+            queue_readiness,
             children.len(),
         );
+        out.push_str(&format!(
+            "{}\n",
+            Self::format_queue_outcome(queue_outcome.as_ref())
+        ));
         if tree {
             if children.is_empty() {
                 out.push_str("No child waves observed in this session.\n");

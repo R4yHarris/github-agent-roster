@@ -1,6 +1,6 @@
 use crate::json::Value;
 use crate::shell::banner::banner_for_branch;
-use crate::shell::dispatch::ParsedLine;
+use crate::shell::dispatch::{ParsedLine, is_queue_run};
 use crate::shell::permissions::settle_permission;
 use crate::shell::session::Verbosity;
 use crate::shell::terminal::{
@@ -15,12 +15,15 @@ use crate::{Error, domain};
 use std::io::Write;
 use std::path::Path;
 
-async fn submit_line(
+pub(super) async fn submit_line(
     session: &mut ShellSession,
     raw: &str,
     interactive: bool,
 ) -> Result<(ShellAction, bool), Error> {
     let text = session.input_text(raw);
+    if is_queue_run(&text) {
+        session.check_queue_run()?;
+    }
     let line = session.parse_line(&text)?;
     let work = line.starts_work(session);
     let action = if work {
@@ -36,6 +39,12 @@ async fn dispatch_work(
     line: ParsedLine<'_>,
     interactive: bool,
 ) -> Result<ShellAction, Error> {
+    let queue_run = line.is_queue_run()
+        || session
+            .queue_outcome()?
+            .as_ref()
+            .and_then(|outcome| outcome.get("outcome"))
+            .is_some_and(|outcome| domain::is_text(Some(outcome), "started"));
     session.cancellation = crate::cancel::CancellationSource::default();
     let source = session.cancellation.clone();
     domain::put(&mut session.display, "state", Value::string("running"))?;
@@ -66,12 +75,40 @@ async fn dispatch_work(
     session
         .ask_queue
         .append(&mut live_queue.lock().unwrap_or_else(|e| e.into_inner()));
-    if result.is_err() || source.token().reason()?.is_some() {
-        domain::put(&mut session.display, "state", Value::string("failed"))?;
+    let reason = source.token().reason()?;
+    if result.is_err() || reason.is_some() {
+        let state = if let Some(reason) = reason.filter(|_| queue_run) {
+            match reason {
+                crate::cancel::Reason::Cancelled => "cancelled",
+                crate::cancel::Reason::TaskTimeout(_) => "failed",
+            }
+        } else if queue_run
+            && result
+                .as_ref()
+                .is_err_and(|error| error.name == "PermissionDenied")
+        {
+            "blocked"
+        } else {
+            "failed"
+        };
+        domain::put(&mut session.display, "state", Value::string(state))?;
     } else if domain::is_text(session.display.get("state"), "running") {
         domain::put(&mut session.display, "state", Value::string("idle"))?;
     }
+    if let Some(reason) = reason.filter(|_| queue_run) {
+        let error = reason.error();
+        session.finish_queue_attempt(Err(&error))?;
+    }
     source.token().check()?;
+    result
+}
+
+async fn settle_repl_permission(session: &mut ShellSession) -> Result<bool, Error> {
+    let result = settle_permission(session).await;
+    match &result {
+        Ok(allowed) => session.finish_queue_permission(Ok(*allowed))?,
+        Err(error) => session.finish_queue_permission(Err(error))?,
+    }
     result
 }
 
@@ -374,24 +411,32 @@ pub async fn start_repl_with_prompt(
                 let _ = stderr.flush();
             }
         }
-        if !settle_permission(&mut session).await? {
+        if !settle_repl_permission(&mut session).await? {
             continue;
         }
         while completed_work && session.can_drain_queue() && !session.ask_queue.is_empty() {
-            let next_ask = session.ask_queue.remove(0);
+            let Some(next_ask) = session.take_next_queued_ask(false)? else {
+                break;
+            };
             let remaining = session.ask_queue.len();
-            let banner =
-                format!("\n[Queue] Running next queued Ask ({remaining} remaining): {next_ask}\n");
+            let banner = format!(
+                "\n[Queue] Running next queued Ask ({remaining} remaining): {}\n",
+                session.redact_text(&next_ask)?
+            );
             let _ = stdout.write_all(banner.as_bytes());
             let _ = stdout.flush();
             let q_res = submit_line(&mut session, &format!("/ask {next_ask}"), true).await;
+            match &q_res {
+                Ok(_) => session.finish_queue_attempt(Ok(()))?,
+                Err(error) => session.finish_queue_attempt(Err(error))?,
+            }
             match q_res {
                 Ok((ShellAction::Continue(out), _)) => {
                     if !out.is_empty() {
                         let _ = stdout.write_all(out.as_bytes());
                         let _ = stdout.flush();
                     }
-                    if !settle_permission(&mut session).await? {
+                    if !settle_repl_permission(&mut session).await? {
                         break;
                     }
                 }
@@ -401,7 +446,8 @@ pub async fn start_repl_with_prompt(
                 Ok(_) => {}
                 Err(err) => {
                     let mut stderr = std::io::stderr();
-                    let _ = stderr.write_all(format!("{}\n", err.message).as_bytes());
+                    let _ = stderr
+                        .write_all(format!("{}\n", session.redact_text(&err.message)?).as_bytes());
                     let _ = stderr.flush();
                     break;
                 }

@@ -158,7 +158,14 @@ async fn slash_syntax_aliases_and_clarifications_use_the_same_routing_as_executi
     }
     session.pending_clarification = Some("Select an action".to_owned());
     assert!(session.parse_line("show status")?.starts_work(&session));
-    assert_eq!(session.dispatch_line("/status").await?, direct);
+    let waiting = session.dispatch_line("/status").await?;
+    assert!(
+        matches!(waiting, ShellAction::Continue(ref out) if out.contains("Queue: 1/16 (waiting (clarification))"))
+    );
+    assert_eq!(
+        session.dispatch_line("/status\x0b--offline").await?,
+        waiting
+    );
     assert!(session.pending_clarification.is_some());
     session.pending_secret = Some("API_KEY".to_owned());
     let raw = "\x1b[200~/qs run\x1b[201~";
@@ -542,6 +549,13 @@ async fn agents_settings_and_history_views_are_safe_read_only_snapshots()
         ("state", Value::string("drafting")),
         ("model", Value::string("served-model")),
         (
+            "lastQueueOutcome",
+            Value::object(vec![
+                ("outcome", Value::string("completed")),
+                ("text", Value::string("private-example")),
+            ]),
+        ),
+        (
             "waves",
             Value::Array(vec![Value::object(vec![
                 ("issue", Value::Number(42.0)),
@@ -555,8 +569,9 @@ async fn agents_settings_and_history_views_are_safe_read_only_snapshots()
     session.last_measured_seat = Some(Value::object(vec![("seat", Value::string("planner"))]));
     let agents = session.dispatch_line("/agents tree").await?;
     assert!(
-        matches!(agents, ShellAction::Continue(ref text) if text.contains("planner -> coder -> reviewer") && text.contains("#42 wave:2"))
+        matches!(agents, ShellAction::Continue(ref text) if text.contains("planner -> coder -> reviewer") && text.contains("#42 wave:2") && text.contains("Last queue outcome: completed") && !text.contains("private-example"))
     );
+    session.queue_paused = true;
     let json = session.dispatch_line("/processes --json").await?;
     let ShellAction::Continue(json) = json else {
         return Err("Agents JSON did not return text".into());
@@ -565,6 +580,15 @@ async fn agents_settings_and_history_views_are_safe_read_only_snapshots()
     assert_eq!(parsed.get("active"), Some(&Value::Boolean(true)));
     assert_eq!(parsed.get("seat"), Some(&Value::string("coder")));
     assert_eq!(parsed.get("lastSeat"), Some(&Value::string("planner")));
+    let queue = parsed.get("queue").ok_or("missing queue snapshot")?;
+    assert_eq!(queue.get("readiness"), Some(&Value::string("paused")));
+    assert_eq!(
+        queue
+            .get("lastOutcome")
+            .and_then(|outcome| outcome.get("outcome")),
+        Some(&Value::string("completed"))
+    );
+    assert!(!json.contains("private-example"));
     assert_eq!(
         parsed
             .get("children")

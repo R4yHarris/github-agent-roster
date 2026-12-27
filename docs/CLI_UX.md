@@ -27,6 +27,9 @@ While idle, use `/queue pause`, `/queue list`, `/queue move 2 1` and
 and `/queue recall N` manage entries without starting them; Shift+Left recalls
 the first entry only when the editor is empty. `/agents tree` shows observed
 native seats and child waves; `/settings` shows effective safe settings.
+`/queue list [--json]`, `/status` and `/agents` report queue readiness and the
+last attempt without starting work. `/queue run` preserves the FIFO head when
+blocked; failures are not silently requeued. Resolve or retry deliberately.
 `/ask --last [--json]` inspects the last submitted Ask without running it;
 `/ask --reuse` queues an exact copy without executing it. Both are idle
 controls and never replace a pending plan or clarification.
