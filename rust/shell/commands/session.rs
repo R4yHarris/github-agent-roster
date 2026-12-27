@@ -72,8 +72,32 @@ impl ShellSession {
     }
 
     pub(super) fn command_history(&mut self, raw_args: &str) -> Result<ShellAction, Error> {
+        if let Some(query) = raw_args.strip_prefix("search ").map(str::trim) {
+            if query.is_empty() || query.len() > 120 || query.chars().any(char::is_control) {
+                return Err(Error::type_error(
+                    "Use /history search QUERY with 1-120 bytes and no control characters.",
+                ));
+            }
+            let matches = self
+                .history
+                .search(&self.environment, query, 21)
+                .into_iter()
+                .filter(|line| !line.eq_ignore_ascii_case(&format!("/history search {query}")))
+                .take(20)
+                .collect::<Vec<_>>();
+            if matches.is_empty() {
+                return Ok(ShellAction::Continue(
+                    "No safe history matches.\n".to_owned(),
+                ));
+            }
+            let mut out = String::from("History matches (newest first):\n");
+            for (index, line) in matches.iter().enumerate() {
+                out.push_str(&format!("{}. {line}\n", index + 1));
+            }
+            return Ok(ShellAction::Continue(out));
+        }
         if !raw_args.is_empty() {
-            return Err(Error::type_error("Use /history."));
+            return Err(Error::type_error("Use /history or /history search QUERY."));
         }
         let tail = self.history.recent(&self.environment, 20);
         if tail.is_empty() {

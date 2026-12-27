@@ -18,6 +18,7 @@ pub enum ShellAction {
     ClearScreen,
     Redraw,
     PromptSecret(String),
+    RecallQueue { position: usize, text: String },
     Exit,
 }
 

@@ -4,8 +4,8 @@ use crate::shell::dispatch::ParsedLine;
 use crate::shell::permissions::settle_permission;
 use crate::shell::session::Verbosity;
 use crate::shell::terminal::{
-    LiveRunInputGuard, PermissionChoice, ScreenGuard, permission_menu, read_interactive_line,
-    terminal_columns,
+    InteractiveLineOptions, LiveRunInputGuard, PermissionChoice, ScreenGuard, permission_menu,
+    read_interactive_line, read_interactive_line_with_options, terminal_columns,
 };
 use crate::shell::{
     ShellAction, ShellSession, clean_display, format_banner, format_operator_badges, local_copy,
@@ -191,6 +191,7 @@ pub async fn start_repl_with_prompt(
         );
     }
     let mut initial = initial.map(|text| format!("/ask {text}"));
+    let mut prefill = None;
     let mut current_prompt = String::from("roster> ");
     loop {
         let cols = terminal_columns();
@@ -235,14 +236,17 @@ pub async fn start_repl_with_prompt(
         let Some(trimmed_line) = (if initial.is_some() {
             initial.take()
         } else {
-            read_interactive_line(
+            read_interactive_line_with_options(
                 &mut stdout,
                 &current_prompt,
                 &session.history,
-                session.pending_secret.is_some(),
-                cols,
-                &session.cwd,
-                Some(&pastes_dir),
+                InteractiveLineOptions {
+                    secret_mode: session.pending_secret.is_some(),
+                    cols,
+                    cwd: &session.cwd,
+                    pastes_dir: Some(&pastes_dir),
+                    draft: prefill.take().as_deref(),
+                },
             )?
         }) else {
             break;
@@ -303,6 +307,29 @@ pub async fn start_repl_with_prompt(
                             .write_all(format!("\x1b[{}A\r\x1b[J", session.bar_lines).as_bytes());
                     }
                     session.tray_visible = false;
+                }
+            }
+            Ok((ShellAction::RecallQueue { position, text }, _)) => {
+                if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+                    if let Some(index) = position
+                        .checked_sub(1)
+                        .filter(|index| session.ask_queue.get(*index) == Some(&text))
+                    {
+                        session.ask_queue.remove(index);
+                        prefill = Some(text);
+                        session.tray_visible = false;
+                        stdout
+                            .write_all(format!("Recalled queued Ask #{position} into the editor; Enter submits.\n").as_bytes())
+                            .and_then(|()| stdout.flush())
+                            .map_err(|e| Error::new("Error", e.to_string()))?;
+                    } else {
+                        eprintln!("Queued Ask changed; use /queue list before recalling.");
+                    }
+                } else {
+                    stdout
+                        .write_all(format!("Queued Ask {position}:\n{text}\nRecall requires an interactive terminal; use /queue show {position}.\n").as_bytes())
+                        .and_then(|()| stdout.flush())
+                        .map_err(|e| Error::new("Error", e.to_string()))?;
                 }
             }
             Ok((ShellAction::PromptSecret(prompt_str), _)) => {

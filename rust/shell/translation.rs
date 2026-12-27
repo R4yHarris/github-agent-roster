@@ -44,6 +44,26 @@ static COMMANDS: LazyLock<Result<Rules, regex_lite::Error>> = LazyLock::new(|| {
             "/status",
         ),
         (
+            r"(?i)^(?:please\s+|can\s+you\s+)*(?:show|list|view)\s+(?:me\s+)?(?:the\s+|my\s+|active\s+|current\s+)*(?:agents?|processes|workers?)[?.!]*$",
+            "/agents",
+        ),
+        (
+            r"(?i)^(?:please\s+|can\s+you\s+)*(?:show|list|view)\s+(?:me\s+)?(?:the\s+|my\s+|active\s+|current\s+)*agent\s+tree[?.!]*$",
+            "/agents tree",
+        ),
+        (
+            r"(?i)^(?:please\s+|can\s+you\s+)*(?:show|list|view)\s+(?:me\s+)?(?:the\s+|my\s+|current\s+)*(?:settings|configuration)[?.!]*$",
+            "/settings",
+        ),
+        (
+            r"(?i)^(?:please\s+|can\s+you\s+)*(?:show|list|view)\s+(?:me\s+)?(?:the\s+|my\s+|current\s+)*(?:ask\s+)?queue[?.!]*$",
+            "/queue list",
+        ),
+        (
+            r"(?i)^(?:please\s+|can\s+you\s+)*(?:show|list|view)\s+(?:me\s+)?(?:the\s+|my\s+|pending\s+)*(?:steering\s+)?notes?[?.!]*$",
+            "/steer list",
+        ),
+        (
             r"(?i)^(?:please\s+|can\s+you\s+)*(?:show|check|what\s+is)\s+(?:me\s+)?(?:the\s+|my\s+|current\s+)*(?:token\s+usage|context\s+usage|usage)[?.!]*$",
             "/usage",
         ),
@@ -119,6 +139,10 @@ static WITH_ARGUMENT: LazyLock<Result<Rules, regex_lite::Error>> = LazyLock::new
         (
             r"(?i)^(?:please\s+)?(?:switch\s+to|use|select)\s+(?:fleet\s+|profile\s+|model\s+)?([a-z0-9][a-z0-9._-]{1,63})[?.!]*$",
             "/fleet use",
+        ),
+        (
+            r"(?i)^(?:please\s+|can\s+you\s+)*(?:search|find\s+in)\s+(?:my\s+|the\s+)?history(?:\s+for)?\s+(.+?)[?.!]*$",
+            "/history search",
         ),
     ])
 });

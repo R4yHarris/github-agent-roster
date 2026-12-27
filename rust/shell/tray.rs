@@ -359,7 +359,7 @@ pub fn queue_lines(asks: &[String], width: usize, color: bool) -> Vec<String> {
         return Vec::new();
     }
     let header = ansi_paint(
-        "/queue list  \u{00b7}  /queue drop N  \u{00b7}  /queue clear",
+        "/queue list  \u{00b7}  /queue edit N  \u{00b7}  Shift+Left recall",
         "label",
         color,
     );

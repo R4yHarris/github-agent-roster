@@ -3,7 +3,8 @@
 ## Start and steer
 
 After [installation](INSTALL.md), run `roster` in your project. `/` opens
-help, Tab completes commands, and Up/Down recall safe history. Start with
+help, Tab completes commands, and Up/Down navigate multiline drafts before
+recalling safe history at the boundary. Start with
 `/question --files README.md -- How do I run the tests?` for an answer
 without edits. Use `/plan TEXT` for a preview, or `/ask TEXT` for a local
 task. A configured endpoint is needed for model work. Offline evidence,
@@ -22,7 +23,11 @@ During a model run, `/status` and `/usage` inspect progress. Say
 `/queue Add a usage example` for a separate task. Plain text while busy is
 steering. `/stop` requests cancellation; wait for cleanup before retrying.
 While idle, use `/queue pause`, `/queue list`, `/queue move 2 1` and
-`/queue run` to control order. `/verbosity quiet` reduces narration;
+`/queue run` to control order. `/queue edit N TEXT`, `/queue duplicate N`
+and `/queue recall N` manage entries without starting them; Shift+Left recalls
+the first entry only when the editor is empty. `/agents tree` shows observed
+native seats and child waves; `/settings` shows effective safe settings.
+`/verbosity quiet` reduces narration;
 `normal` shows progress and `verbose` includes tools and streaming. For
 all controls see the [shell reference](REPL.md).
 
@@ -30,6 +35,8 @@ Permission UX is defined in [PERMISSIONS.md](PERMISSIONS.md): typed
 allow/ask/deny rules, directory grants, process-only modes, explicit scopes,
 keyboard aliases, no timeout and default deny. The tracked research list and
 adopted/rejected patterns are in [HARNESS_COMPARISON.md](HARNESS_COMPARISON.md).
+The broader next-generation feature matrix and exact UX are in
+[NEXT_GENERATION_CLI.md](NEXT_GENERATION_CLI.md).
 GitHub App identity setup, passkey verification and OS-backed vault migration
 are in [IDENTITY.md](IDENTITY.md).
 
