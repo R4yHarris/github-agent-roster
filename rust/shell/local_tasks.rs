@@ -968,14 +968,26 @@ impl Request {
 
     fn execute_inner(&self, token: &CancellationToken) -> Result<String, Error> {
         let mut output = Vec::new();
+        let mut setup_copy = None;
         for operation in &self.operations {
             token.check()?;
-            output.push(
-                operation
-                    .execute(token)?
-                    .trim_end_matches(['\r', '\n'])
-                    .to_owned(),
-            );
+            if let Operation::Copy(request) = operation {
+                setup_copy = request
+                    .setup_source()
+                    .map(|source| (source, request.target()));
+            }
+            let copy_source = match operation {
+                Operation::Worktree { root, .. } => setup_copy
+                    .filter(|(_, target)| *target == root.as_path())
+                    .map(|(source, _)| source),
+                _ => None,
+            };
+            let result = if let Some(source) = copy_source {
+                operation.execute_with_source(token, Some(source))?
+            } else {
+                operation.execute(token)?
+            };
+            output.push(result.trim_end_matches(['\r', '\n']).to_owned());
         }
         Ok(format!("{}\n", output.join("\n")))
     }
@@ -1126,20 +1138,20 @@ fn git_success(root: &Path, args: &[&str]) -> Result<bool, Error> {
 }
 
 fn registered_worktrees(root: &Path) -> Result<Vec<(String, Option<String>)>, Error> {
-    let output = successful_git(root, &["worktree", "list", "--porcelain"])?;
+    let output = successful_git(root, &["worktree", "list", "--porcelain", "-z"])?;
     let mut entries = Vec::new();
     let mut current = None;
-    for line in output.lines() {
-        if let Some(path) = line.strip_prefix("worktree ") {
+    for field in output.split('\0') {
+        if let Some(path) = field.strip_prefix("worktree ") {
             if let Some(entry) = current.take() {
                 entries.push(entry);
             }
             current = Some((path.to_owned(), None));
-        } else if let Some(branch) = line.strip_prefix("branch refs/heads/")
+        } else if let Some(branch) = field.strip_prefix("branch refs/heads/")
             && let Some((_, current_branch)) = current.as_mut()
         {
             *current_branch = Some(branch.to_owned());
-        } else if line == "detached"
+        } else if field == "detached"
             && let Some((_, branch)) = current.as_mut()
         {
             *branch = None;
@@ -1151,16 +1163,51 @@ fn registered_worktrees(root: &Path) -> Result<Vec<(String, Option<String>)>, Er
     Ok(entries)
 }
 
+fn normalized_git_path(value: &str) -> String {
+    let value = value.trim_matches('"').replace('\\', "/");
+    let value = value.trim_end_matches('/');
+    if cfg!(windows) {
+        value.to_ascii_lowercase()
+    } else {
+        value.to_owned()
+    }
+}
+
+fn wsl_git_path(path: &str) -> Option<(&str, String)> {
+    path.strip_prefix("//wsl.localhost/")
+        .or_else(|| path.strip_prefix("//wsl$/"))
+        .and_then(|path| path.split_once('/'))
+        .map(|(distro, rest)| (distro, format!("/{rest}")))
+}
+
 fn same_git_path(root: &Path, registered: &str, target: &Path) -> bool {
-    let normalize = |path: &str| {
-        let normalized = path.trim_matches('"').replace('\\', "/");
-        if cfg!(windows) {
-            normalized.to_ascii_lowercase()
-        } else {
-            normalized
+    let registered = normalized_git_path(registered);
+    let target = normalized_git_path(&git_argument(root, target));
+    if registered == target {
+        return true;
+    }
+    if cfg!(windows) {
+        if let (
+            Some((registered_distro, registered_suffix)),
+            Some((target_distro, target_suffix)),
+        ) = (wsl_git_path(&registered), wsl_git_path(&target))
+        {
+            return registered_distro == target_distro && registered_suffix == target_suffix;
         }
-    };
-    normalize(registered) == normalize(&git_argument(root, target))
+        if let Some((_, suffix)) = wsl_git_path(&registered)
+            && target.starts_with('/')
+            && !target.starts_with("//")
+        {
+            return suffix == target;
+        }
+        if let Some((_, suffix)) = wsl_git_path(&target)
+            && registered.starts_with('/')
+            && !registered.starts_with("//")
+        {
+            return suffix == registered;
+        }
+    }
+    false
 }
 
 fn registered_path(root: &Path, registered: &str) -> PathBuf {
@@ -1199,6 +1246,127 @@ fn managed_worktree_path(root: &Path, branch: &str, path: &Path) -> bool {
         && path
             .file_name()
             .is_some_and(|file| file.eq_ignore_ascii_case(name))
+}
+
+fn copied_registration_id(
+    root: &Path,
+    branch: &str,
+    registered: &str,
+    token: &CancellationToken,
+) -> Result<Option<String>, Error> {
+    let directory = root.join(".git").join("worktrees");
+    secure::check_components(&directory)?;
+    let entries = match fs::read_dir(&directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(secure::io_error(
+                "Read copied Git registrations",
+                &directory,
+                error,
+            ));
+        }
+    };
+    let mut matching = Vec::new();
+    let mut count = 0;
+    for entry in entries {
+        token.check()?;
+        count += 1;
+        if count > 256 {
+            return Err(Error::type_error(
+                "Copied Git worktree registrations exceed 256 entries; inspect before recovery.",
+            ));
+        }
+        let entry = entry
+            .map_err(|error| secure::io_error("Read copied Git registration", &directory, error))?;
+        let path = entry.path();
+        let metadata = fs::symlink_metadata(&path)
+            .map_err(|error| secure::io_error("Inspect copied Git registration", &path, error))?;
+        if !metadata.is_dir() || secure::linked(&metadata) {
+            continue;
+        }
+        let Some(id) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if !local_copy::valid_registration_id(&id) {
+            continue;
+        }
+        let head = path.join("HEAD");
+        let Some(head) = secure::read(&head, 16 * 1024)? else {
+            continue;
+        };
+        let head = String::from_utf8(head.bytes).map_err(|_| {
+            Error::type_error("Copied Git worktree registration HEAD must be UTF-8.")
+        })?;
+        if head.trim() != format!("ref: refs/heads/{branch}") {
+            continue;
+        }
+        let gitdir = path.join("gitdir");
+        let Some(gitdir) = secure::read(&gitdir, 16 * 1024)? else {
+            continue;
+        };
+        let gitdir = String::from_utf8(gitdir.bytes).map_err(|_| {
+            Error::type_error("Copied Git worktree registration gitdir must be UTF-8.")
+        })?;
+        let gitdir = gitdir.trim_end_matches(['\r', '\n']);
+        if gitdir.is_empty() || gitdir.chars().any(char::is_control) {
+            return Err(Error::type_error(
+                "Copied Git worktree registration has an invalid gitdir.",
+            ));
+        }
+        let gitdir = Path::new(gitdir);
+        if !gitdir
+            .file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case(".git"))
+        {
+            continue;
+        }
+        if let Some(worktree) = gitdir.parent()
+            && same_git_path(root, registered, worktree)
+        {
+            matching.push(id);
+        }
+    }
+    if matching.len() > 1 {
+        return Err(Error::type_error(
+            "Multiple copied Git registrations claim the requested branch; inspect them before recovery.",
+        ));
+    }
+    Ok(matching.pop())
+}
+
+fn quarantine_copied_registration(root: &Path, id: &str) -> Result<PathBuf, Error> {
+    if !local_copy::valid_registration_id(id) {
+        return Err(Error::type_error(
+            "Copied Git worktree registration has an invalid identifier.",
+        ));
+    }
+    let source = root.join(".git").join("worktrees").join(id);
+    let parent = root
+        .join(".git")
+        .join("roster-quarantine")
+        .join("worktrees");
+    secure::check_components(&parent)?;
+    crate::state::files::create_private_directories(&parent)?;
+    let target = parent.join(format!("{id}-{}", crate::state::files::nonce()?));
+    match fs::symlink_metadata(&target) {
+        Ok(_) => {
+            return Err(Error::type_error(
+                "Quarantine destination already exists; inspect it before retrying.",
+            ));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(secure::io_error(
+                "Inspect Git registration quarantine",
+                &target,
+                error,
+            ));
+        }
+    }
+    fs::rename(&source, &target)
+        .map_err(|error| secure::io_error("Quarantine copied Git registration", &source, error))?;
+    Ok(target)
 }
 
 fn available_worktree_path(path: &Path) -> Result<PathBuf, Error> {
@@ -1776,6 +1944,14 @@ impl Operation {
     }
 
     fn execute(&self, token: &CancellationToken) -> Result<String, Error> {
+        self.execute_with_source(token, None)
+    }
+
+    fn execute_with_source(
+        &self,
+        token: &CancellationToken,
+        copy_source: Option<&Path>,
+    ) -> Result<String, Error> {
         token.check()?;
         match self {
             Self::Copy(request) => request.execute(true, token),
@@ -1860,7 +2036,8 @@ impl Operation {
                         format!("Initialize Git first: {}", root.display()),
                     ));
                 }
-                let registered = registered_worktrees(root)?;
+                let mut registered = registered_worktrees(root)?;
+                let mut quarantine = None;
                 if let Some((_entry, registered_branch)) = registered
                     .iter()
                     .find(|(entry, _)| same_git_path(root, entry, path))
@@ -1895,15 +2072,67 @@ impl Operation {
                         || !existing.join(".git").exists()
                         || !git_success(&existing, &["rev-parse", "--is-inside-work-tree"])?
                     {
-                        return Err(Error::type_error(format!(
-                            "Branch {branch} is registered at {} but that worktree is missing, linked outside this repository or stale. Inspect it before retrying; nothing was overwritten.",
-                            entry
-                        )));
+                        let Some(source) = copy_source else {
+                            return Err(Error::type_error(format!(
+                                "Branch {branch} is registered at {} but that worktree is missing, linked outside this repository or stale. Inspect it before retrying, or rerun the original copy + Git setup Ask to verify provenance; nothing was overwritten.",
+                                entry
+                            )));
+                        };
+                        if within_root(root, &existing) {
+                            return Err(Error::type_error(format!(
+                                "Branch {branch} is registered inside this repository at {} but that worktree is stale. Inspect it before retrying; nothing was overwritten.",
+                                entry
+                            )));
+                        }
+                        if registered
+                            .iter()
+                            .filter(|(_, found)| found.as_deref() == Some(branch.as_str()))
+                            .count()
+                            > 1
+                        {
+                            return Err(Error::type_error(
+                                "Multiple Git registrations claim the requested branch; inspect them before recovery.",
+                            ));
+                        }
+                        let id = copied_registration_id(root, branch, entry, token)?
+                            .ok_or_else(|| Error::type_error(format!(
+                                "Branch {branch} registration cannot be matched to copied Git metadata; inspect it before recovery."
+                            )))?;
+                        match local_copy::copied_worktree_registration(source, root, &id, token)? {
+                            local_copy::RegistrationMatch::Exact => {
+                                quarantine = Some(quarantine_copied_registration(root, &id)?);
+                            }
+                            local_copy::RegistrationMatch::Locked => {
+                                return Err(Error::type_error(
+                                    "The copied Git worktree registration is locked; inspect it before recovery. Nothing was overwritten.",
+                                ));
+                            }
+                            local_copy::RegistrationMatch::Missing => {
+                                return Err(Error::type_error(
+                                    "The source Git worktree registration is missing; copied provenance cannot be verified. Inspect it before recovery; nothing was overwritten.",
+                                ));
+                            }
+                            local_copy::RegistrationMatch::Different => {
+                                return Err(Error::type_error(
+                                    "The stale Git worktree registration is not an unchanged copy of the source; inspect it before recovery. Nothing was overwritten.",
+                                ));
+                            }
+                        }
+                        registered = registered_worktrees(root)?;
+                        if registered
+                            .iter()
+                            .any(|(_, found)| found.as_deref() == Some(branch.as_str()))
+                        {
+                            return Err(Error::type_error(
+                                "The requested branch remains registered after quarantine; inspect it before retrying.",
+                            ));
+                        }
+                    } else {
+                        return Ok(format!(
+                            "Using existing worktree {} (branch {}). Requested destination was preserved.",
+                            entry, branch
+                        ));
                     }
-                    return Ok(format!(
-                        "Using existing worktree {} (branch {}). Requested destination was preserved.",
-                        entry, branch
-                    ));
                 }
                 let mut destination = path.clone();
                 let mut recovered = None;
@@ -1960,16 +2189,22 @@ impl Operation {
                 } else {
                     successful_git(root, &["worktree", "add", "-b", branch, &path_string])?;
                 }
+                let quarantine_note = quarantine.map_or_else(String::new, |path| {
+                    format!(
+                        "Quarantined copied stale Git worktree registration at {}. Source unchanged.\n",
+                        path.display()
+                    )
+                });
                 if let Some(preserved) = recovered {
                     return Ok(format!(
-                        "Created worktree {} (branch {}). Existing unregistered destination {} was preserved. No remote or publication was used.",
+                        "{quarantine_note}Created worktree {} (branch {}). Existing unregistered destination {} was preserved. No remote or publication was used.",
                         destination.display(),
                         branch,
                         preserved.display()
                     ));
                 }
                 Ok(format!(
-                    "Created worktree {} (branch {}). No remote or publication was used.",
+                    "{quarantine_note}Created worktree {} (branch {}). No remote or publication was used.",
                     destination.display(),
                     branch
                 ))
@@ -1987,6 +2222,58 @@ mod tests {
         let root = std::env::temp_dir().join(format!("roster-local-tasks-{}", files::nonce()?));
         files::create_private_directories(&root)?;
         Ok(root)
+    }
+
+    fn git_worktree_fixture(root: &Path) -> Result<(PathBuf, PathBuf, String), Error> {
+        let source = root.join("Barberlytics");
+        files::create_private_directories(&source)?;
+        fs::write(source.join("README.md"), "planning\n")
+            .map_err(|error| secure::io_error("Write fixture", &source, error))?;
+        successful_git(&source, &["init", "-b", "main"])?;
+        successful_git(&source, &["add", "README.md"])?;
+        successful_git(
+            &source,
+            &[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@local",
+                "commit",
+                "-m",
+                "baseline",
+            ],
+        )?;
+        let worktree = source.join(".worktrees").join("rust-backend-migration");
+        files::create_private_directories(
+            worktree
+                .parent()
+                .ok_or_else(|| Error::new("TestError", "fixture worktree needs a parent"))?,
+        )?;
+        successful_git(
+            &source,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "feat/rust-backend-migration",
+                &git_argument(&source, &worktree),
+            ],
+        )?;
+        fs::write(worktree.join("source.txt"), "source state")
+            .map_err(|error| secure::io_error("Write fixture", &worktree, error))?;
+        let registrations = source.join(".git").join("worktrees");
+        let mut entries = fs::read_dir(&registrations)
+            .map_err(|error| secure::io_error("Read fixture registrations", &registrations, error))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| secure::io_error("Read fixture entry", &registrations, error))?;
+        if entries.len() != 1 {
+            return Err(Error::new("TestError", "expected one fixture registration"));
+        }
+        let id = entries
+            .pop()
+            .and_then(|entry| entry.file_name().to_str().map(str::to_owned))
+            .ok_or_else(|| Error::new("TestError", "fixture registration must be Unicode"))?;
+        Ok((source, worktree, id))
     }
 
     #[test]
@@ -2219,6 +2506,216 @@ mod tests {
             ],
         )?;
         assert!(request.execute(&token).is_err());
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn setup_copy_skips_source_git_worktree_registrations_without_touching_live_worktrees()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = fixture()?;
+        let (source, source_worktree, id) = git_worktree_fixture(&root)?;
+        successful_git(
+            &source,
+            &["worktree", "lock", &git_argument(&source, &source_worktree)],
+        )?;
+        let parent = root.join("destination");
+        files::create_private_directories(&parent)?;
+        let target = parent.join("Barberlytics");
+        let text = format!(
+            "Copy the repository from \"{}\" to \"{}\" and then git init it and facilitate a worktree and branch for the next ask: Convert the backend to Rust.",
+            source.display(),
+            parent.display()
+        );
+        let request = Request::parse(&root, &text)?.ok_or("missing request")?;
+        let token = crate::cancel::CancellationSource::default().token();
+        let output = request.execute(&token)?;
+        assert!(output.contains("Created worktree"));
+        assert!(source_worktree.join("source.txt").is_file());
+        assert!(source.join(".git").join("worktrees").join(&id).is_dir());
+        assert!(
+            source
+                .join(".git")
+                .join("worktrees")
+                .join(&id)
+                .join("locked")
+                .is_file()
+        );
+        let copied = target
+            .join(".git")
+            .join("worktrees")
+            .join(&id)
+            .join("gitdir");
+        let gitdir = fs::read_to_string(&copied)?;
+        assert!(!gitdir.contains("source"));
+        assert!(gitdir.contains("destination"));
+        assert!(
+            !target
+                .join(".git")
+                .join("worktrees")
+                .join(&id)
+                .join("locked")
+                .exists()
+        );
+        assert!(
+            target
+                .join(".worktrees")
+                .join("rust-backend-migration")
+                .join(".git")
+                .is_file()
+        );
+        assert!(
+            !target
+                .join(".worktrees")
+                .join("rust-backend-migration")
+                .join("source.txt")
+                .exists()
+        );
+        assert!(request.execute(&token)?.contains("verified copy; resuming"));
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn setup_retry_quarantines_only_an_identical_copied_stale_registration()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = fixture()?;
+        let (source, source_worktree, id) = git_worktree_fixture(&root)?;
+        let parent = root.join("destination");
+        files::create_private_directories(&parent)?;
+        let target = parent.join("Barberlytics");
+        local_copy::Request::directory_paths(source.clone(), target.clone())?
+            .execute(false, &crate::cancel::CancellationSource::default().token())?;
+        let admin = target.join(".git").join("worktrees").join(&id);
+        assert!(admin.is_dir());
+        let original = fs::read(admin.join("gitdir"))?;
+        let explicit = worktree(&target, "rust-backend-migration", None, None)?;
+        let error = explicit
+            .execute(&crate::cancel::CancellationSource::default().token())
+            .err()
+            .ok_or("explicit stale registration recovered")?;
+        assert!(error.message.contains("Inspect it before retrying"));
+        assert!(admin.is_dir());
+        let text = format!(
+            "Copy the repository from \"{}\" to \"{}\" and then git init it and facilitate a worktree and branch for the next ask: Convert the backend to Rust.",
+            source.display(),
+            parent.display()
+        );
+        let request = Request::parse(&root, &text)?.ok_or("missing request")?;
+        let token = crate::cancel::CancellationSource::default().token();
+        let output = request.execute(&token)?;
+        assert!(output.contains("Quarantined copied stale Git worktree registration"));
+        assert!(output.contains("Existing unregistered destination"));
+        assert!(!admin.exists());
+        assert!(source_worktree.join("source.txt").is_file());
+        assert_eq!(
+            fs::read(
+                source
+                    .join(".git")
+                    .join("worktrees")
+                    .join(&id)
+                    .join("gitdir")
+            )?,
+            original
+        );
+        assert!(
+            target
+                .join(".worktrees")
+                .join("rust-backend-migration")
+                .join("source.txt")
+                .is_file()
+        );
+        assert!(
+            target
+                .join(".worktrees")
+                .join("rust-backend-migration-2")
+                .join(".git")
+                .is_file()
+        );
+        let quarantine = target
+            .join(".git")
+            .join("roster-quarantine")
+            .join("worktrees");
+        assert!(quarantine.is_dir());
+        assert_eq!(fs::read_dir(&quarantine)?.count(), 1);
+        assert!(request.execute(&token)?.contains("Using existing worktree"));
+        assert_eq!(fs::read_dir(&quarantine)?.count(), 1);
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn copied_registration_paths_match_wsl_gitdir_forms_without_collapsing_distros()
+    -> Result<(), Error> {
+        let root = Path::new(r"D:\Barberlytics");
+        let linux =
+            Path::new("/home/r4yharris/repos/Barberlytics/.worktrees/rust-backend-migration");
+        assert!(same_git_path(
+            root,
+            "//wsl.localhost/Ubuntu/home/r4yharris/repos/Barberlytics/.worktrees/rust-backend-migration",
+            linux,
+        ));
+        assert!(same_git_path(
+            root,
+            "//wsl.localhost/Ubuntu/home/r4yharris/repos/Barberlytics/.worktrees/rust-backend-migration",
+            Path::new(
+                "//wsl$/Ubuntu/home/r4yharris/repos/Barberlytics/.worktrees/rust-backend-migration"
+            ),
+        ));
+        assert!(!same_git_path(
+            root,
+            "//wsl.localhost/Debian/home/r4yharris/repos/Barberlytics/.worktrees/rust-backend-migration",
+            Path::new(
+                "//wsl.localhost/Ubuntu/home/r4yharris/repos/Barberlytics/.worktrees/rust-backend-migration"
+            ),
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn setup_recovery_refuses_locked_or_modified_copied_registrations()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = fixture()?;
+        let (source, _, id) = git_worktree_fixture(&root)?;
+        let parent = root.join("destination");
+        files::create_private_directories(&parent)?;
+        let target = parent.join("Barberlytics");
+        local_copy::Request::directory_paths(source.clone(), target.clone())?
+            .execute(false, &crate::cancel::CancellationSource::default().token())?;
+        let admin = target.join(".git").join("worktrees").join(&id);
+        fs::write(admin.join("target-only"), "preserve")?;
+        let text = format!(
+            "Copy the repository from \"{}\" to \"{}\" and then git init it and facilitate a worktree and branch for the next ask: Convert the backend to Rust.",
+            source.display(),
+            parent.display()
+        );
+        let request = Request::parse(&root, &text)?.ok_or("missing request")?;
+        let token = crate::cancel::CancellationSource::default().token();
+        let error = request
+            .execute(&token)
+            .err()
+            .ok_or("modified registration recovered")?;
+        assert!(error.message.contains("not an unchanged copy"));
+        assert!(admin.join("target-only").is_file());
+        assert!(!target.join(".git").join("roster-quarantine").exists());
+        fs::remove_file(admin.join("target-only"))?;
+        fs::write(admin.join("locked"), "operator lock")?;
+        let error = request
+            .execute(&token)
+            .err()
+            .ok_or("locked registration recovered")?;
+        assert!(error.message.contains("locked"));
+        assert!(admin.join("locked").is_file());
+        assert!(!target.join(".git").join("roster-quarantine").exists());
+        fs::remove_file(admin.join("locked"))?;
+        fs::write(admin.join("index.lock"), "active Git operation")?;
+        let error = request
+            .execute(&token)
+            .err()
+            .ok_or("transient Git lock recovered")?;
+        assert!(error.message.contains("locked"));
+        assert!(admin.join("index.lock").is_file());
         fs::remove_dir_all(root)?;
         Ok(())
     }
