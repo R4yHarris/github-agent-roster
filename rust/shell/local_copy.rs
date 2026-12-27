@@ -9,6 +9,8 @@ const USAGE: &str =
     r#"Use /copyrepo "SOURCE" "NEW DIRECTORY" (a trailing slash appends the repository name)."#;
 const MAX_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 const MAX_ENTRIES: usize = 500_000;
+const MAX_REGISTRATION_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_REGISTRATION_ENTRIES: usize = 256;
 
 static COPY_PREFIX: LazyLock<Result<regex_lite::Regex, regex_lite::Error>> = LazyLock::new(|| {
     regex_lite::Regex::new(
@@ -23,6 +25,27 @@ pub(super) struct Request {
     require_git: bool,
     resume_matching: bool,
     skip_managed: bool,
+}
+
+pub(super) enum RegistrationMatch {
+    Missing,
+    Different,
+    Locked,
+    Exact,
+}
+
+struct RegistrationEntry {
+    path: PathBuf,
+    size: Option<u64>,
+}
+
+pub(super) fn valid_registration_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && !matches!(id, "." | "..")
+        && !id
+            .chars()
+            .any(|ch| ch.is_control() || matches!(ch, '/' | '\\'))
 }
 
 fn local_path(cwd: &Path, raw: &str) -> Result<PathBuf, Error> {
@@ -181,6 +204,10 @@ impl Request {
         &self.target
     }
 
+    pub(super) fn setup_source(&self) -> Option<&Path> {
+        self.skip_managed.then_some(&self.source)
+    }
+
     pub(super) fn description(&self) -> String {
         let mut description = format!(
             "Copy local directory (including Git history and uncommitted files when present)\n  Read:   {}\n  Create: {}\n  No remote operations, overwrite or source removal.",
@@ -188,7 +215,7 @@ impl Request {
             self.target.display()
         );
         if self.skip_managed {
-            description.push_str("\n  Roster-managed .worktrees and .roster state stay at the source; an existing matching destination may be verified and resumed.");
+            description.push_str("\n  Roster-managed .worktrees and .roster state stay at the source; Git worktree registrations are not imported.\n  A matching destination may be resumed; identical copied stale registrations are quarantined locally, never removed from the source.");
         }
         description
     }
@@ -576,6 +603,150 @@ fn matching_git_tree(
     Ok(None)
 }
 
+fn registration_entries(
+    root: &Path,
+    id: &str,
+    token: &CancellationToken,
+) -> Result<Option<Vec<RegistrationEntry>>, Error> {
+    if !valid_registration_id(id) {
+        return Err(Error::type_error(
+            "Copied Git worktree registration has an invalid identifier.",
+        ));
+    }
+    let relative = Path::new(".git").join("worktrees").join(id);
+    let directory = root.join(&relative);
+    secure::check_components(&directory)?;
+    match fs::symlink_metadata(&directory) {
+        Ok(metadata) if metadata.is_dir() && !secure::linked(&metadata) => {}
+        Ok(_) => {
+            return Err(Error::type_error(
+                "Copied Git worktree registration is linked or not a directory.",
+            ));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(secure::io_error(
+                "Inspect Git registration",
+                &directory,
+                error,
+            ));
+        }
+    }
+    let mut entries = Vec::new();
+    let mut stack = vec![relative];
+    let mut total = 0_u64;
+    while let Some(relative) = stack.pop() {
+        token.check()?;
+        let directory = root.join(&relative);
+        for entry in fs::read_dir(&directory)
+            .map_err(|error| secure::io_error("Read Git registration", &directory, error))?
+        {
+            token.check()?;
+            let entry = entry.map_err(|error| {
+                secure::io_error("Read Git registration entry", &directory, error)
+            })?;
+            let relative = relative.join(entry.file_name());
+            let path = root.join(&relative);
+            let metadata = fs::symlink_metadata(&path).map_err(|error| {
+                secure::io_error("Inspect Git registration entry", &path, error)
+            })?;
+            if secure::linked(&metadata) || !(metadata.is_dir() || metadata.is_file()) {
+                return Err(Error::type_error(
+                    "Copied Git worktree registration contains a linked or unsupported entry.",
+                ));
+            }
+            if entries.len() >= MAX_REGISTRATION_ENTRIES || relative.components().count() > 16 {
+                return Err(Error::type_error(
+                    "Copied Git worktree registration exceeds safe entry or depth limits.",
+                ));
+            }
+            let size = if metadata.is_file() {
+                if paths::file_information(&path)?.links != 1 {
+                    return Err(Error::type_error(
+                        "Copied Git worktree registration contains a hard-linked file.",
+                    ));
+                }
+                total = total.saturating_add(metadata.len());
+                if total > MAX_REGISTRATION_BYTES {
+                    return Err(Error::type_error(
+                        "Copied Git worktree registration exceeds 64 MiB.",
+                    ));
+                }
+                Some(metadata.len())
+            } else {
+                stack.push(relative.clone());
+                None
+            };
+            entries.push(RegistrationEntry {
+                path: relative,
+                size,
+            });
+        }
+    }
+    entries.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(Some(entries))
+}
+
+pub(super) fn copied_worktree_registration(
+    source: &Path,
+    target: &Path,
+    id: &str,
+    token: &CancellationToken,
+) -> Result<RegistrationMatch, Error> {
+    if !valid_registration_id(id) {
+        return Err(Error::type_error(
+            "Copied Git worktree registration has an invalid identifier.",
+        ));
+    }
+    for root in [source, target] {
+        let locked = root.join(".git").join("worktrees").join(id).join("locked");
+        secure::check_components(&locked)?;
+        match fs::symlink_metadata(&locked) {
+            Ok(_) => return Ok(RegistrationMatch::Locked),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(secure::io_error(
+                    "Inspect Git registration lock",
+                    &locked,
+                    error,
+                ));
+            }
+        }
+    }
+    let (Some(source_entries), Some(target_entries)) = (
+        registration_entries(source, id, token)?,
+        registration_entries(target, id, token)?,
+    ) else {
+        return Ok(RegistrationMatch::Missing);
+    };
+    if source_entries.iter().chain(&target_entries).any(|entry| {
+        entry.size.is_some()
+            && entry
+                .path
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().ends_with(".lock"))
+    }) {
+        return Ok(RegistrationMatch::Locked);
+    }
+    if source_entries.len() != target_entries.len() {
+        return Ok(RegistrationMatch::Different);
+    }
+    let mut buffer = vec![0; 128 * 1024];
+    for (source_entry, target_entry) in source_entries.iter().zip(&target_entries) {
+        if source_entry.path != target_entry.path || source_entry.size != target_entry.size {
+            return Ok(RegistrationMatch::Different);
+        }
+        if let Some(size) = source_entry.size {
+            if file_digest(&source.join(&source_entry.path), size, &mut buffer, token)?
+                != file_digest(&target.join(&target_entry.path), size, &mut buffer, token)?
+            {
+                return Ok(RegistrationMatch::Different);
+            }
+        }
+    }
+    Ok(RegistrationMatch::Exact)
+}
+
 fn create_directory(path: &Path) -> Result<(), Error> {
     #[cfg(unix)]
     let builder = {
@@ -612,6 +783,7 @@ fn collect(
         if (skip_managed
             && rel.components().count() == 1
             && matches!(name.as_str(), ".roster" | ".worktrees"))
+            || (skip_managed && rel.parent() == Some(Path::new(".git")) && name == "worktrees")
             || (skip_git && rel == Path::new(".git"))
         {
             continue;

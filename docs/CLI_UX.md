@@ -108,12 +108,18 @@ Each new file is read back and its SHA-256 checked. This verifies file bytes,
 not identical OS permissions or timestamps. If interrupted after creation,
 inspect the reported partial directory and retry with a new target. A compound
 local copy + Git init/worktree setup can safely resume a matching existing
-destination; it verifies source and destination bytes, ignores Git metadata
-and Roster-managed `.worktrees`/`.roster` state, and never overwrites a
-difference. That setup preserves an occupied default worktree path and uses
-the next numbered path, such as `rust-backend-migration-2`; it reports the
-preserved and selected paths. The source is never deleted. A failed or denied
-action stops automatic queue processing.
+destination; it verifies source and destination bytes and Git history, ignores
+mutable Git administration and Roster-managed `.worktrees`/`.roster` state,
+and never overwrites a difference. That setup preserves an occupied default
+worktree path and uses the next numbered path, such as
+`rust-backend-migration-2`; it reports the preserved and selected paths.
+Fresh setup copies do not import source Git
+worktree registrations. A retry quarantines only a stale registration that is
+byte-identical to the source registration, under
+`<destination>/.git/roster-quarantine/worktrees/`; locked, changed or
+unproven registrations are refused. The source worktree is never pruned,
+removed or overwritten. A failed or denied action stops automatic queue
+processing.
 
 ## Research and feature choices
 

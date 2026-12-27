@@ -144,6 +144,11 @@ If a default worktree destination already exists but is unregistered, Roster
 preserves it and chooses the next numbered path, reporting both paths. A
 retry of the same copy + Git setup verifies a matching destination before
 resuming; a differing destination is never overwritten.
+Fresh setup copies omit source `.git/worktrees` registrations. On retry, a
+stale registration is quarantined only when it is byte-identical to the source
+registration and unlocked; it moves under the destination's
+`.git/roster-quarantine/worktrees/`. Changed, locked or unproven registrations
+are refused. The source worktree and its Git metadata are never modified.
 
 Mutations require a terminal approval. The menu defaults to **Deny**; use
 Up/Down and Enter, or press `1` Deny, `2` Allow once, `3` Allow for this
