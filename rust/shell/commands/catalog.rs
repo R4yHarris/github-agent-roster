@@ -43,10 +43,13 @@ pub fn commands() -> &'static [CommandPage] {
         CommandPage {
             name: "agents",
             group: "Session",
-            usage: "/agents [status|tree] [--json]",
-            description: "Read the native planner -> coder -> reviewer topology, active seat, queue readiness and outcome, steering, and observed child issue waves. /processes is an alias; no OS PID list or separate agent runtime is started.",
+            usage: "/agents [status|tree|show N] [--json]",
+            description: "Read the native planner -> coder -> reviewer topology, active seat, queue readiness and outcome, steering, and observed child issue waves. show N inspects a registered issue worktree without resuming it. /processes is an alias; no OS PID list or separate agent runtime is started.",
             example: "/agents tree",
-            flags: &["--json: machine-readable read-only snapshot"],
+            flags: &[
+                "--json: machine-readable read-only snapshot",
+                "show N: registered ordinary issue worktree only; no mutation or resume",
+            ],
             aliases: &["processes"],
         },
         CommandPage {

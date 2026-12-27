@@ -32,7 +32,7 @@ with Roster authority, safety or the one-runtime/one-board product.
 | Steering versus queue | Hermes separates interrupt/queue/steer; Codex uses Enter to steer and Tab to queue; OpenCode uses Ctrl+X, Enter; Gemini uses Tab; Copilot uses Ctrl+Q. [Hermes](https://hermesagent.com/docs/user-guide/cli), [Codex](https://learn.chatgpt.com/docs/developer-commands?surface=cli), [OpenCode](https://opencode.ai/docs/cli/tui/), [Gemini](https://geminicli.com/docs/reference/keyboard-shortcuts/), [Copilot](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference) | **Adopted:** explicit `/steer` and `/queue` remain distinct. Plain text while busy steers; `/queue TEXT` is a separate Ask. Roster keeps Enter for submission and Tab for completion. **Added:** edit, show, drop and JSON inspection; queue recall is explicit and nonexecuting. |
 | Ask and side questions | Claude AskUserQuestion offers choices plus Other and waits; Copilot `/ask`/`/btw` is separate from conversation history; OpenCode has `/btw`. [Claude](https://code.claude.com/docs/en/tools-reference#askuserquestion-tool-behavior), [Copilot](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference), [OpenCode](https://opencode.ai/docs/cli/tui/) | **Working:** `/question`, `/plan`, `/clarify`, `/btw`; pending clarification is durable and explicit. **Added:** explicit last-Ask inspection and nonexecuting queue reuse. **Rejected:** timeout auto-advance or silently answering a pending question. |
 | Queue editing and recall | Cursor exposes safe-boundary steering and explicit review; the tracked gallery also demonstrated recall and in-place queue edits. [Cursor](https://cursor.com/docs/cli/using) | **Added:** `/queue show/edit/duplicate/recall`; Shift+Left recalls #1 only when the editor is empty. **Rejected:** priority queues, parallel queue draining, a second scheduler or a durable task board. |
-| Agents and child visibility | Hermes Ctrl+T/F6 opens a worker monitor; Copilot `/tasks` shows a nested tree; Codex `/subagents` switches threads and supports a concurrency cap. [Hermes](https://hermesagent.com/docs/user-guide/cli), [Copilot](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference), [Codex](https://learn.chatgpt.com/docs/agent-configuration/subagents) | **Added:** `/agents [status|tree] [--json]` and `/processes` show observed sequential seats and child issue waves. **Rejected:** shell-driven spawn/broadcast/kill-all, independent board-owning chats, or claiming OS PIDs. |
+| Agents and child visibility | Hermes Ctrl+T/F6 opens a worker monitor; Copilot `/tasks` shows a nested tree; Codex `/subagents` switches threads and supports a concurrency cap. [Hermes](https://hermesagent.com/docs/user-guide/cli), [Copilot](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference), [Codex](https://learn.chatgpt.com/docs/agent-configuration/subagents) | **Added:** `/agents [status|tree] [--json]` and `/processes` show observed sequential seats and child issue waves; `/agents show N [--json]` inspects an existing registered child worktree. **Rejected:** shell-driven spawn/broadcast/kill-all, independent board-owning chats, or claiming OS PIDs. |
 | Process cancellation | Codex `/ps` shows commands and recent output; `/stop` stops session background terminals. Gemini `/shells` has a targeted kill shortcut. [Codex](https://learn.chatgpt.com/docs/developer-commands?surface=cli), [Gemini](https://geminicli.com/docs/reference/keyboard-shortcuts/) | **Working:** `/stop` cancels the active Roster run only; cleanup is awaited. **Rejected:** ambiguous global kill, detached work, or claiming descendant containment from a leader PID. |
 | Settings, model and hardware | Copilot distinguishes session/repository/global model scope; Gemini `/model set --persist` persists selection; Hermes documents local endpoints and model capability limits. [Copilot](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference), [Gemini](https://geminicli.com/docs/reference/commands/), [Hermes](https://hermesagent.com/docs/guides/local-ollama-setup) | **Added:** `/settings` grouped effective values and JSON; sensitive OpenShell changes ask for approval. **Working:** `/model --save`, `/fleet`, `/effort`, `/provider`, `/identity`, `/vault`. **Rejected:** model-authorized policy/workflow/vendor edits and silent model switches. |
 | Context and compaction | Hermes `/context all` separates estimates; Gemini `/compress` summarizes; Copilot `/compact FOCUS` accepts guidance. [Hermes](https://hermesagent.com/docs/user-guide/cli), [Gemini](https://geminicli.com/docs/reference/commands/), [Copilot](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference) | **Working:** `/context`, `/usage`, `/compact [--aggressive]`; missing endpoint counts stay `-`. **Rejected:** estimated tokens presented as measured or summaries replacing durable task records. |
@@ -161,7 +161,9 @@ with Roster authority, safety or the one-runtime/one-board product.
 
 ```text
 /agents [status|tree] [--json]
+/agents show N [--json]
 /processes
+/processes show N [--json]
 ```
 
 - `status` shows the native `planner -> coder -> reviewer` topology, observed
@@ -171,6 +173,24 @@ with Roster authority, safety or the one-runtime/one-board product.
 - JSON contains `topology`, `active`, `seat`, `state`, `model`, `worktree`,
   `lastSeat`, `queue:{count,paused,readiness,lastOutcome}`, `steering`, and
   `children`. Child rows expose only `issue`, `wave`, `seat`, `state` and `model`.
+- `show N` selects only a registered ordinary `agents/N` or `issue-N` linked
+  worktree (not `-aK` attempts). It reports registration, Git lock and dirty
+  state, known artifact names, review/check verdicts, and bounded local log
+  metadata. The log view exposes only names, seat, event, state and partial-line
+  framing; raw bodies and log details stay hidden. Matching session observations
+  are separate. Missing or prunable registrations, foreign Git ownership and
+  mismatched assignments fail explicitly; no guessed path or parent-repo log
+  fallback is used.
+- `show N --json` emits `issue`, `branch`, `worktree`, `registration`, `gitLocked`,
+  `dirty`, `title`, `wave`, `seat`, `state`, `event`, `review`, `checks`,
+  `artifacts`, `logs`, `observed` and `authority`. Missing fields are `null`;
+  text shows `-`. `gitLocked` is Git's registration lock, not a process claim.
+  The canonical `roster-N-coder.log` supplies state when present; otherwise a
+  sole matching log, observed state or artifact verdict can supply it. The
+  evidence is local only, never worker liveness or publication authority.
+- `show N` is an idle read-only control; `/status` remains available during a
+  seat. Model tool requests may inspect a valid registered issue, never spawn
+  or mutate it.
 - `/stop` cancels only the active Roster run and awaits cleanup. `/agents` does
   not spawn, broadcast, kill-all, publish, or start a second runtime. Existing
   opt-in issue child waves remain governed by [MULTIAGENT.md](MULTIAGENT.md).

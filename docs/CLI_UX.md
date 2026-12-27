@@ -26,7 +26,8 @@ While idle, use `/queue pause`, `/queue list`, `/queue move 2 1` and
 `/queue run` to control order. `/queue edit N TEXT`, `/queue duplicate N`
 and `/queue recall N` manage entries without starting them; Shift+Left recalls
 the first entry only when the editor is empty. `/agents tree` shows observed
-native seats and child waves; `/settings` shows effective safe settings.
+native seats and child waves; `/agents show N [--json]` inspects a registered
+issue worktree without resuming it. `/settings` shows effective safe settings.
 `/queue list [--json]`, `/status` and `/agents` report queue readiness and the
 last attempt without starting work. `/queue run` preserves the FIFO head when
 blocked; failures are not silently requeued. Resolve or retry deliberately.

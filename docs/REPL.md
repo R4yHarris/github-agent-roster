@@ -239,7 +239,7 @@ Without a configured endpoint the stub does not implement or claim delivery.
 | `/stop` | Request cancellation of the active seat and wait for cleanup, or cancel a pending plan handoff. |
 | `/steer [TEXT\|list [--json]\|show N\|edit N TEXT\|drop N\|clear]` | Queue scoped guidance for the next coder turn. Does not interrupt an in-flight model response or change TASK or Allowed Files. `list`, `show` and `clear` work live; edit/drop require idle input. |
 | `/status [N] [--offline]` | With no number, show cached issue, branch, seat, state, model, host, effort, last finish reason, last test name, review, queue readiness and last attempt. Current and previously run issue snapshots use no model/GitHub request. An uncached explicit issue uses the existing status reader; `--offline` prohibits GitHub. |
-| `/agents [status\|tree] [--json]` | Read the native sequential topology, active seat, queue/steering counts, queue readiness/outcome and observed child issue waves. `/processes` is an alias; no OS PID list or separate agent runtime is started. |
+| `/agents [status\|tree\|show N] [--json]` | Read the native sequential topology, active seat, queue/steering counts, queue readiness/outcome and observed child issue waves. `show N` inspects only a registered ordinary issue worktree; `/processes` is an alias. No OS PID list, spawn or resume is started. |
 | `/history [search QUERY]` | Show the last 20 stored safe commands, or the newest 20 safe matches for a bounded query. |
 | `/resume` or `/resume N` | List local issue runs or attach to an existing `.worktrees/issue-N` for inspection. Does not start a seat or restore files. |
 | `/worktrees` | List registered issue worktree path, branch, last known seat and Git dirty/clean state. Duplicate issue branch registration is refused; missing seat evidence stays `-`. Creation initializes contracts recursively before tests. |
@@ -321,6 +321,13 @@ are redacted without changing the stored Ask. `/ask --reuse` appends an exact
 copy to the 16-entry queue without running it, changing pause state or
 answering clarification. The queue's 4096-byte and secret checks apply.
 These controls are available while idle; use `/status` during a seat.
+
+`/agents show N [--json]` (also `/processes show N`) inspects an existing
+registered `agents/N` or `issue-N` linked worktree without resuming it. It
+reports Git registration/lock/dirty state, known artifact names, bounded log
+metadata and matching session observations; raw log details stay hidden.
+Missing, prunable, foreign or mismatched worktrees fail explicitly. This is
+idle-only local observation, not worker liveness, verification or publication.
 
 Before each configured coder write in a Git worktree, the harness snapshots
 task-allowed products (including explicitly granted failing-test repair scope)

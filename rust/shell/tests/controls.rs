@@ -388,6 +388,8 @@ async fn live_and_idle_controls_preserve_capacity_pause_and_secrets()
     assert!(send("/queue Last").is_some_and(|s| s.contains("#16")));
     assert!(send("/queue Lost").is_some_and(|s| s.contains("full")));
     assert!(send("/status").is_some_and(|s| s.contains("16/16")));
+    assert!(send("/agents show 42").is_some_and(|s| s.contains("when idle")));
+    assert!(send("/processes show 42").is_some_and(|s| s.contains("when idle")));
     assert!(send("/steering typo").is_some_and(|s| s.contains("Busy")));
     assert!(
         session
@@ -608,6 +610,11 @@ async fn agents_settings_and_history_views_are_safe_read_only_snapshots()
     assert_eq!(parsed.get("permissionMode"), Some(&Value::string("prompt")));
     assert!(!json.contains("private-example"));
     assert!(model_read_only_command("/agents tree --json"));
+    assert!(model_read_only_command("/agents show 42"));
+    assert!(model_read_only_command("/processes show 42 --json"));
+    assert!(!model_read_only_command("/agents show 0"));
+    assert!(!model_read_only_command("/agents show 42 --json extra"));
+    assert!(!model_read_only_command("/agents show 42\n"));
     assert!(model_read_only_command("/settings status --json"));
     assert!(model_read_only_command("/history search queue"));
     assert!(model_read_only_command("/queue show 2"));
