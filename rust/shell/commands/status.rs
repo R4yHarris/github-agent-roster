@@ -139,8 +139,13 @@ impl ShellSession {
             out.push_str(&format!(
                 "Queue: {}/16 ({}) | Steering: {steering} pending | Verbosity: {}\n",
                 self.ask_queue.len(),
-                if self.queue_paused { "paused" } else { "ready" },
+                self.queue_readiness(),
                 self.verbosity.label()
+            ));
+            let outcome = self.queue_outcome()?;
+            out.push_str(&format!(
+                "{}\n",
+                Self::format_queue_outcome(outcome.as_ref())
             ));
             return Ok(ShellAction::Continue(out));
         }

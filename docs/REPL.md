@@ -225,7 +225,7 @@ Without a configured endpoint the stub does not implement or claim delivery.
 | `/directory [list\|add PATH [--read-only\|--write] [--scope session\|project\|machine]\|remove PATH\|ID]` | Grant bounded external read or read/write access. `/add-dir` is an alias. |
 | `/exec COMMAND [ARGS]` | Discoverable alias for `!COMMAND`; it uses the same permission gate. |
 | `/verbosity [quiet\|normal\|verbose]` | Inspect or change session narration. |
-| `/queue [TEXT\|list [--json]\|show N\|edit N TEXT\|duplicate N\|recall N\|next N\|move FROM TO\|drop N\|clear\|pause\|resume\|run]` | Manage the 16-entry session queue. `/qs` is an alias. Positions start at 1. `next` promotes, `run` starts one even when paused, and `recall` prefills the editor without executing. |
+| `/queue [TEXT\|list [--json]\|show N\|edit N TEXT\|duplicate N\|recall N\|next N\|move FROM TO\|drop N\|clear\|pause\|resume\|run]` | Manage the 16-entry session queue. `/qs` is an alias. `next` promotes, `run` starts only the head even when paused, and `recall` prefills without executing. List/status show readiness and the last attempt; failures are not silently requeued. |
 | `/plan TEXT` | Preview a local Ask. The planner may write a private draft. Enter accepts a bounded slice; `/stop` keeps the draft without running it. Features and initiatives remain plans. |
 | `/model [ID\|clear] [--save]` | Show the session model and host, or change only this process. `--save` explicitly writes the private model setting; `clear` lets the next run route. |
 | `/effort [l\|m\|h\|x\|none\|status]` | Show or select session effort without writing config; docs still cap at high and their truncation retry drops reasoning. |
@@ -238,8 +238,8 @@ Without a configured endpoint the stub does not implement or claim delivery.
 | `/retry` | Rerun the saved Ask, or resubmit the most recent Ask text when no draft exists. This is not a resume operation. |
 | `/stop` | Request cancellation of the active seat and wait for cleanup, or cancel a pending plan handoff. |
 | `/steer [TEXT\|list [--json]\|show N\|edit N TEXT\|drop N\|clear]` | Queue scoped guidance for the next coder turn. Does not interrupt an in-flight model response or change TASK or Allowed Files. `list`, `show` and `clear` work live; edit/drop require idle input. |
-| `/status [N] [--offline]` | With no number, show cached issue, branch, seat, state, model, host, effort, last finish reason, last test name, and review. Current and previously run issue snapshots use no model/GitHub request. An uncached explicit issue uses the existing status reader; `--offline` prohibits GitHub. |
-| `/agents [status\|tree] [--json]` | Read the native sequential topology, active seat, queue/steering counts and observed child issue waves. `/processes` is an alias; no OS PID list or separate agent runtime is started. |
+| `/status [N] [--offline]` | With no number, show cached issue, branch, seat, state, model, host, effort, last finish reason, last test name, review, queue readiness and last attempt. Current and previously run issue snapshots use no model/GitHub request. An uncached explicit issue uses the existing status reader; `--offline` prohibits GitHub. |
+| `/agents [status\|tree] [--json]` | Read the native sequential topology, active seat, queue/steering counts, queue readiness/outcome and observed child issue waves. `/processes` is an alias; no OS PID list or separate agent runtime is started. |
 | `/history [search QUERY]` | Show the last 20 stored safe commands, or the newest 20 safe matches for a bounded query. |
 | `/resume` or `/resume N` | List local issue runs or attach to an existing `.worktrees/issue-N` for inspection. Does not start a seat or restore files. |
 | `/worktrees` | List registered issue worktree path, branch, last known seat and Git dirty/clean state. Duplicate issue branch registration is refused; missing seat evidence stays `-`. Creation initializes contracts recursively before tests. |
@@ -293,6 +293,16 @@ decisions, clarification and secret input stop automatic draining. Inspecting
 status does not start a queued task. Use Enter to start a ready Ask or
 `/queue run` to deliberately start one. These are session controls, not
 a durable task board. Aborted requests never supply estimated token counts.
+
+`/queue run` starts only FIFO head, even when paused, without unpausing.
+Pending plan, clarification, permission or secret and failed, blocked or
+cancelled prior work preserve the head. `/queue resume` only unpauses; it
+does not clear a failure. `/status`, `/queue list [--json]` and `/agents`
+report readiness and the last attempt without consuming a decision. The
+terminal permission or secret prompt still owns input until resolved. The
+selected entry is removed when execution starts; failure or denial stops
+draining and does not requeue it. Resolve or use `/retry` deliberately;
+uncertain mutations are not automatically repeated.
 
 `!command`, `/copyrepo` and external output writes require an explicit decision.
 Exact safe shell commands and local workspace actions can be recorded for a

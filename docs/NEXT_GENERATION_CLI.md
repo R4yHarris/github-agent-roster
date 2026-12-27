@@ -102,18 +102,38 @@ with Roster authority, safety or the one-runtime/one-board product.
 - `list` is chronological; `show` prints the complete bounded entry. `edit`
   preserves position; `duplicate` appends a copy; `drop` removes one entry.
 - Live steering supports `list` (counts), `show N` and `clear`. Live queue
-  inspection is counts only. Edit/drop/recall controls require idle input.
+  inspection is counts plus the last outcome; it does not list queued entries.
+  Edit/drop/recall controls require idle input.
 - `--json` is available when idle. Queue JSON is
-  `{"paused":false,"asks":[{"position":1,"text":"..."}]}`; steering JSON is
-  `{"notes":[{"position":1,"text":"..."}]}`.
+  `{"paused":false,"readiness":"ready","asks":[{"position":1,"text":"..."}],"lastOutcome":null}`;
+  steering JSON is `{"notes":[{"position":1,"text":"..."}]}`.
 - `/queue recall N` validates the entry but does not execute it. In an attached
   terminal, Roster removes it only if the entry still matches, then prefills
   the editor. Enter submits the edited text as a new Ask. Shift+Left recalls #1
   only when the editor is empty; in nonempty text it moves left without
   overwriting the draft. A pending plan, clarification, permission or secret
   blocks recall. Non-TTY recall leaves the queue unchanged and prints the text.
-- Queue pause remains paused after recall. A failed/denied action stops
-  automatic draining; a read-only status query never starts queued work.
+- `/queue run` starts only FIFO head, even while paused; it does not unpause
+  the queue. It never bypasses a pending plan, clarification, permission or
+  secret, or a failed, blocked or cancelled previous run. Blocked attempts leave
+  the head in place. `/queue resume` only unpauses; it does not clear a failed
+  run. Queue pause remains paused after recall.
+- The last queue attempt is reported by `/status` and `/queue list [--json]`;
+  live `/status` and `/queue list` report it while the current work is running.
+  `/agents`/`/processes` include readiness and the last outcome in their
+  read-only snapshot. These views do not consume a pending permission or
+  secret when dispatched; the terminal approval/secret prompt still owns input
+  until resolved.
+  `lastOutcome` is, for example, `{"outcome":"waiting","text":"...","detail":"permission"}`
+  (`detail` is optional); outcomes are `started`, `completed`, `waiting`,
+  `failed`, `blocked` and `cancelled`. `text` is a redacted 120-character
+  preview and `detail` is capped at 240 characters. `-`/`null` means no attempt was made.
+  `waiting` identifies `plan`, `clarification`, `permission` or `secret`.
+  `completed` means dispatch returned without a reported failure, not that a
+  draft, review or publication was verified. The selected entry is removed
+  when execution starts; failure or denial stops automatic draining and does
+  not requeue it. Resolve or retry deliberately; do not assume uncertain
+  mutations can be repeated. A read-only status query never starts queued work.
 
 ### History and editor
 
@@ -149,8 +169,8 @@ with Roster authority, safety or the one-runtime/one-board product.
   observed child issue waves. Missing state is `-`; no OS PID or fake child
   process is invented.
 - JSON contains `topology`, `active`, `seat`, `state`, `model`, `worktree`,
-  `lastSeat`, `queue:{count,paused}`, `steering`, and `children`. Child rows expose only
-  `issue`, `wave`, `seat`, `state` and `model`.
+  `lastSeat`, `queue:{count,paused,readiness,lastOutcome}`, `steering`, and
+  `children`. Child rows expose only `issue`, `wave`, `seat`, `state` and `model`.
 - `/stop` cancels only the active Roster run and awaits cleanup. `/agents` does
   not spawn, broadcast, kill-all, publish, or start a second runtime. Existing
   opt-in issue child waves remain governed by [MULTIAGENT.md](MULTIAGENT.md).

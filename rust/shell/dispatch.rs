@@ -38,14 +38,48 @@ fn submitted_ask(text: &str) -> Option<&str> {
     }
 }
 
+pub(super) fn is_queue_run(text: &str) -> bool {
+    let Some(body) = text.trim().strip_prefix('/') else {
+        return false;
+    };
+    let (name, args) = body
+        .split_once(|ch| matches!(ch, ' ' | '\t'..='\r'))
+        .unwrap_or((body, ""));
+    matches!(name, "queue" | "qs") && args.trim() == "run"
+}
+
+fn is_queue_status(text: &str) -> bool {
+    let Some(body) = text.trim().strip_prefix('/') else {
+        return false;
+    };
+    let (name, args) = body
+        .split_once(|ch| matches!(ch, ' ' | '\t'..='\r'))
+        .unwrap_or((body, ""));
+    match name {
+        "status" => matches!(args.trim(), "" | "--offline"),
+        "queue" | "qs" => matches!(args.trim(), "" | "list" | "list --json"),
+        _ => false,
+    }
+}
+
 impl ParsedLine<'_> {
+    pub(super) fn is_queue_run(&self) -> bool {
+        is_queue_run(self.text)
+    }
+
     pub(super) fn starts_work(&self, session: &ShellSession) -> bool {
         match &self.intent {
             Intent::Empty => {
                 session.pending_confirm
                     || (!session.ask_queue.is_empty() && session.can_drain_queue())
             }
-            Intent::Command(command) => command.starts_work(),
+            Intent::Command(command) => {
+                if is_queue_run(self.text) {
+                    !session.ask_queue.is_empty()
+                } else {
+                    command.starts_work()
+                }
+            }
             Intent::Copy(_) => !self.text.starts_with("/copyrepo"),
             Intent::Workspace(request) => !request.read_only(),
             Intent::Attach(_) => !self.text.starts_with('/'),
@@ -77,16 +111,21 @@ impl ShellSession {
     }
 
     pub(super) fn parse_line<'a>(&self, line: &'a str) -> Result<ParsedLine<'a>, Error> {
-        if self.pending_permission.is_some() {
+        if self.pending_permission.is_some() && !is_queue_status(line) {
             return Err(Error::type_error(
                 "Use the terminal permission menu. Commands cannot grant approval.",
             ));
         }
         if self.pending_secret.is_some() {
-            return Ok(ParsedLine {
-                text: line,
-                intent: Intent::Secret,
-            });
+            if is_queue_run(line) {
+                self.check_queue_run()?;
+            }
+            if !is_queue_status(line) {
+                return Ok(ParsedLine {
+                    text: line,
+                    intent: Intent::Secret,
+                });
+            }
         }
         let text = line.trim();
         let command = Command::parse(text);
@@ -224,13 +263,28 @@ impl ShellSession {
                         .map(ShellAction::Continue)
                 }
             }
-            Intent::Clarification => self.reply_to_clarification(text).await,
+            Intent::Clarification => {
+                let result = self.reply_to_clarification(text).await;
+                self.finish_queue_clarification(result.as_ref().map(|_| ()))?;
+                result
+            }
             Intent::Empty => self.submit_empty_line().await,
             Intent::Exit => Ok(ShellAction::Exit),
             Intent::Help => Ok(ShellAction::Continue(format_help("").unwrap_or_default())),
             Intent::Shell(cmd) => self.request_shell_command(cmd),
             Intent::Attach(drops) => self.attach_drops(drops).await,
-            Intent::Command(command) => self.dispatch_command(command).await,
+            Intent::Command(command) => {
+                let result = self.dispatch_command(command).await;
+                if let Some(args) = text.trim().strip_prefix("/clarify ") {
+                    let args = args.trim();
+                    if args == "cancel" && result.is_ok() {
+                        self.cancel_queue_clarification()?;
+                    } else if args != "show" && args != "cancel" {
+                        self.finish_queue_clarification(result.as_ref().map(|_| ()))?;
+                    }
+                }
+                result
+            }
             Intent::UnknownCommand => Err(unknown_command()),
             Intent::Translated(cmd) => {
                 self.attach_mentions(text)?;
@@ -278,11 +332,9 @@ impl ShellSession {
             return Ok(ShellAction::Continue(format!("Plan accepted.\n{out}")));
         }
         if !self.ask_queue.is_empty() && self.can_drain_queue() {
-            let next = self.ask_queue.remove(0);
-            let out = self.run_queued_ask(&next).await?;
-            return Ok(ShellAction::Continue(format!(
-                "Starting queued Ask: {next}\n{out}"
-            )));
+            if let Some(out) = self.start_next_queued_ask().await? {
+                return Ok(ShellAction::Continue(out));
+            }
         }
         Ok(ShellAction::Continue(String::new()))
     }
