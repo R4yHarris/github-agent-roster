@@ -219,7 +219,7 @@ Without a configured endpoint the stub does not implement or claim delivery.
 | Command | Behavior |
 | --- | --- |
 | `TEXT` (no slash) | Classify a direct local ask without `gh` or issue creation. In a local Git worktree, slices print the task summary and run planner/coder/reviewer to RESULT.md and REVIEW.md; features and initiatives write PLAN.md and stop. |
-| `/ask TEXT` | Submit a local Ask rather than issue intake. Clarification and planning may stop before coding. CLI `roster ask` keeps its issue/draft behavior except for recognized local copies. |
+| `/ask [TEXT\|--last [--json]\|--reuse]` | Submit a local Ask rather than issue intake. `--last` inspects the last submitted Ask with secret redaction; `--reuse` queues an exact copy without executing it. These controls are idle-only and do not change a pending plan or clarification. CLI `roster ask` keeps its issue/draft behavior except for recognized local copies. |
 | `/copyrepo SOURCE DESTINATION` | Show the local copy scope and the four-choice approval menu. Quote paths containing spaces. |
 | `/permissions [status\|rules\|list\|dirs\|sandbox\|mode MODE\|allow RULE\|ask RULE\|deny RULE\|test ACTION TARGET [--json]\|remove ID\|revoke ID\|clear SCOPE\|reset]` | Inspect typed policy and exact grants, evaluate without execution, or revoke scopes. Operator approval is not OS or GitHub authorization. |
 | `/directory [list\|add PATH [--read-only\|--write] [--scope session\|project\|machine]\|remove PATH\|ID]` | Grant bounded external read or read/write access. `/add-dir` is an alias. |
@@ -302,6 +302,15 @@ may be recorded for the session only, never permanently.
 The menu defaults to denial and waits without timing out. Queued input,
 bracketed paste and redirected stdin cannot grant approval. An approval
 does not grant OS privileges or override repository policy.
+
+`/ask --last` prints the last submitted Ask in this shell session, including
+bare Asks, `/ask`, plans and clarification resumes that ended early. Separate
+`/question`, `/btw`, queue additions and explicit workspace commands do not
+replace it. `--json` emits `{"text":"..."}` or `{"text":null}`; known secrets
+are redacted without changing the stored Ask. `/ask --reuse` appends an exact
+copy to the 16-entry queue without running it, changing pause state or
+answering clarification. The queue's 4096-byte and secret checks apply.
+These controls are available while idle; use `/status` during a seat.
 
 Before each configured coder write in a Git worktree, the harness snapshots
 task-allowed products (including explicitly granted failing-test repair scope)

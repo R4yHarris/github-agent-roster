@@ -25,6 +25,18 @@ impl ShellSession {
         Ok(())
     }
 
+    pub(super) fn enqueue_ask(&mut self, text: &str) -> Result<String, Error> {
+        self.validate_queue_text(text)?;
+        if self.ask_queue.len() >= 16 {
+            return Err(Error::type_error(
+                "Ask queue is full (16). Use /queue drop N or /queue clear.",
+            ));
+        }
+        self.ask_queue.push(text.to_owned());
+        let preview: String = text.chars().take(120).collect();
+        Ok(format!("Queued Ask {}: {preview}\n", self.ask_queue.len()))
+    }
+
     fn validate_steering_text(&self, text: &str) -> Result<(), Error> {
         if text.is_empty() || text.len() > 2048 || self.redact_text(text)? != text {
             return Err(Error::type_error(
@@ -235,18 +247,7 @@ impl ShellSession {
                 "Invalid queue command. Use /help queue for syntax.",
             ));
         }
-        self.validate_queue_text(raw_args)?;
-        if self.ask_queue.len() >= 16 {
-            return Err(Error::type_error(
-                "Ask queue is full (16). Use /queue drop N or /queue clear.",
-            ));
-        }
-        self.ask_queue.push(raw_args.to_owned());
-        let preview: String = raw_args.chars().take(120).collect();
-        Ok(ShellAction::Continue(format!(
-            "Queued Ask {}: {preview}\n",
-            self.ask_queue.len()
-        )))
+        self.enqueue_ask(raw_args).map(ShellAction::Continue)
     }
 
     pub(super) fn command_stop(&mut self, raw_args: &str) -> Result<ShellAction, Error> {

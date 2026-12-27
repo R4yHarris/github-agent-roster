@@ -16,7 +16,6 @@ impl ShellSession {
         allow_write: bool,
     ) -> Result<String, Error> {
         self.begin_phase("drafting")?;
-        self.last_ask_text = Some(text.to_owned());
 
         let drives = discover_drives(&self.cwd, &self.environment);
         let repos = discover_repositories(&self.cwd, &self.environment);

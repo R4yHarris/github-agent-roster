@@ -50,6 +50,17 @@ pub(in crate::shell) fn route_busy(
             "Use /steer list for live counts; --json is available when idle.\n".to_owned(),
         );
     }
+    if trimmed.starts_with("/ask ")
+        && matches!(
+            trimmed.split_whitespace().nth(1),
+            Some("--last" | "--reuse")
+        )
+    {
+        return Some(
+            "Last Ask inspection and reuse are available when idle; use /status while running.\n"
+                .to_owned(),
+        );
+    }
     let input = Text::from(trimmed);
     if redaction::evidence(&input, config) != input {
         return Some("[Not saved: input contains secret material]\n".to_owned());

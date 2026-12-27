@@ -1,3 +1,4 @@
+use crate::json::Value;
 use crate::shell::ask::AskMode;
 use crate::shell::board::resolve_board_owner_and_repo;
 use crate::shell::{
@@ -8,6 +9,13 @@ use crate::text::Text;
 use crate::{Error, arguments};
 use std::fs;
 use std::path::Path;
+
+pub(super) fn ask_command_starts_work(raw_args: &str) -> bool {
+    !matches!(
+        raw_args.split_whitespace().next(),
+        Some("--last" | "--reuse")
+    )
+}
 
 impl ShellSession {
     pub(in crate::shell) async fn reply_to_clarification(
@@ -133,7 +141,50 @@ impl ShellSession {
 
     pub(super) async fn command_ask(&mut self, raw_args: &str) -> Result<ShellAction, Error> {
         if raw_args.is_empty() {
-            return Err(Error::type_error("Use /ask TEXT."));
+            return Err(Error::type_error(
+                "Use /ask TEXT, /ask --last [--json], or /ask --reuse.",
+            ));
+        }
+        if !ask_command_starts_work(raw_args) {
+            let mut args = raw_args.split_whitespace();
+            match (args.next(), args.next(), args.next()) {
+                (Some("--last"), json, None) if json.is_none() || json == Some("--json") => {
+                    let last = self
+                        .last_ask_text
+                        .as_deref()
+                        .filter(|text| !text.trim().is_empty())
+                        .map(|text| self.redact_text(text))
+                        .transpose()?;
+                    if json.is_some() {
+                        let text = last.map_or(Value::Null, |text| Value::string(&text));
+                        return Ok(ShellAction::Continue(format!(
+                            "{}\n",
+                            Value::object(vec![("text", text)]).json()
+                        )));
+                    }
+                    return Ok(ShellAction::Continue(match last {
+                        Some(text) => format!("Last Ask:\n{text}\n"),
+                        None => "No previous Ask in this session.\n".to_owned(),
+                    }));
+                }
+                (Some("--reuse"), None, None) => {
+                    let last = self
+                        .last_ask_text
+                        .as_deref()
+                        .filter(|text| !text.trim().is_empty())
+                        .ok_or_else(|| {
+                            Error::new("Error", "No previous Ask to reuse. Submit an Ask first.")
+                        })?
+                        .to_owned();
+                    let queued = self.enqueue_ask(&last)?;
+                    return Ok(ShellAction::Continue(format!("Reused last Ask.\n{queued}")));
+                }
+                _ => {
+                    return Err(Error::type_error(
+                        "Use /ask TEXT, /ask --last [--json], or /ask --reuse.",
+                    ));
+                }
+            }
         }
         let out = self.run_ask_text(raw_args).await?;
         Ok(ShellAction::Continue(out))
@@ -241,5 +292,203 @@ impl ShellSession {
             out.push('\n');
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::files;
+    use std::path::PathBuf;
+
+    fn fixture() -> Result<(PathBuf, ShellSession), Box<dyn std::error::Error>> {
+        let root = std::env::current_dir()?
+            .join("target")
+            .join(format!("roster-last-ask-{}", files::nonce()?));
+        files::create_private_directories(&root)?;
+        let env = Value::object(vec![
+            (
+                "ROSTER_MACHINE_HOME",
+                Value::string(&root.to_string_lossy()),
+            ),
+            ("API_KEY", Value::string("private-example")),
+        ]);
+        let mut session = ShellSession::new(&root, &root, &env, false)?;
+        session.config = crate::config::defaults()?.as_value().clone();
+        Ok((root, session))
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn last_ask_inspection_tracks_early_questions_and_redacts_without_changing_state()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (root, mut session) = fixture()?;
+        assert!(!ask_command_starts_work("--last"));
+        assert!(!ask_command_starts_work("--last\t--json"));
+        assert!(!ask_command_starts_work("--reuse"));
+        assert!(!ask_command_starts_work("--last --invalid"));
+        assert!(ask_command_starts_work("A regular Ask"));
+        assert!(ask_command_starts_work("--lastly"));
+        for line in ["/ask --last", "/ask --last --json", "/ask --reuse"] {
+            assert!(!session.parse_line(line)?.starts_work(&session));
+        }
+        assert!(
+            session
+                .parse_line("/ask A regular Ask")?
+                .starts_work(&session)
+        );
+        assert!(session.parse_line("/ask --lastly")?.starts_work(&session));
+        assert!(matches!(
+            session.dispatch_line("/ask --last").await?,
+            ShellAction::Continue(out) if out == "No previous Ask in this session.\n"
+        ));
+        let empty = session.dispatch_line("/ask --last --json").await?;
+        let ShellAction::Continue(empty) = empty else {
+            return Err("JSON did not return text".into());
+        };
+        assert_eq!(
+            crate::json::parse(&Text::from(empty.trim()))?.get("text"),
+            Some(&Value::Null)
+        );
+        assert!(session.dispatch_line("/ask --last extra").await.is_err());
+        assert!(session.dispatch_line("/ask --reuse extra").await.is_err());
+        assert!(session.dispatch_line("/ask --reuse").await.is_err());
+        let live_queue = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        for line in ["/ask --last", "/ask --reuse"] {
+            let out = crate::shell::terminal::route_busy(
+                line,
+                &session.steering_inbox,
+                &live_queue,
+                &session.redaction_config()?,
+                0,
+            )
+            .ok_or("live Ask control was not recognized")?;
+            assert!(out.contains("when idle"));
+        }
+        let malformed = "/ask --last copy the repository from source to destination local only";
+        assert!(!session.parse_line(malformed)?.starts_work(&session));
+        assert!(session.dispatch_line(malformed).await.is_err());
+        assert!(session.pending_permission.is_none());
+        let question = "How does LAST_ASK_TEST.md work?\n\n## Files allowed\n- LAST_ASK_TEST.md";
+        session.dispatch_line(&format!("/ask {question}")).await?;
+        assert_eq!(session.last_ask_text.as_deref(), Some(question));
+        assert!(session.last_ask_file.is_none());
+        let shown = session.dispatch_line("/ask --last").await?;
+        assert!(
+            matches!(shown, ShellAction::Continue(out) if out == format!("Last Ask:\n{question}\n"))
+        );
+        let json = session.dispatch_line("/ask --last --json").await?;
+        let ShellAction::Continue(json) = json else {
+            return Err("JSON did not return text".into());
+        };
+        assert_eq!(
+            crate::json::parse(&Text::from(json.trim()))?.get("text"),
+            Some(&Value::string(question))
+        );
+        let separate =
+            "How does SIDE_QUESTION_TEST.md work?\n\n## Files allowed\n- SIDE_QUESTION_TEST.md";
+        session
+            .dispatch_line(&format!("/question {separate}"))
+            .await?;
+        assert_eq!(session.last_ask_text.as_deref(), Some(question));
+        let secret = "Inspect private-example\n\n## Files allowed\n- README.md";
+        session.last_ask_text = Some(secret.to_owned());
+        let shown = session.dispatch_line("/ask --last").await?;
+        assert!(
+            matches!(shown, ShellAction::Continue(out) if !out.contains("private-example") && out.contains("[redacted]"))
+        );
+        let json = session.dispatch_line("/ask --last --json").await?;
+        let ShellAction::Continue(json) = json else {
+            return Err("JSON did not return text".into());
+        };
+        assert!(!json.contains("private-example"));
+        let parsed = crate::json::parse(&Text::from(json.trim()))?;
+        let text = parsed
+            .get("text")
+            .and_then(Value::as_string)
+            .ok_or("missing last Ask text")?
+            .to_utf8()?;
+        assert!(text.contains("[redacted]"));
+        assert_eq!(session.last_ask_text.as_deref(), Some(secret));
+        assert!(session.ask_queue.is_empty());
+        assert!(session.pending_clarification.is_none());
+        assert!(!session.pending_confirm);
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn last_ask_reuse_queues_literal_bounded_text_without_running_or_replacing_it()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (root, mut session) = fixture()?;
+        session.ask_queue.push("Existing".to_owned());
+        session.queue_paused = true;
+        session.pending_confirm = true;
+        session.last_ask_text = Some("clear".to_owned());
+        let reused = session.dispatch_line("/ask --reuse").await?;
+        assert!(
+            matches!(reused, ShellAction::Continue(out) if out == "Reused last Ask.\nQueued Ask 2: clear\n")
+        );
+        assert_eq!(session.ask_queue, ["Existing", "clear"]);
+        assert_eq!(session.last_ask_text.as_deref(), Some("clear"));
+        assert!(session.queue_paused);
+        assert!(session.pending_confirm);
+        assert!(session.last_ask_file.is_none());
+        session.last_ask_text = Some("private-example".to_owned());
+        let secret_error = session
+            .dispatch_line("/ask --reuse")
+            .await
+            .err()
+            .ok_or("secret-bearing Ask was reused")?;
+        assert!(secret_error.message.contains("secret material"));
+        assert!(!secret_error.message.contains("private-example"));
+        assert_eq!(session.ask_queue, ["Existing", "clear"]);
+        session.last_ask_text = Some("x".repeat(4097));
+        let length_error = session
+            .dispatch_line("/ask --reuse")
+            .await
+            .err()
+            .ok_or("overlong Ask was reused")?;
+        assert!(length_error.message.contains("4096"));
+        assert_eq!(session.ask_queue, ["Existing", "clear"]);
+        let max = "x".repeat(4096);
+        session.last_ask_text = Some(max.clone());
+        session.dispatch_line("/ask --reuse").await?;
+        assert_eq!(session.ask_queue.last(), Some(&max));
+        for index in 4..=16 {
+            session
+                .dispatch_line(&format!("/queue Capacity {index}"))
+                .await?;
+        }
+        assert!(session.dispatch_line("/ask --reuse").await.is_err());
+        assert_eq!(session.ask_queue.len(), 16);
+        assert_eq!(session.last_ask_text.as_deref(), Some(max.as_str()));
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn last_ask_tracks_local_copy_prompts_but_not_explicit_copy_commands()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (root, mut session) = fixture()?;
+        files::create_private_directories(&root.join("source").join(".git").join("objects"))?;
+        fs::write(
+            root.join("source").join(".git").join("HEAD"),
+            "ref: refs/heads/main\n",
+        )?;
+        let copy = r#"copy the repository from "source" to "destination" local only"#;
+        session.dispatch_line(copy).await?;
+        assert_eq!(session.last_ask_text.as_deref(), Some(copy));
+        assert!(session.pending_permission.is_some());
+        session.pending_permission = None;
+        session
+            .dispatch_line(r#"/copyrepo "source" "other""#)
+            .await?;
+        assert_eq!(session.last_ask_text.as_deref(), Some(copy));
+        session.pending_permission = None;
+        session.dispatch_line(&format!("/ask {copy}")).await?;
+        assert_eq!(session.last_ask_text.as_deref(), Some(copy));
+        assert!(session.pending_permission.is_some());
+        fs::remove_dir_all(root)?;
+        Ok(())
     }
 }

@@ -179,13 +179,14 @@ impl<'a> Command<'a> {
     pub(super) fn starts_work(&self) -> bool {
         matches!(
             self.verb,
-            Verb::Run | Verb::Retry | Verb::Ask | Verb::Question | Verb::Plan
-        ) || (self.verb == Verb::Queue && self.args == "run")
+            Verb::Run | Verb::Retry | Verb::Question | Verb::Plan
+        ) || (self.verb == Verb::Ask && ask::ask_command_starts_work(self.args))
+            || (self.verb == Verb::Queue && self.args == "run")
             || (self.verb == Verb::Clarify && !matches!(self.args, "" | "show" | "cancel"))
     }
 
     pub(super) fn ask_text(&self) -> Option<&'a str> {
-        (self.verb == Verb::Ask).then_some(self.args)
+        (self.verb == Verb::Ask && ask::ask_command_starts_work(self.args)).then_some(self.args)
     }
 
     pub(super) fn inline_secret(&self) -> bool {

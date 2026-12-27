@@ -82,6 +82,7 @@ impl ShellSession {
 
     pub(super) async fn run_queued_ask(&mut self, text: &str) -> Result<String, Error> {
         if let Some(request) = local_copy::Request::parse(&self.cwd, text)? {
+            self.last_ask_text = Some(text.to_owned());
             return self.request_permission(PendingPermission::Copy(request));
         }
         self.run_ask_text(text).await
@@ -97,6 +98,7 @@ impl ShellSession {
         mode: AskMode,
     ) -> Result<String, Error> {
         let mut request = intake::classify_ask(text)?;
+        self.last_ask_text = Some(request.text.clone());
         let cleaned = &request.text;
         let requirements = &request.requirements;
         let inventory = matches_inventory(cleaned, requirements)?;
@@ -122,7 +124,6 @@ impl ShellSession {
                 return Ok(output);
             }
         }
-        self.last_ask_text = Some(cleaned.clone());
         self.ensure_reachable_fleet_endpoint(&root);
         if has_git {
             ensure_repo_git_exclude(&root)?;
