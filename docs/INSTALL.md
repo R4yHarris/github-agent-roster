@@ -108,8 +108,12 @@ for passkey, vault migration and credential-store boundaries.
 If compilation fails, the checkout can be newer than the running binary.
 Fix the reported error and rerun `roster update` even when `--check` reports
 the source is current. A running shell keeps its old code until restarted.
-On Windows, if the old executable is still locked, exit and remove only the
-specific backup named in the update message.
+On Windows, the updater temporarily renames the previous executable to a
+nonce-named `.old` backup so replacement can roll back safely. Windows keeps a
+running executable mapped until its process exits. Roster removes eligible
+backups automatically at the next invocation or update; no manual deletion is
+required. Unrelated files and linked backups are never removed, and backups
+are preserved if the current executable is missing.
 
 ## Manual Source Build
 
