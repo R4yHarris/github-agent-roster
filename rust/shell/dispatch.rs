@@ -48,6 +48,15 @@ pub(super) fn is_queue_run(text: &str) -> bool {
     matches!(name, "queue" | "qs") && args.trim() == "run"
 }
 
+pub(super) fn compound_workspace_text(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("git init")
+        || lower.contains("init the git")
+        || lower.contains("initialize git")
+        || lower.contains("initialize the git")
+        || lower.contains("worktree")
+}
+
 fn is_queue_status(text: &str) -> bool {
     let Some(body) = text.trim().strip_prefix('/') else {
         return false;
@@ -131,11 +140,7 @@ impl ShellSession {
         let command = Command::parse(text);
         let copy_text = command.as_ref().and_then(Command::ask_text).unwrap_or(text);
         let lower = text.to_ascii_lowercase();
-        let compound = lower.contains("git init")
-            || lower.contains("init the git")
-            || lower.contains("initialize git")
-            || lower.contains("initialize the git")
-            || lower.contains("worktree");
+        let compound = compound_workspace_text(text);
         let copy = if compound {
             None
         } else {
@@ -232,6 +237,7 @@ impl ShellSession {
             Intent::Copy(request) => {
                 if let Some(ask) = submitted_ask(text) {
                     self.last_ask_text = Some(ask.to_owned());
+                    self.pending_permission_ask = Some(ask.to_owned());
                 }
                 self.request_permission(PendingPermission::Copy(request))
                     .map(ShellAction::Continue)
@@ -242,10 +248,15 @@ impl ShellSession {
                         || Command::parse(text).is_some_and(|command| command.ask_text().is_some()))
                 {
                     self.last_ask_text = Some(ask.to_owned());
+                    self.pending_permission_ask = Some(ask.to_owned());
                 }
                 if request.read_only() && !request.outside_read(&self.cwd)? {
                     let decision = self.evaluate_actions(&request.permission_actions())?;
                     if decision.effect == crate::shell::permissions::policy::Effect::Deny {
+                        self.remember_permission_outcome(
+                            "Permission denied; no workspace action executed.",
+                            self.active_workspace_name(),
+                        )?;
                         Err(Error::new(
                             "PermissionDenied",
                             format!("Denied: {} ({})", decision.reason, decision.source),
@@ -254,9 +265,29 @@ impl ShellSession {
                         self.request_permission(PendingPermission::Workspace(request))
                             .map(ShellAction::Continue)
                     } else {
-                        request
-                            .execute(&self.cancellation.token())
-                            .map(ShellAction::Continue)
+                        let result = match request.execute_with_context(&self.cancellation.token())
+                        {
+                            Ok(result) => result,
+                            Err(error) => {
+                                self.remember_permission_outcome(
+                                    &format!("Action failed: {}", error.message),
+                                    self.active_workspace_name(),
+                                )?;
+                                return Err(error);
+                            }
+                        };
+                        if let Some(context) = result.context {
+                            self.workspace_context = Some(context);
+                        }
+                        if let Some(ask) = self.pending_permission_ask.take() {
+                            self.remember_turn(
+                                &ask,
+                                "workspace_action",
+                                &result.output,
+                                self.active_workspace_name(),
+                            )?;
+                        }
+                        Ok(ShellAction::Continue(result.output))
                     }
                 } else {
                     self.request_permission(PendingPermission::Workspace(request))

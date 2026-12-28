@@ -35,7 +35,7 @@ with Roster authority, safety or the one-runtime/one-board product.
 | Agents and child visibility | Hermes Ctrl+T/F6 opens a worker monitor; Copilot `/tasks` shows a nested tree; Codex `/subagents` switches threads and supports a concurrency cap. [Hermes](https://hermesagent.com/docs/user-guide/cli), [Copilot](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference), [Codex](https://learn.chatgpt.com/docs/agent-configuration/subagents) | **Added:** `/agents [status|tree] [--json]` and `/processes` show observed sequential seats and child issue waves; `/agents show N [--json]` inspects an existing registered child worktree. **Rejected:** shell-driven spawn/broadcast/kill-all, independent board-owning chats, or claiming OS PIDs. |
 | Process cancellation | Codex `/ps` shows commands and recent output; `/stop` stops session background terminals. Gemini `/shells` has a targeted kill shortcut. [Codex](https://learn.chatgpt.com/docs/developer-commands?surface=cli), [Gemini](https://geminicli.com/docs/reference/keyboard-shortcuts/) | **Working:** `/stop` cancels the active Roster run only; cleanup is awaited. **Rejected:** ambiguous global kill, detached work, or claiming descendant containment from a leader PID. |
 | Settings, model and hardware | Copilot distinguishes session/repository/global model scope; Gemini `/model set --persist` persists selection; Hermes documents local endpoints and model capability limits. [Copilot](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference), [Gemini](https://geminicli.com/docs/reference/commands/), [Hermes](https://hermesagent.com/docs/guides/local-ollama-setup) | **Added:** `/settings` grouped effective values and JSON; sensitive OpenShell changes ask for approval. **Working:** `/model --save`, `/fleet`, `/effort`, `/provider`, `/identity`, `/vault`. **Rejected:** model-authorized policy/workflow/vendor edits and silent model switches. |
-| Context and compaction | Hermes `/context all` separates estimates; Gemini `/compress` summarizes; Copilot `/compact FOCUS` accepts guidance. [Hermes](https://hermesagent.com/docs/user-guide/cli), [Gemini](https://geminicli.com/docs/reference/commands/), [Copilot](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference) | **Working:** `/context`, `/usage`, `/compact [--aggressive]`; missing endpoint counts stay `-`. **Rejected:** estimated tokens presented as measured or summaries replacing durable task records. |
+| Context and compaction | Hermes `/context all` separates estimates; Gemini `/compress` summarizes; Copilot `/compact FOCUS` accepts guidance. [Hermes](https://hermesagent.com/docs/user-guide/cli), [Gemini](https://geminicli.com/docs/reference/commands/), [Copilot](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference) | **Working:** `/context`, `/usage`, `/compact [--aggressive]`; missing endpoint counts stay `-`. **Added:** `/session` exposes process-local Ask/result memory and the selected worktree; explicit other repositories still win. **Rejected:** estimated tokens presented as measured or summaries replacing durable task records. |
 | Attachments and prompt context | Cursor supports `@` file/folder attachment and rules; OpenHands groups tool calls and workspace evidence. [Cursor](https://cursor.com/docs/cli/using), [OpenHands](https://enyst.github.io/openhands-features/index.html) | **Working:** `/paste`/`/attach`, drag-and-drop, `@path` completion, bounded paste collapse and safe history. **Rejected:** secret-bearing attachments or unbounded model-visible file bodies. |
 | Tools, skills, hooks and MCP | Claude/Copilot/Cursor/OpenCode expose tool selection, rules, skills, hooks and MCP; Cline documents tool and team events. [Claude](https://code.claude.com/docs/en/interactive-mode), [Copilot](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference), [Cursor](https://cursor.com/docs/cli/using), [Cline](https://docs.cline.bot/cli/cli-reference) | **Working:** native tool catalog, skills, principals and explicit permission rules. **Deferred:** native MCP/network execution; policy evaluation is not tool enablement. **Rejected:** model-authored policy/workflow/vendor changes or blanket tool approval. |
 | Fleet routing and hardware | Hermes documents local endpoints and model capability limits; Cursor supports worktrees; Roster already has fleet profiles and routing. [Hermes](https://hermesagent.com/docs/guides/local-ollama-setup), [Cursor](https://cursor.com/docs/cli/using), [ROUTING.md](ROUTING.md) | **Working:** `/fleet`, `/route`, `/recommend`, explicit profile selection and measured model provenance. **Rejected:** silent model switching, fabricated GPU usage, or a second fleet scheduler. |
@@ -71,6 +71,32 @@ with Roster authority, safety or the one-runtime/one-board product.
   applies; secret-bearing or overlong Asks fail without truncation or queue
   mutation. `/retry` remains the separate saved-draft retry.
 - Product trace: FEATURE_SPEC 5.7 (human interface) and 5.3 (bounded Asks).
+
+### Session workspace and Ask memory
+
+```text
+/session [status] [--json]
+/status
+```
+
+- The shell keeps up to eight redacted recent Ask/result turns in the current
+  process. Local copy/Git/worktree approvals, automatic exact grants, model
+  results and failures are recorded; explicit `/git` or `/fs` commands do not
+  replace the last Ask. `/history` remains separate persisted safe command
+  history; there is no cross-process chat restore claim.
+- A successful local setup selects the actual Git-registered worktree, not a
+  preserved occupied default path. The selected worktree, branch, repository
+  and requested alias are shown by `/session`; `/status` shows the target and
+  turn count. Relative model paths and `.` use the selected worktree. An exact
+  reference to another repository or absolute path overrides it; references
+  under the preserved default alias redirect to the selected worktree and its
+  matching descendants. Fuzzy tokens such as `local` and `GitHub Actions` do not.
+- `--json` includes `id`, `memory`, `cwd`, `workspace`, `lastAsk`,
+  `lastResult`, `turnCount` and bounded `turns`. It is idle-only and read-only.
+  A directory passed to a file-read tool returns a recoverable `list_dir`
+  hint; it does not abort the Ask or overwrite the preserved alias.
+- Product trace: FEATURE_SPEC 5.4 (worktrees and recovery), 5.7 (human
+  interface) and 5.8 (crash/continuity boundaries).
 
 ### Steering and queued Asks
 

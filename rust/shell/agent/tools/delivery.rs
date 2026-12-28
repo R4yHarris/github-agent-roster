@@ -4,7 +4,7 @@ use crate::json::Value;
 use crate::shell::board::resolve_board_owner_and_repo;
 use crate::shell::{
     ShellSession, create_project_board_card, format_project_board_view,
-    normalize_and_validate_allowed_files, resolve_agent_path, set_project_card_status,
+    normalize_and_validate_allowed_files, set_project_card_status,
 };
 use std::path::PathBuf;
 
@@ -204,9 +204,14 @@ impl ShellSession {
             matched_repos
                 .first()
                 .map(|r| PathBuf::from(&r.path))
+                .or_else(|| {
+                    self.workspace_context
+                        .as_ref()
+                        .map(|context| context.target().to_path_buf())
+                })
                 .unwrap_or_else(|| self.current_root())
         } else {
-            resolve_agent_path(&raw_repo, &self.cwd, repos, &self.environment)
+            self.resolve_agent_target(&raw_repo, repos)
         };
         if !target_repo.join(".git").exists() {
             return Value::object(vec![(

@@ -22,9 +22,7 @@ impl ShellSession {
         &mut self,
         text: &str,
     ) -> Result<ShellAction, Error> {
-        let root = self
-            .attached_repository()
-            .unwrap_or_else(|| self.current_root());
+        let root = self.ask_target_root(text);
         let record = crate::ask::read_clarification(&crate::ask::ClarificationOptions {
             repo_root: &root,
             env: Some(&self.environment),
@@ -59,9 +57,7 @@ impl ShellSession {
     }
 
     pub(super) async fn command_clarify(&mut self, raw_args: &str) -> Result<ShellAction, Error> {
-        let root = self
-            .attached_repository()
-            .unwrap_or_else(|| self.current_root());
+        let root = self.ask_target_root(raw_args);
         let api_key_env = self.api_key_env();
         let opts = crate::ask::ClarificationOptions {
             repo_root: &root,

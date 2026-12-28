@@ -62,6 +62,15 @@ pub fn commands() -> &'static [CommandPage] {
             aliases: &[],
         },
         CommandPage {
+            name: "session",
+            group: "Session",
+            usage: "/session [status] [--json]",
+            description: "Inspect this process's active repository/worktree/branch and recent Ask/result memory. It is read-only and process-local; /history remains separate persisted command history.",
+            example: "/session status --json",
+            flags: &["--json: machine-readable session and bounded recent-turn snapshot"],
+            aliases: &[],
+        },
+        CommandPage {
             name: "resume",
             group: "Session",
             usage: "/resume [N] [--green]",

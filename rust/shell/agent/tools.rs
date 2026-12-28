@@ -9,8 +9,7 @@ use crate::json::Value;
 use crate::shell::session::Verbosity;
 use crate::shell::workspace::{inspect_git_repo, read_workspace_git};
 use crate::shell::{
-    RepoEntry, ShellAction, ShellSession, deep_inspect_repositories, resolve_agent_path,
-    strip_vt_only,
+    RepoEntry, ShellAction, ShellSession, deep_inspect_repositories, strip_vt_only,
 };
 use crate::text::Text;
 use crate::{Error, domain};
@@ -18,7 +17,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 #[derive(Default)]
-pub(super) struct ToolActivity {
+pub(in crate::shell) struct ToolActivity {
     pub(super) trace: Vec<String>,
     pub(super) files: Vec<PathBuf>,
     pub(super) outputs: Vec<String>,
@@ -91,7 +90,7 @@ fn str_arg(args: &Value, key: &str) -> String {
 }
 
 impl ShellSession {
-    pub(super) async fn run_agent_tools(
+    pub(in crate::shell) async fn run_agent_tools(
         &mut self,
         input: &TurnInput<'_>,
         activity: &mut ToolActivity,
@@ -196,7 +195,7 @@ impl ShellSession {
             "edit_file" => self.tool_edit_file(args, &input.repos, &mut activity.files),
             "search_text" => self.tool_search_text(args, &input.repos),
             "git_inspect" => self.tool_git_inspect(args, input),
-            "workspace_action" => self.tool_workspace_action(args, activity),
+            "workspace_action" => self.tool_workspace_action(args, input, activity),
             "write_file" => self.tool_write_file(args, &input.repos, &mut activity.files),
             "run_check" => self.tool_run_check(args, &input.repos).await,
             "manage_project_board" => self.tool_manage_project_board(args, &mut activity.outputs),
@@ -218,12 +217,8 @@ impl ShellSession {
         let matched_repos = &input.matched_repos;
         let raw_repo = str_arg(args, "repo");
         let op = str_arg(args, "operation");
-        let target_dir = resolve_agent_path(
-            if raw_repo.is_empty() { "." } else { &raw_repo },
-            &self.cwd,
-            repos,
-            &self.environment,
-        );
+        let target_dir =
+            self.resolve_agent_target(if raw_repo.is_empty() { "." } else { &raw_repo }, repos);
         if let Err(error) = self.approve_action(
             crate::shell::permissions::policy::Action::new(
                 crate::shell::permissions::policy::Kind::Git,
@@ -290,17 +285,37 @@ impl ShellSession {
         .json()
     }
 
-    fn tool_workspace_action(&mut self, args: &Value, activity: &mut ToolActivity) -> String {
+    fn tool_workspace_action(
+        &mut self,
+        args: &Value,
+        input: &TurnInput<'_>,
+        activity: &mut ToolActivity,
+    ) -> String {
         let recursive = args
             .get("recursive")
             .is_some_and(|value| value == &Value::Boolean(true));
         let elevated = args
             .get("elevated")
             .is_some_and(|value| value == &Value::Boolean(true));
+        let operation = str_arg(args, "operation");
+        let source = str_arg(args, "source");
+        let destination = str_arg(args, "destination");
+        let resolve = |value: &str| {
+            if value.is_empty() || self.workspace_context.is_none() {
+                return value.to_owned();
+            }
+            self.resolve_agent_target(value, &input.repos)
+                .display()
+                .to_string()
+        };
         let fields = crate::shell::local_tasks::ToolArgs {
-            operation: str_arg(args, "operation"),
-            source: str_arg(args, "source"),
-            destination: str_arg(args, "destination"),
+            operation: operation.clone(),
+            source: resolve(&source),
+            destination: if operation == "git_worktree_add" && !destination.contains(['/', '\\']) {
+                destination
+            } else {
+                resolve(&destination)
+            },
             branch: str_arg(args, "branch"),
             content: str_arg(args, "content"),
             old: str_arg(args, "old"),
@@ -326,11 +341,25 @@ impl ShellSession {
                     Ok(decision)
                         if decision.effect == crate::shell::permissions::policy::Effect::Allow =>
                     {
-                        match request.execute(&self.cancellation.token()) {
-                            Ok(output) => {
+                        if let Some(path) = request.read_target().filter(|path| path.is_dir()) {
+                            return Value::object(vec![
+                                ("status", Value::string("error")),
+                                ("path", Value::string(&path.display().to_string())),
+                                (
+                                    "error",
+                                    Value::string("Read target is a directory; use list_dir (or git_inspect for Git state) instead."),
+                                ),
+                            ])
+                            .json();
+                        }
+                        match request.execute_with_context(&self.cancellation.token()) {
+                            Ok(result) => {
+                                if let Some(context) = result.context {
+                                    self.workspace_context = Some(context);
+                                }
                                 return Value::object(vec![
                                     ("status", Value::string("ok")),
-                                    ("output", Value::string(&output)),
+                                    ("output", Value::string(&result.output)),
                                 ])
                                 .json();
                             }
@@ -344,6 +373,9 @@ impl ShellSession {
                 Ok(true) => {}
             }
         }
+        if !request.read_only() {
+            self.pending_permission_ask = Some(input.user_text.to_owned());
+        }
         match self.request_permission(crate::shell::permissions::PendingPermission::Workspace(
             request,
         )) {
@@ -355,19 +387,18 @@ impl ShellSession {
                 ])
                 .json()
             }
-            Err(error) => self.block_tool(error),
+            Err(error) => {
+                self.pending_permission_ask = None;
+                self.block_tool(error)
+            }
         }
     }
 
     async fn tool_run_check(&mut self, args: &Value, repos: &[RepoEntry]) -> String {
         let raw_repo = str_arg(args, "repo");
         let cmd_kind = str_arg(args, "command");
-        let target_dir = resolve_agent_path(
-            if raw_repo.is_empty() { "." } else { &raw_repo },
-            &self.cwd,
-            repos,
-            &self.environment,
-        );
+        let target_dir =
+            self.resolve_agent_target(if raw_repo.is_empty() { "." } else { &raw_repo }, repos);
         let check = match cmd_kind.as_str() {
             "git_status" | "status" => ProjectCheck::GitStatus,
             "node_build" | "build" => ProjectCheck::NodeBuild,

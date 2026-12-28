@@ -142,12 +142,25 @@ impl ShellSession {
                 self.queue_readiness(),
                 self.verbosity.label()
             ));
+            if let Some(context) = &self.workspace_context {
+                out.push_str(&format!(
+                    "Session workspace: {} | branch {} | {} recent turn(s)\n",
+                    context.target().display(),
+                    context.branch.as_deref().unwrap_or("-"),
+                    self.conversation_turns.len()
+                ));
+            } else {
+                out.push_str(&format!(
+                    "Session workspace: - | {} recent turn(s)\n",
+                    self.conversation_turns.len()
+                ));
+            }
             let outcome = self.queue_outcome()?;
             out.push_str(&format!(
                 "{}\n",
                 Self::format_queue_outcome(outcome.as_ref())
             ));
-            return Ok(ShellAction::Continue(out));
+            return Ok(ShellAction::Continue(self.redact_text(&out)?));
         }
         let number = crate::start::parse_issue_number(numbers[0])?;
         let offline = offline_count > 0;

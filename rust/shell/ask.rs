@@ -3,6 +3,7 @@ use crate::json::Value;
 use crate::planning::intake::{self, Kind, Requirements};
 use crate::shell::agent::{is_direct_file_creation_request, model_read_only_command};
 use crate::shell::delivery::LocalDelivery;
+use crate::shell::dispatch::compound_workspace_text;
 use crate::shell::observer::ShellLiveObserver;
 use crate::shell::permissions::PendingPermission;
 use crate::shell::render::ansi_paint;
@@ -50,7 +51,7 @@ impl ShellSession {
         let mut transport =
             crate::llm::http::HttpTransport::new().map_err(|failure| *failure.error)?;
         let token = self.cancellation.token();
-        let root = self.current_root();
+        let root = self.ask_target_root(text);
         let effective_text = if !reqs.explicit || reqs.files.is_empty() {
             let discovered = auto_discover_question_files(&root, text);
             if discovered.is_empty() {
@@ -81,8 +82,16 @@ impl ShellSession {
     }
 
     pub(super) async fn run_queued_ask(&mut self, text: &str) -> Result<String, Error> {
+        if compound_workspace_text(text)
+            && let Some(request) = crate::shell::local_tasks::Request::parse(&self.cwd, text)?
+        {
+            self.last_ask_text = Some(text.to_owned());
+            self.pending_permission_ask = Some(text.to_owned());
+            return self.request_permission(PendingPermission::Workspace(request));
+        }
         if let Some(request) = local_copy::Request::parse(&self.cwd, text)? {
             self.last_ask_text = Some(text.to_owned());
+            self.pending_permission_ask = Some(text.to_owned());
             return self.request_permission(PendingPermission::Copy(request));
         }
         self.run_ask_text(text).await
@@ -93,6 +102,32 @@ impl ShellSession {
     }
 
     pub(super) async fn run_ask_text_mode(
+        &mut self,
+        text: &str,
+        mode: AskMode,
+    ) -> Result<String, Error> {
+        let revision = self.conversation_revision;
+        let result = self.run_ask_text_mode_inner(text, mode).await;
+        match &result {
+            Ok(output)
+                if self.conversation_revision == revision && self.pending_permission.is_none() =>
+            {
+                self.remember_turn(text, "ask", output, self.active_workspace_name())?;
+            }
+            Err(error) => {
+                self.remember_turn(
+                    text,
+                    "ask_failed",
+                    &format!("Ask failed: {}", error.message),
+                    self.active_workspace_name(),
+                )?;
+            }
+            _ => {}
+        }
+        result
+    }
+
+    async fn run_ask_text_mode_inner(
         &mut self,
         text: &str,
         mode: AskMode,
@@ -109,16 +144,16 @@ impl ShellSession {
         if mode != AskMode::Plan && inventory {
             return self.execute_workspace_inventory(cleaned, true).await;
         }
-        let root = self
-            .attached_repository()
-            .unwrap_or_else(|| self.current_root());
+        let root = self.ask_target_root(cleaned);
 
         let has_git = root.join(".git").exists();
         if mode == AskMode::Bare
             && !requirements.explicit
             && requirements.output_directory.is_none()
             && self.has_configured_endpoint()
-            && (!has_git || extract_referenced_project_number(cleaned).is_some())
+            && (!has_git
+                || self.workspace_context.is_some()
+                || extract_referenced_project_number(cleaned).is_some())
         {
             if let Some(output) = self.run_agentic_nlp_turn(cleaned).await? {
                 return Ok(output);

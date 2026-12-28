@@ -30,6 +30,93 @@ pub struct ConversationTurn {
     pub target_repo: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct WorkspaceContext {
+    pub(super) repository: PathBuf,
+    pub(super) requested_worktree: Option<PathBuf>,
+    pub(super) worktree: Option<PathBuf>,
+    pub(super) branch: Option<String>,
+}
+
+impl WorkspaceContext {
+    pub(super) fn ready(&self) -> bool {
+        self.worktree
+            .as_deref()
+            .unwrap_or(&self.repository)
+            .join(".git")
+            .exists()
+    }
+
+    pub(super) fn target(&self) -> &Path {
+        self.worktree
+            .as_deref()
+            .filter(|path| path.join(".git").exists())
+            .unwrap_or(&self.repository)
+    }
+
+    pub(super) fn requested_alias(&self, path: &Path) -> Option<PathBuf> {
+        let requested = self.requested_worktree.as_deref()?;
+        let selected = self.worktree.as_deref()?;
+        if same_workspace_path(selected, requested) {
+            return None;
+        }
+        let relative = relative_workspace_path(path, requested)?;
+        Some(if relative.as_os_str().is_empty() {
+            selected.to_path_buf()
+        } else {
+            selected.join(relative)
+        })
+    }
+}
+
+fn relative_workspace_path(path: &Path, base: &Path) -> Option<PathBuf> {
+    let path = paths::absolute(path).ok()?;
+    let base = paths::absolute(base).ok()?;
+    let mut actual = path.components();
+    for expected in base.components() {
+        let found = actual.next()?;
+        if cfg!(windows) {
+            if !found
+                .as_os_str()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&expected.as_os_str().to_string_lossy())
+            {
+                return None;
+            }
+        } else if found != expected {
+            return None;
+        }
+    }
+    let mut relative = PathBuf::new();
+    for component in actual {
+        relative.push(component.as_os_str());
+    }
+    Some(relative)
+}
+
+pub(super) fn same_workspace_path(left: &Path, right: &Path) -> bool {
+    let Ok(left) = paths::absolute(left) else {
+        return false;
+    };
+    let Ok(right) = paths::absolute(right) else {
+        return false;
+    };
+    let left = left.to_string_lossy().replace('\\', "/");
+    let right = right.to_string_lossy().replace('\\', "/");
+    if cfg!(windows) {
+        left.eq_ignore_ascii_case(&right)
+    } else {
+        left == right
+    }
+}
+
+pub(super) fn safe_session_text(value: &str) -> String {
+    crate::shell::strip_vt_only(value)
+        .chars()
+        .filter(|ch| !ch.is_control() || matches!(*ch, '\n' | '\r' | '\t'))
+        .collect()
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Verbosity {
     Quiet,
@@ -93,7 +180,10 @@ pub struct ShellSession {
     pub last_ask_text: Option<String>,
     pub pending_confirm: bool,
     pub(super) workspace_plan: Option<WorkspacePlan>,
+    pub(super) workspace_context: Option<WorkspaceContext>,
+    pub(super) pending_permission_ask: Option<String>,
     pub conversation_turns: Vec<ConversationTurn>,
+    pub(super) conversation_revision: u64,
     pub loaded_context_hint_dirs: std::collections::BTreeSet<PathBuf>,
     pub auto_route_mode: String,
     pub last_route_summary: Option<String>,
@@ -225,7 +315,10 @@ impl ShellSession {
             last_ask_text: None,
             pending_confirm: false,
             workspace_plan: None,
+            workspace_context: None,
+            pending_permission_ask: None,
             conversation_turns: Vec::new(),
+            conversation_revision: 0,
             loaded_context_hint_dirs: std::collections::BTreeSet::new(),
             auto_route_mode: "auto".to_owned(),
             last_route_summary: None,
@@ -241,6 +334,61 @@ impl ShellSession {
 
     pub(super) fn current_root(&self) -> PathBuf {
         paths::resolve_project_root(&self.cwd).unwrap_or_else(|_| self.cwd.clone())
+    }
+
+    pub(super) fn active_workspace_name(&self) -> Option<String> {
+        self.workspace_context
+            .as_ref()?
+            .repository
+            .file_name()?
+            .to_str()
+            .map(str::to_owned)
+    }
+
+    pub(super) fn remember_turn(
+        &mut self,
+        user: &str,
+        tool_summary: &str,
+        assistant: &str,
+        target_repo: Option<String>,
+    ) -> Result<(), Error> {
+        if user.trim().is_empty() {
+            return Ok(());
+        }
+        let bounded = |value: &str, limit: usize| {
+            let mut chars = value.chars();
+            let text: String = chars.by_ref().take(limit).collect();
+            if chars.next().is_some() {
+                format!("{text} [truncated]")
+            } else {
+                text
+            }
+        };
+        self.conversation_turns.push(ConversationTurn {
+            user: self.redact_text(&bounded(&safe_session_text(user), 4000))?,
+            tool_summary: self.redact_text(&bounded(&safe_session_text(tool_summary), 1000))?,
+            assistant: self.redact_text(&bounded(&safe_session_text(assistant), 4000))?,
+            target_repo: target_repo
+                .map(|name| self.redact_text(&bounded(&safe_session_text(&name), 240)))
+                .transpose()?,
+        });
+        if self.conversation_turns.len() > 8 {
+            let drain = self.conversation_turns.len() - 8;
+            self.conversation_turns.drain(0..drain);
+        }
+        self.conversation_revision = self.conversation_revision.saturating_add(1);
+        Ok(())
+    }
+
+    pub(super) fn remember_permission_outcome(
+        &mut self,
+        outcome: &str,
+        target: Option<String>,
+    ) -> Result<(), Error> {
+        if let Some(ask) = self.pending_permission_ask.take() {
+            self.remember_turn(&ask, "workspace_permission", outcome, target)?;
+        }
+        Ok(())
     }
 
     pub(super) fn begin_phase(&mut self, phase: &str) -> Result<(), Error> {
