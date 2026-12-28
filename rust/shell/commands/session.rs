@@ -1,6 +1,7 @@
 use super::catalog::format_help;
 use crate::Error;
-use crate::shell::session::Verbosity;
+use crate::json::Value;
+use crate::shell::session::{Verbosity, safe_session_text};
 use crate::shell::{ShellAction, ShellSession};
 
 impl ShellSession {
@@ -105,6 +106,173 @@ impl ShellSession {
         } else {
             Ok(ShellAction::Continue(format!("{}\n", tail.join("\n"))))
         }
+    }
+
+    pub(super) fn command_session(&mut self, raw_args: &str) -> Result<ShellAction, Error> {
+        let mut words = raw_args.split_whitespace();
+        let mut status = false;
+        let mut json = false;
+        for word in words.by_ref() {
+            match word {
+                "status" if !status => status = true,
+                "--json" if !json => json = true,
+                _ => return Err(Error::type_error("Use /session [status] [--json].")),
+            }
+        }
+        let workspace = self.workspace_context.as_ref().map(|context| {
+            Value::object(vec![
+                (
+                    "repository",
+                    Value::string(&context.repository.display().to_string()),
+                ),
+                (
+                    "requestedWorktree",
+                    context
+                        .requested_worktree
+                        .as_ref()
+                        .map_or(Value::Null, |path| {
+                            Value::string(&path.display().to_string())
+                        }),
+                ),
+                (
+                    "worktree",
+                    context.worktree.as_ref().map_or(Value::Null, |path| {
+                        Value::string(&path.display().to_string())
+                    }),
+                ),
+                (
+                    "branch",
+                    context.branch.as_deref().map_or(Value::Null, Value::string),
+                ),
+                (
+                    "target",
+                    Value::string(&context.target().display().to_string()),
+                ),
+                ("ready", Value::Boolean(context.ready())),
+            ])
+        });
+        let last_ask = self
+            .last_ask_text
+            .as_deref()
+            .map(|text| self.redact_text(&safe_session_text(text)))
+            .transpose()?;
+        let last_result = self
+            .conversation_turns
+            .last()
+            .map(|turn| self.redact_text(&turn.assistant))
+            .transpose()?;
+        if json {
+            let turns = self
+                .conversation_turns
+                .iter()
+                .map(|turn| {
+                    Ok(Value::object(vec![
+                        ("user", Value::string(&self.redact_text(&turn.user)?)),
+                        (
+                            "toolSummary",
+                            Value::string(&self.redact_text(&turn.tool_summary)?),
+                        ),
+                        (
+                            "assistant",
+                            Value::string(&self.redact_text(&turn.assistant)?),
+                        ),
+                        (
+                            "targetRepo",
+                            turn.target_repo
+                                .as_deref()
+                                .map_or(Value::Null, Value::string),
+                        ),
+                    ]))
+                })
+                .collect::<Result<Vec<_>, Error>>()?;
+            let output = Value::object(vec![
+                ("id", Value::string(self.permission_store.session_id())),
+                ("memory", Value::string("process-local")),
+                ("cwd", Value::string(&self.cwd.display().to_string())),
+                ("workspace", workspace.unwrap_or(Value::Null)),
+                (
+                    "lastAsk",
+                    last_ask.map_or(Value::Null, |text| Value::string(&text)),
+                ),
+                (
+                    "lastResult",
+                    last_result.map_or(Value::Null, |text| Value::string(&text)),
+                ),
+                (
+                    "turnCount",
+                    Value::Number(self.conversation_turns.len() as f64),
+                ),
+                ("turns", Value::Array(turns)),
+            ])
+            .json();
+            return Ok(ShellAction::Continue(format!(
+                "{}\n",
+                self.redact_text(&output)?
+            )));
+        }
+        let preview = |value: &str| {
+            let lines = value
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .collect::<Vec<_>>();
+            let text = lines.join(" ");
+            if text.chars().count() > 240 {
+                if lines.len() > 1 {
+                    let head: String = text.chars().take(120).collect();
+                    let tail: String = lines
+                        .last()
+                        .copied()
+                        .unwrap_or_default()
+                        .chars()
+                        .take(120)
+                        .collect();
+                    format!("{head} ... {tail}")
+                } else {
+                    let head: String = text.chars().take(240).collect();
+                    format!("{head} ...")
+                }
+            } else {
+                text
+            }
+        };
+        let mut out = format!(
+            "Session: {} (process-local)\nCwd: {}\n",
+            self.permission_store.session_id(),
+            self.cwd.display()
+        );
+        if let Some(context) = &self.workspace_context {
+            out.push_str(&format!(
+                "Workspace: {}\nRepository: {}\nBranch: {}\n",
+                context.target().display(),
+                context.repository.display(),
+                context.branch.as_deref().unwrap_or("-")
+            ));
+            if let Some(requested) = &context.requested_worktree
+                && !crate::shell::session::same_workspace_path(requested, context.target())
+            {
+                out.push_str(&format!(
+                    "Requested worktree alias: {} (preserved; redirects to selected worktree)\n",
+                    requested.display()
+                ));
+            }
+            if !context.ready() {
+                out.push_str("Workspace warning: selected Git marker is missing; inspect before continuing.\n");
+            }
+        } else {
+            out.push_str("Workspace: -\n");
+        }
+        out.push_str(&format!(
+            "Memory: {} recent turn(s); /history is separate persisted command history.\n",
+            self.conversation_turns.len()
+        ));
+        if let Some(ask) = last_ask {
+            out.push_str(&format!("Last Ask: {}\n", preview(&ask)));
+        }
+        if let Some(result) = last_result {
+            out.push_str(&format!("Last result: {}\n", preview(&result)));
+        }
+        Ok(ShellAction::Continue(self.redact_text(&out)?))
     }
 
     pub(super) fn command_verbosity(&mut self, raw_args: &str) -> Result<ShellAction, Error> {

@@ -163,14 +163,15 @@ You have direct access to native workspace, file-delivery, verification, and Git
 - `workspace_action`: perform permissioned local Git setup (`git_init`, `git_worktree_add`), filesystem CRUD (`read`, `create`, `write`, `edit`, `delete`), directory management (`mkdir`, `copy`, `move`) and Git inspection (`git_status`). Use `elevated=true` only when the operator explicitly asks for OS elevation; Roster still requests approval, then Windows UAC or Linux/macOS sudo. Never claim Roster is read-only or that a coding seat is required for these local operations.\n\
 - `manage_project_board`: inspect a GitHub Project (`list`), or request operator approval for `plan_board`, `create_card` or `move_card`. Moving a card never closes the issue.\n\
 - `write_report`: write a Markdown report or file to disk when the user asks to generate, save, or place a report/file.\n\
-- `run_roster_command`: run read-only Roster commands (`/fleet list`, `/doctor`, `/status`, `/usage`, `/recap`, `/agents show N`, `/settings explain KEY`).\n\
+- `run_roster_command`: run read-only Roster commands (`/fleet list`, `/doctor`, `/status`, `/session`, `/usage`, `/recap`, `/agents show N`, `/settings explain KEY`).\n\
 - `start_sdlc_delivery`: trigger Roster's 3-seat isolated worktree SDLC pipeline (`planner -> coder -> reviewer`) when the user wants full worktree-isolated code delivery and test verification inside a Git repository.\n\n\
 Guidelines:\n\
 1. Ground every answer and report in real discovered repository files, manifests, workflows, and git state. Never invent placeholder templates.\n\
 2. Use `read_file`, `list_dir`, `search_text`, or `git_inspect` whenever you need file-level evidence before answering, editing, or writing a report. Do not repeat identical tool calls.\n\
 3. When asked to build or create files in a repository (such as a website, infrastructure config, test suite, or `HUMAN_ACTION_CHECKLIST.md`), ALWAYS call `write_file` to write the real files to disk on the filesystem rather than only printing code blocks in chat.\n\
 4. A GitHub Project reference permits inspection, not changes. Request board changes only when explicitly asked.\n\
-5. For a local copy, move, Git initialization or worktree/branch request, call `workspace_action` or let the native dispatcher execute it; never hand the operator shell commands instead of using the available tool. An explicit `for the next ask` scopes setup only; do not start that future implementation. Never claim a write, Git action or test passed unless its tool result confirms it.";
+5. For a local copy, move, Git initialization or worktree/branch request, call `workspace_action` or let the native dispatcher execute it; never hand the operator shell commands instead of using the available tool. An explicit `for the next ask` scopes setup only; do not start that future implementation. Never claim a write, Git action or test passed unless its tool result confirms it.\n\
+6. Treat the active session workspace as authoritative for follow-up Asks unless the operator explicitly names another repository or absolute path. Resolve relative paths and `.` against the selected worktree, not the launch directory. A preserved requested-path alias redirects to the selected worktree; never overwrite the preserved path. Use `list_dir` for directories, not file-read tools.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NlpComplexity {

@@ -2,13 +2,11 @@ use super::input::{Report, TurnInput};
 use super::tools::ToolActivity;
 use crate::json::Value;
 use crate::shell::workspace::in_requested_directory;
-use crate::shell::{
-    ConversationTurn, ShellSession, render_markdown_as_html_report, resolve_inventory_target_path,
-};
+use crate::shell::{ShellSession, render_markdown_as_html_report};
 use crate::state::secure;
 use crate::{Error, domain};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub(super) fn synthesis_request(user_context: &str, messages: &[Value]) -> Value {
     let mut collected_tool_evidence = String::new();
@@ -81,6 +79,12 @@ impl ShellSession {
         let Some(reply) = final_text else {
             if !command_outputs.is_empty() {
                 let joined = command_outputs.join("\n");
+                self.remember_turn(
+                    input.user_text,
+                    &tool_trace.join(", "),
+                    &joined,
+                    self.turn_target_repo(input),
+                )?;
                 domain::put(&mut self.display, "state", Value::string("passed"))?;
                 return self.redact_text(&joined).map(Some);
             }
@@ -108,21 +112,31 @@ impl ShellSession {
             header.push('\n');
         }
 
-        let summary_snip: String = reply.chars().take(4000).collect();
-        self.conversation_turns.push(ConversationTurn {
-            user: input.user_text.to_owned(),
-            tool_summary: tool_trace.join(", "),
-            assistant: summary_snip,
-            target_repo: input.matched_repos.first().map(|repo| repo.name.clone()),
-        });
-        if self.conversation_turns.len() > 8 {
-            let drain_count = self.conversation_turns.len() - 8;
-            self.conversation_turns.drain(0..drain_count);
-        }
+        self.remember_turn(
+            input.user_text,
+            &tool_trace.join(", "),
+            &reply,
+            self.turn_target_repo(input),
+        )?;
 
         domain::put(&mut self.display, "state", Value::string("passed"))?;
         let combined = format!("{header}{reply}\n");
         Ok(Some(self.redact_text(&combined)?))
+    }
+
+    fn turn_target_repo(&self, input: &TurnInput<'_>) -> Option<String> {
+        let matched = input.matched_repos.first()?;
+        if let Some(context) = &self.workspace_context
+            && (crate::shell::session::same_workspace_path(
+                Path::new(&matched.path),
+                &context.repository,
+            ) || context.worktree.as_deref().is_some_and(|path| {
+                crate::shell::session::same_workspace_path(Path::new(&matched.path), path)
+            }))
+        {
+            return self.active_workspace_name();
+        }
+        Some(matched.name.clone())
     }
 
     fn finish_report(
@@ -187,8 +201,7 @@ impl ShellSession {
             } else {
                 "COMPLIANCE_REPORT.md".to_owned()
             };
-            let mut target_path =
-                resolve_inventory_target_path(user_text, &self.cwd, &self.environment);
+            let mut target_path = self.resolve_session_report_path(user_text);
             if target_path.file_name().and_then(|n| n.to_str())
                 == Some("DEV_DRIVES_AND_REPOSITORIES.md")
                 && !user_text

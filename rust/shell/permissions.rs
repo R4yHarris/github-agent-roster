@@ -1,12 +1,12 @@
 use crate::json::Value;
-use crate::shell::session::Verbosity;
+use crate::shell::session::{Verbosity, WorkspaceContext};
 use crate::shell::terminal::{
     LiveRunInputGuard, PermissionChoice, PermissionOptions, flush_permission_input,
     permission_hint, permission_menu,
 };
 use crate::shell::{
-    ConversationTurn, ShellSession, delete_or_close_github_project_board,
-    is_protected_agent_edit_path, local_copy, local_tasks,
+    ShellSession, delete_or_close_github_project_board, is_protected_agent_edit_path, local_copy,
+    local_tasks,
 };
 use crate::state::secure;
 use crate::{Error, domain, paths};
@@ -376,6 +376,10 @@ impl ShellSession {
             let decision = self.resolve_pending()?;
             if decision.effect == Effect::Deny {
                 self.pending_permission = None;
+                self.remember_permission_outcome(
+                    "Permission denied; no workspace action executed.",
+                    self.active_workspace_name(),
+                )?;
                 return Err(Error::new(
                     "PermissionDenied",
                     format!("Denied: {} ({})", decision.reason, decision.source),
@@ -386,7 +390,17 @@ impl ShellSession {
             .pending_permission
             .take()
             .ok_or_else(|| Error::type_error("No pending permission request."))?;
+        if !matches!(
+            &action,
+            PendingPermission::Copy(_) | PendingPermission::Workspace(_)
+        ) {
+            self.pending_permission_ask = None;
+        }
         if !choice.allows() {
+            self.remember_permission_outcome(
+                "Permission denied; no workspace action executed.",
+                self.active_workspace_name(),
+            )?;
             return Ok(
                 "Denied. No action taken. Adjust the request and try again if needed.\n".to_owned(),
             );
@@ -420,6 +434,7 @@ impl ShellSession {
         };
         let result = match action {
             PendingPermission::Copy(request) => {
+                let target = request.target().to_path_buf();
                 let progress = self.live_output && self.verbosity != Verbosity::Quiet;
                 if progress {
                     eprintln!("Checking local repository and destination...");
@@ -441,12 +456,23 @@ impl ShellSession {
                     }
                 };
                 result
-                    .map_err(|e| Error::new("CopyError", format!("Local copy interrupted: {e}")))?
+                    .map_err(|e| Error::new("CopyError", format!("Local copy interrupted: {e}")))
+                    .and_then(|result| result)
+                    .map(|output| local_tasks::WorkspaceResult {
+                        output,
+                        context: target.join(".git").exists().then_some(WorkspaceContext {
+                            repository: target,
+                            requested_worktree: None,
+                            worktree: None,
+                            branch: None,
+                        }),
+                    })
             }
             PendingPermission::Workspace(request) => {
                 let source = crate::cancel::CancellationSource::default();
                 let token = source.token();
-                let mut worker = tokio::task::spawn_blocking(move || request.execute(&token));
+                let mut worker =
+                    tokio::task::spawn_blocking(move || request.execute_with_context(&token));
                 let result = tokio::select! {
                     result = &mut worker => result,
                     signal = tokio::signal::ctrl_c() => {
@@ -459,25 +485,56 @@ impl ShellSession {
                         result
                     }
                 };
-                result.map_err(|e| {
-                    Error::new(
-                        "WorkspaceError",
-                        format!("Local workspace action interrupted: {e}"),
-                    )
-                })?
+                result
+                    .map_err(|e| {
+                        Error::new(
+                            "WorkspaceError",
+                            format!("Local workspace action interrupted: {e}"),
+                        )
+                    })
+                    .and_then(|result| result)
             }
-            PendingPermission::Shell(command) => self.execute_bang_shell_command(&command),
+            PendingPermission::Shell(command) => {
+                self.execute_bang_shell_command(&command).map(|output| {
+                    local_tasks::WorkspaceResult {
+                        output,
+                        context: None,
+                    }
+                })
+            }
             PendingPermission::DeleteProject { owner, number } => {
-                delete_or_close_github_project_board(&owner, number, true)
+                delete_or_close_github_project_board(&owner, number, true).map(|output| {
+                    local_tasks::WorkspaceResult {
+                        output,
+                        context: None,
+                    }
+                })
             }
         };
-        match (recorded, result) {
-            (Some(grant), Ok(output)) => Ok(format!(
-                "Recorded {} permission {} (exact action only).\n{output}",
-                grant.scope.label(),
-                grant.short_id()
-            )),
-            (_, result) => result,
+        match result {
+            Ok(result) => {
+                if let Some(context) = result.context {
+                    self.workspace_context = Some(context);
+                }
+                self.remember_permission_outcome(&result.output, self.active_workspace_name())?;
+                if let Some(grant) = recorded {
+                    Ok(format!(
+                        "Recorded {} permission {} (exact action only).\n{}",
+                        grant.scope.label(),
+                        grant.short_id(),
+                        result.output
+                    ))
+                } else {
+                    Ok(result.output)
+                }
+            }
+            Err(error) => {
+                self.remember_permission_outcome(
+                    &format!("Action failed: {}", error.message),
+                    self.active_workspace_name(),
+                )?;
+                Err(error)
+            }
         }
     }
 
@@ -669,12 +726,12 @@ impl ShellSession {
         }
         let clipped: String = combined.chars().take(12_000).collect();
         let redacted = self.redact_text(&clipped)?;
-        self.conversation_turns.push(ConversationTurn {
-            user: format!("!{cmd_str}"),
-            tool_summary: format!("shell_escape (exit {code})"),
-            assistant: redacted.trim().to_owned(),
-            target_repo: None,
-        });
+        self.remember_turn(
+            &format!("!{cmd_str}"),
+            &format!("shell_escape (exit {code})"),
+            redacted.trim(),
+            None,
+        )?;
         if !output.status.success() {
             return Err(Error::new(
                 "CommandError",
@@ -700,6 +757,10 @@ pub(super) async fn settle_permission(session: &mut ShellSession) -> Result<bool
     let decision = session.resolve_pending()?;
     if decision.effect == Effect::Deny {
         session.pending_permission = None;
+        session.remember_permission_outcome(
+            "Permission denied; no workspace action executed.",
+            session.active_workspace_name(),
+        )?;
         eprintln!("Denied: {} ({})", decision.reason, decision.source);
         domain::put(&mut session.display, "state", Value::string("blocked"))?;
         return Ok(false);

@@ -3,27 +3,32 @@ use super::context::{
     extract_requested_deliverable_files,
 };
 use crate::json::Value;
-use crate::shell::workspace::wants_html_report;
+use crate::shell::session::same_workspace_path;
+use crate::shell::workspace::{
+    direct_named_repositories, explicit_repository_hint, explicit_target_repositories,
+    inspect_git_repo, mentions_name, mentions_path, wants_html_report,
+};
 use crate::shell::{
     ConversationTurn, DriveEntry, RepoEntry, ShellSession, deep_inspect_repositories,
     discover_drives, discover_repositories,
 };
+use std::path::Path;
 
 #[derive(PartialEq, Eq)]
-pub(super) enum Report {
+pub(in crate::shell) enum Report {
     None,
     Markdown,
     Html,
 }
 
-pub(super) struct TurnInput<'a> {
-    pub(super) user_text: &'a str,
-    pub(super) repos: Vec<RepoEntry>,
-    pub(super) matched_repos: Vec<RepoEntry>,
-    pub(super) evidence: String,
-    pub(super) prompt: String,
-    pub(super) deliverables: Vec<String>,
-    pub(super) report: Report,
+pub(in crate::shell) struct TurnInput<'a> {
+    pub(in crate::shell) user_text: &'a str,
+    pub(in crate::shell) repos: Vec<RepoEntry>,
+    pub(in crate::shell) matched_repos: Vec<RepoEntry>,
+    pub(in crate::shell) evidence: String,
+    pub(in crate::shell) prompt: String,
+    pub(in crate::shell) deliverables: Vec<String>,
+    pub(in crate::shell) report: Report,
 }
 
 impl TurnInput<'_> {
@@ -38,7 +43,7 @@ impl TurnInput<'_> {
         }
     }
 
-    pub(super) fn messages(&self, history: &[ConversationTurn]) -> Vec<Value> {
+    pub(in crate::shell) fn messages(&self, history: &[ConversationTurn]) -> Vec<Value> {
         let mut messages = vec![Value::object(vec![
             ("role", Value::string("system")),
             ("content", Value::string(NLP_ORCHESTRATOR_SYSTEM_PROMPT)),
@@ -64,16 +69,114 @@ impl TurnInput<'_> {
 }
 
 impl ShellSession {
-    pub(super) fn agent_input<'a>(&self, user_text: &'a str) -> TurnInput<'a> {
-        self.agent_progress(&format!(
-            "Inspecting workspace & discovering repositories ({})...",
-            self.cwd.display()
-        ));
-        let drives = discover_drives(&self.cwd, &self.environment);
-        let mut repos = discover_repositories(&self.cwd, &self.environment);
+    fn session_repositories(&self) -> Vec<RepoEntry> {
+        let Some(context) = &self.workspace_context else {
+            return Vec::new();
+        };
+        let mut repos = Vec::new();
+        if let Some(path) = context
+            .worktree
+            .as_deref()
+            .filter(|path| path.join(".git").exists())
+        {
+            repos.push(inspect_git_repo(path, path.join(".git").is_file()));
+        }
+        if context.repository.join(".git").exists()
+            && !repos
+                .iter()
+                .any(|repo| same_workspace_path(Path::new(&repo.path), &context.repository))
+        {
+            repos.push(inspect_git_repo(&context.repository, false));
+        }
+        repos
+    }
+
+    pub(in crate::shell) fn agent_input<'a>(&self, user_text: &'a str) -> TurnInput<'a> {
+        if let Some(context) = &self.workspace_context {
+            self.agent_progress(&format!(
+                "Using session workspace {} ({}); checking explicit repository references...",
+                context.target().display(),
+                context.branch.as_deref().unwrap_or("-")
+            ));
+        } else {
+            self.agent_progress(&format!(
+                "Inspecting workspace & discovering repositories ({})...",
+                self.cwd.display()
+            ));
+        }
+        let direct = if self.workspace_context.is_some() {
+            direct_named_repositories(
+                user_text,
+                &self.cwd,
+                self.workspace_context
+                    .as_ref()
+                    .map(|context| context.repository.as_path()),
+            )
+        } else {
+            Vec::new()
+        };
+        let discover = self.workspace_context.is_none()
+            || (direct.is_empty()
+                && (explicit_repository_hint(user_text)
+                    || self.workspace_context.as_ref().is_some_and(|context| {
+                        context
+                            .repository
+                            .file_name()
+                            .and_then(|name| name.to_str())
+                            .is_some_and(|name| mentions_name(user_text, name))
+                    })));
+        let drives = if discover {
+            discover_drives(&self.cwd, &self.environment)
+        } else {
+            Vec::new()
+        };
+        let mut repos = if discover {
+            discover_repositories(&self.cwd, &self.environment)
+        } else {
+            direct
+        };
         repos.sort_by_key(|r| std::cmp::Reverse(r.modified_epoch));
-        let mut matched_repos = self.targets_with_attachments(user_text, &mut repos);
-        if matched_repos.is_empty() {
+        let session_repos = self.session_repositories();
+        for repo in session_repos.iter().rev() {
+            repos.retain(|found| {
+                !same_workspace_path(Path::new(&found.path), Path::new(&repo.path))
+            });
+            repos.insert(0, repo.clone());
+        }
+        let mut matched_repos = if let Some(context) = &self.workspace_context {
+            let explicit = explicit_target_repositories(user_text, &repos);
+            let mentions_active = explicit.iter().any(|repo| {
+                same_workspace_path(Path::new(&repo.path), &context.repository)
+                    || context
+                        .worktree
+                        .as_deref()
+                        .is_some_and(|path| same_workspace_path(Path::new(&repo.path), path))
+            }) || mentions_path(user_text, &context.repository)
+                || context
+                    .worktree
+                    .as_deref()
+                    .is_some_and(|path| mentions_path(user_text, path))
+                || context
+                    .requested_worktree
+                    .as_deref()
+                    .is_some_and(|path| mentions_path(user_text, path));
+            if explicit.is_empty() || mentions_active {
+                let mut matched = session_repos.iter().take(1).cloned().collect::<Vec<_>>();
+                for repo in explicit {
+                    if !matched.iter().any(|found| {
+                        same_workspace_path(Path::new(&found.path), Path::new(&repo.path))
+                    }) {
+                        matched.push(repo);
+                    }
+                }
+                matched
+            } else {
+                explicit
+            }
+        } else {
+            self.targets_with_attachments(user_text, &mut repos)
+        };
+        if matched_repos.is_empty() && self.workspace_context.is_none() {
             if let Some(prev_repo_name) = self
                 .conversation_turns
                 .iter()
@@ -87,6 +190,9 @@ impl ShellSession {
                     matched_repos.push(found.clone());
                 }
             }
+        }
+        if self.workspace_context.is_some() && matched_repos.is_empty() {
+            matched_repos = self.targets_with_attachments(user_text, &mut repos);
         }
         let deep_initial_evidence = if !matched_repos.is_empty() {
             let names = matched_repos
@@ -205,9 +311,42 @@ impl ShellSession {
             ));
         }
 
+        let mut workspace_memory = String::new();
+        if let Some(context) = &self.workspace_context {
+            workspace_memory
+                .push_str("\nActive Session Workspace (authoritative for follow-up Asks):\n");
+            workspace_memory.push_str(&format!(
+                "- Repository: {}\n- Selected worktree: {}\n- Branch: {}\n",
+                context.repository.display(),
+                context.target().display(),
+                context.branch.as_deref().unwrap_or("-")
+            ));
+            if let Some(requested) = &context.requested_worktree
+                && !same_workspace_path(requested, context.target())
+            {
+                workspace_memory.push_str(&format!(
+                    "- Preserved requested path alias: {} (redirect to the selected worktree; never overwrite it)\n",
+                    requested.display()
+                ));
+            }
+            if !context.ready() {
+                workspace_memory.push_str(
+                    "- Selected worktree marker is missing; using the repository root until inspected.\n",
+                );
+            }
+            if let Some(turn) = self.conversation_turns.last() {
+                let preview: String = turn.assistant.chars().take(600).collect();
+                workspace_memory.push_str(&format!(
+                    "- Previous Ask: {}\n- Previous result: {}\n",
+                    turn.user, preview
+                ));
+            }
+        }
+
         format!(
-            "Current working directory: `{}`\n\nDiscovered Drives / Mounts:\n{}\n\nDiscovered Git Repositories & Worktrees (sorted newest modified first):\n{}\n\n{}{}\nUser Request:\n{}",
+            "Current working directory: `{}`\n{}\nDiscovered Drives / Mounts:\n{}\n\nDiscovered Git Repositories & Worktrees (sorted newest modified first):\n{}\n\n{}{}\nUser Request:\n{}",
             self.cwd.display(),
+            workspace_memory,
             drive_summary,
             repo_summary,
             if deep_initial_evidence.is_empty() {

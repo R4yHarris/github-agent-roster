@@ -71,6 +71,11 @@ pub(in crate::shell) fn model_read_only_command(command: &str) -> bool {
     if matches!(
         command,
         "/status"
+            | "/session"
+            | "/session status"
+            | "/session --json"
+            | "/session status --json"
+            | "/session --json status"
             | "/usage"
             | "/context"
             | "/help"

@@ -1,6 +1,8 @@
 use crate::json::Value;
-use crate::shell::agent::NLP_ORCHESTRATOR_SYSTEM_PROMPT;
-use crate::shell::workspace::{inspect_git_repo, repository_overview};
+use crate::shell::agent::{NLP_ORCHESTRATOR_SYSTEM_PROMPT, ToolActivity};
+use crate::shell::session::same_workspace_path;
+use crate::shell::terminal::PermissionChoice;
+use crate::shell::workspace::{explicit_repository_hint, inspect_git_repo, repository_overview};
 use crate::shell::{
     BoardDeliveryMode, ConversationTurn, NaturalLanguageTranslation, NlpComplexity, RepoEntry,
     ShellAction, ShellSession, apply_surgical_file_edit, apply_verified_worktree_to_repo,
@@ -12,6 +14,7 @@ use crate::shell::{
     render_markdown_as_html_report, resolve_agent_path, translate_natural_language_command,
 };
 use crate::state::files;
+use crate::text::Text;
 use crate::{Error, config, domain};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -702,5 +705,247 @@ fn board_command_and_greenfield_bootstrap_and_nlp_tools_preserve_contracts() -> 
     let rev_out = perm_session.handle_review_command("--compliance")?;
     assert!(rev_out.contains("Human-in-the-loop required; autonomous upstream PRs are prohibited"));
     let _ = fs::remove_dir_all(&perm_dir);
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn follow_up_ask_remembers_selected_worktree_and_directory_reads_recover()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = std::env::temp_dir().join(format!("roster-session-continuity-{}", files::nonce()?));
+    let source = root.join("Barberlytics");
+    let parent = root.join("destination");
+    let target = parent.join("Barberlytics");
+    let requested = target.join(".worktrees").join("rust-backend-migration");
+    let selected = target.join(".worktrees").join("rust-backend-migration-2");
+    files::create_private_directories(&source)?;
+    files::create_private_directories(&requested)?;
+    files::create_private_directories(&root.join("machine"))?;
+    fs::write(source.join("README.md"), "planning\n")?;
+    fs::write(target.join("README.md"), "planning\n")?;
+    fs::write(requested.join("preserved.txt"), "do not overwrite")?;
+    let other = root.join("other-repo");
+    files::create_private_directories(&other)?;
+    let git = std::env::var_os("ROSTER_TEST_GIT").unwrap_or_else(|| "git".into());
+    assert!(
+        std::process::Command::new(&git)
+            .current_dir(&other)
+            .args(["init", "-b", "main", "--quiet"])
+            .status()?
+            .success()
+    );
+    fs::write(other.join("README.md"), "other repository")?;
+    let env = Value::object(vec![
+        ("HOME", Value::string(&root.display().to_string())),
+        ("USERPROFILE", Value::string(&root.display().to_string())),
+        (
+            "ROSTER_MACHINE_HOME",
+            Value::string(&root.join("machine").display().to_string()),
+        ),
+    ]);
+    let mut session = ShellSession::new(&root, &root, &env, false)?;
+    session.config = config::defaults()?.as_value().clone();
+    let setup = format!(
+        "Copy the repository from \"{}\" to \"{}\" and then git init it and facilitate a worktree and branch for the next ask: Convert the backend to Rust.",
+        source.display(),
+        parent.display()
+    );
+    let card = session.dispatch_line(&setup).await?;
+    assert!(matches!(card, ShellAction::Continue(text) if text.contains("[Permission Required]")));
+    assert!(session.pending_permission.is_some());
+    let output = session
+        .decide_permission_choice(PermissionChoice::Once)
+        .await?;
+    assert!(output.contains("Created worktree"));
+    assert!(output.contains("rust-backend-migration-2"));
+    assert!(selected.join(".git").is_file());
+    assert_eq!(
+        fs::read_to_string(requested.join("preserved.txt"))?,
+        "do not overwrite"
+    );
+    assert_eq!(session.conversation_turns.len(), 1);
+    assert_eq!(session.conversation_turns[0].user, setup);
+    assert!(
+        session.conversation_turns[0]
+            .assistant
+            .contains("Created worktree")
+    );
+    assert_eq!(
+        session.conversation_turns[0].target_repo.as_deref(),
+        Some("Barberlytics")
+    );
+    assert!(session.pending_permission_ask.is_none());
+    assert!(format_help("/session").is_some_and(|help| help.contains("process-local")));
+    assert!(crate::shell::agent::model_read_only_command(
+        "/session --json"
+    ));
+    let session_text = session.dispatch_line("/session").await?;
+    assert!(
+        matches!(session_text, ShellAction::Continue(text) if text.contains("Created worktree"))
+    );
+
+    let snapshot = session.dispatch_line("/session --json").await?;
+    let ShellAction::Continue(snapshot) = snapshot else {
+        return Err("expected session snapshot".into());
+    };
+    let snapshot = crate::json::parse(&Text::from(snapshot.trim()))?;
+    assert_eq!(
+        snapshot.get("memory"),
+        Some(&Value::string("process-local"))
+    );
+    assert_eq!(snapshot.get("turnCount"), Some(&Value::Number(1.0)));
+    assert_eq!(
+        snapshot
+            .get("workspace")
+            .and_then(|value| value.get("target")),
+        Some(&Value::string(&selected.display().to_string()))
+    );
+    let status = session.dispatch_line("/status").await?;
+    assert!(
+        matches!(status, ShellAction::Continue(text) if text.contains("Session workspace:") && text.contains("rust-backend-migration-2"))
+    );
+
+    let follow_up = "Complete the migration of the entire backend and api/web services for the monorepo to Rust, maintain quality, security and no comments; deploy to a local or Azure stack via CLI and GitHub Actions. Work to completion.";
+    assert!(!explicit_repository_hint(follow_up));
+    session.last_ask_text = Some(follow_up.to_owned());
+    let input = session.agent_input(follow_up);
+    assert_eq!(input.matched_repos.len(), 1);
+    assert!(same_workspace_path(
+        Path::new(&input.matched_repos[0].path),
+        &selected
+    ));
+    assert!(
+        !input
+            .matched_repos
+            .iter()
+            .any(|repo| repo.name == "github-agent-roster")
+    );
+    assert!(input.prompt.contains("Active Session Workspace"));
+    assert!(input.prompt.contains("rust-backend-migration-2"));
+    assert!(input.prompt.contains("Previous Ask:"));
+    assert!(input.prompt.contains("Created worktree"));
+    let messages = input.messages(&session.conversation_turns);
+    assert!(messages.iter().any(|message| {
+        message
+            .get("content")
+            .and_then(Value::as_string)
+            .and_then(|text| text.to_utf8().ok())
+            .is_some_and(|text| text.contains("Copy the repository"))
+    }));
+    assert!(same_workspace_path(
+        &session.resolve_agent_target(".", &input.repos),
+        &selected
+    ));
+    assert!(same_workspace_path(
+        &session.resolve_agent_target("README.md", &input.repos),
+        &selected.join("README.md")
+    ));
+    assert!(same_workspace_path(
+        &session.resolve_agent_target(&requested.display().to_string(), &input.repos),
+        &selected
+    ));
+    assert!(same_workspace_path(
+        &session.resolve_agent_target(
+            &requested.join("README.md").display().to_string(),
+            &input.repos
+        ),
+        &selected.join("README.md")
+    ));
+    assert!(same_workspace_path(
+        &session.resolve_agent_target(
+            "Barberlytics/.worktrees/rust-backend-migration/README.md",
+            &input.repos
+        ),
+        &selected.join("README.md")
+    ));
+    assert!(same_workspace_path(
+        &session.resolve_agent_target("other-repo/README.md", &input.repos),
+        &other.join("README.md")
+    ));
+    assert!(same_workspace_path(
+        &session.resolve_target_repo_root(follow_up),
+        &selected
+    ));
+    assert!(same_workspace_path(
+        &session.resolve_target_repo_root("Update other-repo only"),
+        &other
+    ));
+
+    let mut messages = Vec::new();
+    let mut activity = ToolActivity::default();
+    let call = Value::object(vec![
+        ("id", Value::string("directory-read")),
+        (
+            "function",
+            Value::object(vec![
+                ("name", Value::string("workspace_action")),
+                (
+                    "arguments",
+                    Value::string(
+                        &Value::object(vec![
+                            ("operation", Value::string("read")),
+                            ("source", Value::string(&requested.display().to_string())),
+                        ])
+                        .json(),
+                    ),
+                ),
+            ]),
+        ),
+    ]);
+    session
+        .run_agent_tools(
+            &input,
+            &mut activity,
+            &mut messages,
+            &Value::object(Vec::new()),
+            &[call],
+            0,
+        )
+        .await?;
+    assert!(session.blocked_tool.is_none());
+    let tool = messages
+        .iter()
+        .find(|message| domain::is_text(message.get("role"), "tool"))
+        .ok_or("missing tool result")?;
+    let output = tool
+        .get("content")
+        .and_then(Value::as_string)
+        .and_then(|text| text.to_utf8().ok())
+        .ok_or("missing tool output")?;
+    assert!(output.contains("list_dir"));
+    assert!(output.contains("rust-backend-migration-2"));
+    fs::rename(selected.join(".git"), selected.join(".git.saved"))?;
+    assert!(same_workspace_path(
+        &session.resolve_agent_target(".", &input.repos),
+        &target
+    ));
+    assert!(same_workspace_path(
+        &session.resolve_agent_target(&requested.display().to_string(), &input.repos),
+        &selected
+    ));
+    let warning = session.dispatch_line("/session").await?;
+    assert!(
+        matches!(warning, ShellAction::Continue(text) if text.contains("selected Git marker is missing"))
+    );
+    fs::rename(selected.join(".git.saved"), selected.join(".git"))?;
+    let queued = session.run_queued_ask(&setup).await?;
+    assert!(queued.contains("[Permission Required]"));
+    assert_eq!(
+        session.pending_permission_ask.as_deref(),
+        Some(setup.as_str())
+    );
+    assert!(
+        session
+            .decide_permission_choice(PermissionChoice::Deny)
+            .await?
+            .contains("Denied")
+    );
+    assert!(session.conversation_turns.last().is_some_and(|turn| {
+        turn.user == setup && turn.assistant.contains("Permission denied")
+    }));
+    session.remember_turn("safe\u{1b}[31m", "tool\u{7}", "result\u{1b}[0m", None)?;
+    assert!(session.conversation_turns.last().is_some_and(|turn| {
+        turn.user == "safe" && turn.tool_summary == "tool" && turn.assistant == "result"
+    }));
+    fs::remove_dir_all(root)?;
     Ok(())
 }

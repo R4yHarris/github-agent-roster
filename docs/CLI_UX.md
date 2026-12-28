@@ -38,6 +38,11 @@ blocked; failures are not silently requeued. Resolve or retry deliberately.
 `/ask --last [--json]` inspects the last submitted Ask without running it;
 `/ask --reuse` queues an exact copy without executing it. Both are idle
 controls and never replace a pending plan or clarification.
+`/session [status] [--json]` shows the active repository, selected worktree,
+branch and bounded recent Ask/result memory. Follow-up Asks stay in that
+workspace unless they explicitly name another repository or absolute path.
+The memory is process-local; `/history` remains separate persisted command
+history. `/status` also shows the active workspace and recent-turn count.
 `/verbosity quiet` reduces narration;
 `normal` shows progress and `verbose` includes tools and streaming. For
 all controls see the [shell reference](REPL.md).
@@ -113,6 +118,11 @@ mutable Git administration and Roster-managed `.worktrees`/`.roster` state,
 and never overwrites a difference. That setup preserves an occupied default
 worktree path and uses the next numbered path, such as
 `rust-backend-migration-2`; it reports the preserved and selected paths.
+The selected path becomes this shell session's active workspace for follow-up
+Asks. A reference to the preserved default path redirects to the selected
+worktree, including descendants; it never overwrites the preserved directory. `/session` exposes
+both paths, and a directory read returns an actionable `list_dir` hint rather
+than ending the Ask.
 Fresh setup copies do not import source Git
 worktree registrations. A retry quarantines only a stale registration that is
 byte-identical to the source registration, under

@@ -15,6 +15,8 @@ use std::io::Write;
 
 #[cfg(test)]
 pub(super) use context::NLP_ORCHESTRATOR_SYSTEM_PROMPT;
+#[cfg(test)]
+pub(in crate::shell) use tools::ToolActivity;
 pub(super) use translation::{
     collect_workspace_file_map, is_direct_file_creation_request, model_read_only_command,
 };

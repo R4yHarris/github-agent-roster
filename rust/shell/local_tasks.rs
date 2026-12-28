@@ -2,6 +2,7 @@ use crate::json::Value;
 use crate::shell::elevation;
 use crate::shell::local_copy;
 use crate::shell::permissions::policy::{Action, Kind};
+use crate::shell::session::WorkspaceContext;
 use crate::state::secure;
 use crate::text::Text;
 use crate::{Error, cancel::CancellationToken, paths};
@@ -13,6 +14,11 @@ use std::process::{Command, Output};
 pub(super) struct Request {
     operations: Vec<Operation>,
     elevated: bool,
+}
+
+pub(super) struct WorkspaceResult {
+    pub(super) output: String,
+    pub(super) context: Option<WorkspaceContext>,
 }
 
 pub(super) struct ToolArgs {
@@ -966,6 +972,109 @@ impl Request {
         self.execute_inner(token)
     }
 
+    pub(super) fn execute_with_context(
+        &self,
+        token: &CancellationToken,
+    ) -> Result<WorkspaceResult, Error> {
+        let mut output = self.execute(token)?;
+        let mut context = None;
+        for operation in &self.operations {
+            match operation {
+                Operation::Copy(request) if request.target().join(".git").exists() => {
+                    context = Some(WorkspaceContext {
+                        repository: request.target().to_path_buf(),
+                        requested_worktree: None,
+                        worktree: None,
+                        branch: None,
+                    });
+                }
+                Operation::GitInit(root) => {
+                    context = Some(WorkspaceContext {
+                        repository: root.clone(),
+                        requested_worktree: None,
+                        worktree: None,
+                        branch: None,
+                    });
+                }
+                Operation::Worktree { root, branch, path } => {
+                    let mut selected = WorkspaceContext {
+                        repository: root.clone(),
+                        requested_worktree: Some(path.clone()),
+                        worktree: None,
+                        branch: Some(branch.clone()),
+                    };
+                    match registered_worktrees(root) {
+                        Ok(entries) => {
+                            let mut verification_error = None;
+                            let candidates = entries
+                                .iter()
+                                .filter(|(entry, found)| {
+                                    found.as_deref() == Some(branch.as_str())
+                                        && !same_git_path(root, entry, root)
+                                })
+                                .map(|(entry, _)| registered_path(root, entry))
+                                .filter_map(|candidate| {
+                                    if !candidate.join(".git").exists() {
+                                        return None;
+                                    }
+                                    match git_success(
+                                        &candidate,
+                                        &["rev-parse", "--is-inside-work-tree"],
+                                    ) {
+                                        Ok(true) => Some(candidate),
+                                        Ok(false) => None,
+                                        Err(error) => {
+                                            verification_error = Some(error);
+                                            None
+                                        }
+                                    }
+                                })
+                                .collect::<Vec<_>>();
+                            selected.worktree = candidates
+                                .iter()
+                                .find(|candidate| {
+                                    same_git_path(root, &candidate.display().to_string(), path)
+                                })
+                                .or_else(|| {
+                                    candidates
+                                        .iter()
+                                        .find(|candidate| within_root(root, candidate))
+                                })
+                                .cloned();
+                            if selected.worktree.is_none() {
+                                let detail = verification_error.map_or_else(
+                                    || "Git did not verify a live registration for the selected branch".to_owned(),
+                                    |error| error.message,
+                                );
+                                output.push_str(&format!(
+                                    "Session workspace warning: {detail}; inspect /session and /worktrees before continuing.\n",
+                                ));
+                            }
+                        }
+                        Err(error) => {
+                            output.push_str(&format!(
+                                "Session workspace warning: {}. Inspect /session and /worktrees before continuing.\n",
+                                error.message
+                            ));
+                        }
+                    }
+                    context = Some(selected);
+                }
+                _ => {}
+            }
+        }
+        Ok(WorkspaceResult { output, context })
+    }
+
+    pub(super) fn read_target(&self) -> Option<&Path> {
+        if self.operations.len() == 1
+            && let Some(Operation::Read(path)) = self.operations.first()
+        {
+            return Some(path);
+        }
+        None
+    }
+
     fn execute_inner(&self, token: &CancellationToken) -> Result<String, Error> {
         let mut output = Vec::new();
         let mut setup_copy = None;
@@ -1223,7 +1332,11 @@ fn registered_path(root: &Path, registered: &str) -> PathBuf {
             registered.trim_start_matches('/').replace('/', "\\")
         ));
     }
-    PathBuf::from(registered)
+    if cfg!(windows) {
+        PathBuf::from(registered.replace('/', "\\"))
+    } else {
+        PathBuf::from(registered)
+    }
 }
 
 fn within_root(root: &Path, path: &Path) -> bool {
@@ -1508,6 +1621,17 @@ fn safe_source(path: &Path) -> Result<(), Error> {
 fn read_source(path: &Path) -> Result<String, Error> {
     if protected_read_path(path) || path.components().count() <= 1 {
         return Err(Error::type_error("Refusing a protected file or root."));
+    }
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() => {
+            return Err(Error::type_error(format!(
+                "Read target is a directory: {}. Use list_dir (or /fs read on a file) instead.",
+                path.display()
+            )));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(secure::io_error("Inspect read target", path, error)),
     }
     let snapshot = secure::read(path, 512 * 1024)?.ok_or_else(|| {
         Error::new(
@@ -2796,6 +2920,10 @@ mod tests {
         assert!(run("/fs read .env").is_err());
         fs::write(root.join("agent-policy.yml"), "policy body")?;
         assert_eq!(run("/fs read agent-policy.yml")?, "policy body\n");
+        let directory = run("/fs read .").err().ok_or("directory read succeeded")?;
+        assert!(directory.message.contains("directory"));
+        assert!(directory.message.contains("list_dir"));
+        assert!(!directory.message.contains("State path"));
         fs::remove_dir_all(root)?;
         Ok(())
     }

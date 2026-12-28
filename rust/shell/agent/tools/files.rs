@@ -3,10 +3,7 @@ use super::{TurnInput, str_arg};
 use crate::domain;
 use crate::json::Value;
 use crate::shell::workspace::in_requested_directory;
-use crate::shell::{
-    RepoEntry, ShellSession, render_markdown_as_html_report, resolve_agent_path,
-    resolve_inventory_target_path,
-};
+use crate::shell::{RepoEntry, ShellSession, render_markdown_as_html_report};
 use crate::state::secure;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -14,12 +11,8 @@ use std::path::{Path, PathBuf};
 impl ShellSession {
     pub(super) fn tool_list_dir(&mut self, args: &Value, repos: &[RepoEntry]) -> String {
         let raw_path = str_arg(args, "path");
-        let target = resolve_agent_path(
-            if raw_path.is_empty() { "." } else { &raw_path },
-            &self.cwd,
-            repos,
-            &self.environment,
-        );
+        let target =
+            self.resolve_agent_target(if raw_path.is_empty() { "." } else { &raw_path }, repos);
         if let Err(error) = self.authorize_read(&target) {
             return self.block_tool(error);
         }
@@ -64,7 +57,7 @@ impl ShellSession {
         if raw_path.is_empty() {
             return Value::object(vec![("error", Value::string("Missing path"))]).json();
         }
-        let target = resolve_agent_path(&raw_path, &self.cwd, repos, &self.environment);
+        let target = self.resolve_agent_target(&raw_path, repos);
         let fname = target
             .file_name()
             .and_then(|s| s.to_str())
@@ -147,7 +140,7 @@ impl ShellSession {
             )])
             .json();
         }
-        let target = resolve_agent_path(&raw_path, &self.cwd, repos, &self.environment);
+        let target = self.resolve_agent_target(&raw_path, repos);
         if let Err(error) = self.authorize_write(&target) {
             return self.block_tool(error);
         }
@@ -179,12 +172,8 @@ impl ShellSession {
         if pattern.is_empty() {
             return Value::object(vec![("error", Value::string("Missing pattern"))]).json();
         }
-        let target = resolve_agent_path(
-            if raw_path.is_empty() { "." } else { &raw_path },
-            &self.cwd,
-            repos,
-            &self.environment,
-        );
+        let target =
+            self.resolve_agent_target(if raw_path.is_empty() { "." } else { &raw_path }, repos);
         if let Err(error) = self.authorize_read(&target) {
             return self.block_tool(error);
         }
@@ -292,7 +281,7 @@ impl ShellSession {
             )])
             .json();
         }
-        let target_path = resolve_agent_path(&raw_path, &self.cwd, repos, &self.environment);
+        let target_path = self.resolve_agent_target(&raw_path, repos);
         self.write_tool_output(target_path, &content, wrote_files, true)
     }
 
@@ -311,9 +300,9 @@ impl ShellSession {
             return Value::object(vec![("error", Value::string("Empty content"))]).json();
         }
         let target_path = if raw_path.is_empty() {
-            resolve_inventory_target_path(user_text, &self.cwd, &self.environment)
+            self.resolve_session_report_path(user_text)
         } else {
-            resolve_agent_path(&raw_path, &self.cwd, repos, &self.environment)
+            self.resolve_agent_target(&raw_path, repos)
         };
         let target_path =
             in_requested_directory(target_path, user_text, matched_repos, "REPORT.md");
