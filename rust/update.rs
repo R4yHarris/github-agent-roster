@@ -7,6 +7,64 @@ use std::process::Command as StdCommand;
 
 mod toolchain;
 
+fn update_home(environment: &Value) -> Option<PathBuf> {
+    let key = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    match config::environment_value(environment, key) {
+        Ok(Some(value)) => value
+            .to_utf8()
+            .ok()
+            .filter(|value| !value.trim().is_empty() && Path::new(value).is_absolute())
+            .map(PathBuf::from),
+        Ok(None) => std::env::var_os(key)
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute()),
+        Err(_) => None,
+    }
+}
+
+fn binary_targets(environment: &Value, fallback: Option<&Path>) -> Result<Vec<PathBuf>, Error> {
+    let configured_home = update_home(environment);
+    let home = configured_home
+        .clone()
+        .or_else(|| fallback.map(Path::to_path_buf));
+    let explicit_machine = config::environment_value(environment, "ROSTER_MACHINE_HOME")?.is_some();
+    let machine = if explicit_machine || configured_home.is_some() {
+        config::machine_config_root(Some(environment))?
+    } else {
+        None
+    }
+    .or_else(|| home.clone());
+    let mut targets = Vec::new();
+    if cfg!(windows) {
+        if let Some(machine) = machine {
+            targets.push(machine.join(".roster").join("bin").join("roster.exe"));
+        }
+        if let Some(home) = home {
+            targets.push(home.join(".dotnet").join("tools").join("roster.exe"));
+        }
+    } else {
+        if let Some(home) = &home {
+            targets.push(home.join(".local").join("bin").join("roster"));
+        }
+        if let Some(machine) = machine {
+            targets.push(machine.join(".roster").join("bin").join("roster"));
+        }
+    }
+    Ok(targets)
+}
+
+pub fn cleanup_update_backups(environment: &Value) -> Result<(), Error> {
+    #[cfg(windows)]
+    for target in binary_targets(environment, None)? {
+        if let Some(parent) = target.parent() {
+            cleanup_backup_files(parent)?;
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = environment;
+    Ok(())
+}
+
 pub fn run_self_update(
     installation: &Path,
     environment: &Value,
@@ -26,6 +84,12 @@ pub fn run_self_update(
                 install_dir.display()
             ),
         ));
+    }
+    if let Err(error) = cleanup_update_backups(environment) {
+        eprintln!(
+            "Automatic Roster backup cleanup is deferred: {}. Roster will retry.",
+            error.message
+        );
     }
     let git_bin = config::environment_value(environment, "ROSTER_GIT")
         .ok()
@@ -139,19 +203,6 @@ pub fn run_self_update(
         ));
     }
 
-    let home = config::environment_value(
-        environment,
-        if cfg!(windows) { "USERPROFILE" } else { "HOME" },
-    )
-    .ok()
-    .flatten()
-    .and_then(|t| t.to_utf8().ok())
-    .map(PathBuf::from)
-    .or_else(|| {
-        std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from)
-    })
-    .unwrap_or_else(|| install_dir.clone());
-
     let cargo = toolchain::resolve(environment)?;
     for warning in &cargo.warnings {
         eprintln!("Update toolchain: {warning}");
@@ -202,20 +253,12 @@ pub fn run_self_update(
         ));
     }
 
-    let roster_home = config::machine_config_root(Some(environment))?
-        .unwrap_or_else(|| home.clone())
-        .join(".roster");
-    let targets = if cfg!(windows) {
-        vec![
-            roster_home.join("bin").join("roster.exe"),
-            home.join(".dotnet").join("tools").join("roster.exe"),
-        ]
-    } else {
-        vec![
-            home.join(".local").join("bin").join("roster"),
-            roster_home.join("bin").join("roster"),
-        ]
-    };
+    let targets = binary_targets(environment, Some(&install_dir))?;
+    if targets.is_empty() {
+        return Err(Error::type_error(
+            "Cannot resolve an installed Roster binary destination.",
+        ));
+    }
 
     if !StdCommand::new(&built_bin)
         .arg("--version")
@@ -252,6 +295,13 @@ fn install_binary(source: &Path, destination: &Path) -> Result<(), Error> {
     secure::check_components(destination)?;
     let failure = |e| secure::io_error("Install binary", destination, e);
     fs::create_dir_all(parent).map_err(failure)?;
+    #[cfg(windows)]
+    if let Err(error) = cleanup_backup_files(parent) {
+        eprintln!(
+            "Automatic Roster backup cleanup is deferred: {}. Roster will retry.",
+            error.message
+        );
+    }
     let nonce = files::nonce()?;
     let staged = parent.join(format!("roster.{nonce}.new"));
     let mut input = fs::File::open(source).map_err(failure)?;
@@ -277,10 +327,10 @@ fn install_binary(source: &Path, destination: &Path) -> Result<(), Error> {
                 })?;
                 return Err(failure(e));
             }
-            if fs::remove_file(&backup).is_err() {
+            if let Err(error) = remove_backup(&backup) {
                 eprintln!(
-                    "Previous binary still in use; remove {} after exiting.",
-                    backup.display()
+                    "Automatic Roster backup cleanup is deferred: {}. Roster will retry.",
+                    error.message
                 );
             }
             return Ok(());
@@ -293,6 +343,115 @@ fn install_binary(source: &Path, destination: &Path) -> Result<(), Error> {
         }
     }
     result
+}
+
+#[cfg(windows)]
+fn backup_name(name: &std::ffi::OsStr) -> bool {
+    let Some(name) = name.to_str() else {
+        return false;
+    };
+    let Some(nonce) = name
+        .strip_prefix("roster.exe.")
+        .and_then(|name| name.strip_suffix(".old"))
+    else {
+        return false;
+    };
+    nonce.len() == 16 && nonce.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+#[cfg(windows)]
+fn backup_in_use(error: &std::io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(5 | 32 | 33))
+}
+
+#[cfg(windows)]
+fn remove_backup(path: &Path) -> Result<(), Error> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound || backup_in_use(&error) => {
+            Ok(())
+        }
+        Err(error) => Err(secure::io_error(
+            "Clean previous Roster binary",
+            path,
+            error,
+        )),
+    }
+}
+
+#[cfg(windows)]
+fn pe_file(path: &Path) -> Result<bool, Error> {
+    use std::io::Read;
+    secure::check_components(path)?;
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) if backup_in_use(&error) => return Ok(false),
+        Err(error) => return Err(secure::io_error("Inspect Roster binary", path, error)),
+    };
+    if secure::linked(&metadata) || !metadata.is_file() {
+        return Ok(false);
+    }
+    match paths::file_information(path) {
+        Ok(information) if information.links == 1 => {}
+        Ok(_) => {
+            return Err(Error::type_error(
+                "A Roster binary is hard-linked; automatic backup cleanup refused it.",
+            ));
+        }
+        Err(error) if matches!(error.code, Some("EACCES" | "EBUSY")) => return Ok(false),
+        Err(error) => return Err(error),
+    }
+    let mut file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if backup_in_use(&error) => return Ok(false),
+        Err(error) => return Err(secure::io_error("Open Roster binary", path, error)),
+    };
+    let mut header = [0; 2];
+    match file.read_exact(&mut header) {
+        Ok(()) => Ok(header == *b"MZ"),
+        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
+        Err(error) if backup_in_use(&error) => Ok(false),
+        Err(error) => Err(secure::io_error("Read Roster binary", path, error)),
+    }
+}
+
+#[cfg(windows)]
+fn cleanup_backup_files(parent: &Path) -> Result<(), Error> {
+    secure::check_components(parent)?;
+    if !pe_file(&parent.join("roster.exe"))? {
+        return Ok(());
+    }
+    let entries = match fs::read_dir(parent) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(secure::io_error(
+                "Read Roster binary directory",
+                parent,
+                error,
+            ));
+        }
+    };
+    let mut count = 0;
+    for entry in entries {
+        count += 1;
+        if count > 4096 {
+            return Err(Error::type_error(
+                "Roster binary directory exceeds 4096 entries; automatic backup cleanup is deferred.",
+            ));
+        }
+        let entry =
+            entry.map_err(|error| secure::io_error("Read Roster binary entry", parent, error))?;
+        if !backup_name(&entry.file_name()) {
+            continue;
+        }
+        let path = entry.path();
+        if pe_file(&path)? {
+            remove_backup(&path)?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -332,13 +491,30 @@ mod tests {
         git(&["init", "--quiet", "-b", "main"])?;
         git(&["commit", "--allow-empty", "-m", "base"])?;
         git(&["remote", "add", "origin", "."])?;
-        let env = Value::object(vec![(
-            "ROSTER_MACHINE_HOME",
-            Value::string(&root.display().to_string()),
-        )]);
+        let env = Value::object(vec![
+            (
+                "ROSTER_MACHINE_HOME",
+                Value::string(&root.display().to_string()),
+            ),
+            (
+                "USERPROFILE",
+                Value::string(&root.join("home").display().to_string()),
+            ),
+        ]);
+        #[cfg(windows)]
+        let stale = {
+            let bin = root.join(".roster").join("bin");
+            files::create_private_directories(&bin)?;
+            fs::write(bin.join("roster.exe"), b"MZcurrent")?;
+            let stale = bin.join("roster.exe.0123456789abcdef.old");
+            fs::write(&stale, b"MZold")?;
+            stale
+        };
         let mut session = ShellSession::new(&root, &install, &env, false)?;
         let current = session.dispatch_line("/update --check").await?;
         assert!(matches!(current, ShellAction::Continue(s) if s.contains("Roster is up to date")));
+        #[cfg(windows)]
+        assert!(!stale.exists());
         git(&["switch", "-c", "local"])?;
         git(&["commit", "--allow-empty", "-m", "local change"])?;
         let error = session
@@ -372,6 +548,119 @@ mod tests {
         install_binary(&src, &dest)?;
         assert_eq!(fs::read(&dest)?, b"new");
         assert_eq!(fs::read(root.join("other.old"))?, b"unrelated");
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cleanup_removes_only_owned_pe_backups_from_both_update_targets()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = std::env::temp_dir().join(format!("roster-backups-{}", files::nonce()?));
+        let machine = root.join("machine");
+        let home = root.join("home");
+        let primary = machine.join(".roster").join("bin");
+        let secondary = home.join(".dotnet").join("tools");
+        files::create_private_directories(&primary)?;
+        files::create_private_directories(&secondary)?;
+        let old = primary.join("roster.exe.0123456789abcdef.old");
+        let secondary_old = secondary.join("roster.exe.fedcba9876543210.old");
+        let unrelated = primary.join("other.old");
+        let invalid = primary.join("roster.exe.not-a-nonce.old");
+        let non_pe = primary.join("roster.exe.1111111111111111.old");
+        fs::write(&old, b"MZold")?;
+        fs::write(&secondary_old, b"MZolder")?;
+        fs::write(&unrelated, b"MZunrelated")?;
+        fs::write(&invalid, b"MZinvalid")?;
+        fs::write(&non_pe, b"not an executable")?;
+        cleanup_backup_files(&primary)?;
+        assert!(old.is_file());
+        fs::write(primary.join("roster.exe"), b"MZcurrent")?;
+        fs::write(secondary.join("roster.exe"), b"MZcurrent")?;
+        let environment = Value::object(vec![
+            (
+                "ROSTER_MACHINE_HOME",
+                Value::string(&machine.to_string_lossy()),
+            ),
+            ("USERPROFILE", Value::string(&home.to_string_lossy())),
+        ]);
+        cleanup_update_backups(&environment)?;
+        assert!(!old.exists());
+        assert!(!secondary_old.exists());
+        assert!(unrelated.is_file());
+        assert!(invalid.is_file());
+        assert!(non_pe.is_file());
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cleanup_refuses_relative_home_targets() -> Result<(), Error> {
+        let environment = Value::object(vec![("USERPROFILE", Value::string("relative-home"))]);
+        assert!(update_home(&environment).is_none());
+        assert!(binary_targets(&environment, None)?.is_empty());
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn running_executable_backup_is_deferred_then_cleaned_after_exit()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::io::Write;
+        use std::process::Stdio;
+
+        let root = std::env::temp_dir().join(format!("roster-running-backup-{}", files::nonce()?));
+        files::create_private_directories(&root)?;
+        let executable = std::env::var_os("COMSPEC").unwrap_or_else(|| "cmd.exe".into());
+        let destination = root.join("roster.exe");
+        fs::copy(executable, &destination)?;
+        let source = root.join("new.exe");
+        fs::write(&source, b"MZnew")?;
+        let mut child = StdCommand::new(&destination)
+            .arg("/q")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let mut input = child.stdin.take().ok_or("fixture stdin missing")?;
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+            if !pe_file(&destination)? {
+                return Err("running executable could not be identified".into());
+            }
+            install_binary(&source, &destination)?;
+            if fs::read(&destination)? != b"MZnew" {
+                return Err("replacement did not install".into());
+            }
+            let backups = fs::read_dir(&root)?
+                .filter_map(Result::ok)
+                .map(|entry| entry.path())
+                .filter(|path| path.file_name().is_some_and(backup_name))
+                .collect::<Vec<_>>();
+            if backups.len() != 1 || !backups[0].is_file() {
+                return Err("running backup was not preserved".into());
+            }
+            cleanup_backup_files(&root)?;
+            if !backups[0].is_file() {
+                return Err("running backup was removed before process exit".into());
+            }
+            input.write_all(b"exit\r\n")?;
+            drop(input);
+            if !child.wait()?.success() {
+                return Err("fixture process did not exit cleanly".into());
+            }
+            cleanup_backup_files(&root)?;
+            if backups[0].exists() {
+                return Err("released backup was not cleaned automatically".into());
+            }
+            Ok(())
+        })();
+        if child.try_wait()?.is_none() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        result?;
         fs::remove_dir_all(root)?;
         Ok(())
     }

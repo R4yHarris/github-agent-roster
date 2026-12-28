@@ -477,6 +477,21 @@ fn run(args: &[String]) -> Result<Output, Error> {
     {
         return github_agent_roster::shell::run_elevated_workspace(encoded).map(Output::success);
     }
+    #[cfg(windows)]
+    match environment() {
+        Ok(environment) => {
+            if let Err(error) = github_agent_roster::update::cleanup_update_backups(&environment) {
+                eprintln!(
+                    "Automatic Roster backup cleanup is deferred: {}. Roster will retry.",
+                    error.message
+                );
+            }
+        }
+        Err(error) => eprintln!(
+            "Automatic Roster backup cleanup is unavailable: {}. Roster will retry.",
+            error.message
+        ),
+    }
     let is_tty = io::stdin().is_terminal() && io::stdout().is_terminal();
     if effective_args == ["shell"]
         && !is_tty
