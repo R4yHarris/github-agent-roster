@@ -152,7 +152,7 @@ fn revision_path(environment: &Value) -> Result<Option<PathBuf>, Error> {
         .map(|root| root.join(".roster").join("installed-revision")))
 }
 
-fn installed_revision(environment: &Value) -> Result<Option<String>, Error> {
+pub(crate) fn installed_revision(environment: &Value) -> Result<Option<String>, Error> {
     let Some(path) = revision_path(environment)? else {
         return Ok(None);
     };
@@ -219,7 +219,7 @@ fn cached_update_status(installation: &Path, environment: &Value) -> (String, Op
     )
     .is_err()
     {
-        return ("skipped".to_owned(), None);
+        return ("no cache (/update --check)".to_owned(), None);
     }
     let revision = match installed_revision(environment) {
         Ok(revision) => revision.unwrap_or_else(|| "HEAD".to_owned()),
@@ -278,7 +278,7 @@ fn cached_update_status(installation: &Path, environment: &Value) -> (String, Op
             Some("Update checkout diverged from cached origin/main. Preserve work and run /update --check.".to_owned()),
         )
     } else {
-        ("skipped".to_owned(), None)
+        ("current (cached)".to_owned(), None)
     }
 }
 
@@ -433,7 +433,10 @@ mod tests {
         )?;
         git(&root, &["update-ref", "refs/remotes/origin/main", "HEAD"])?;
         let environment = Value::object(Vec::new());
-        assert_eq!(cached_update_status(&root, &environment).0, "skipped");
+        assert_eq!(
+            cached_update_status(&root, &environment).0,
+            "current (cached)"
+        );
         git(&root, &["checkout", "--quiet", "-b", "remote"])?;
         git(
             &root,

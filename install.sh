@@ -197,6 +197,13 @@ main() {
     trap - EXIT
   done
 
+  staged="$(mktemp "$ROSTER_HOME/.revision.XXXXXXXX")"
+  trap 'rm -f "$staged"' EXIT
+  git -C "$INSTALL_DIR" rev-parse HEAD > "$staged"
+  chmod 600 "$staged"
+  mv -f "$staged" "$ROSTER_HOME/installed-revision"
+  trap - EXIT
+
   SEED_SOURCE_DIR="${ROSTER_SEED_DIR:-}"
   if [ -z "$SEED_SOURCE_DIR" ] && [ -n "$SCRIPT_SOURCE_DIR" ] && [ -d "$SCRIPT_SOURCE_DIR/.roster" ]; then
     SEED_SOURCE_DIR="$SCRIPT_SOURCE_DIR/.roster"

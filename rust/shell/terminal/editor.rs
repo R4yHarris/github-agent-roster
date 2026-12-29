@@ -147,11 +147,14 @@ fn composer_cap(rows: usize) -> usize {
 }
 
 fn sensitive_command(chars: &[char]) -> bool {
-    let text = chars.iter().collect::<String>().to_ascii_lowercase();
-    let text = text.trim_start();
-    ["/auth token ", "/auth set ", "/vault set "]
-        .iter()
-        .any(|prefix| text.starts_with(prefix))
+    let text = chars.iter().collect::<String>();
+    let mut words = text.split_whitespace();
+    let (Some(command), Some(verb)) = (words.next(), words.next()) else {
+        return false;
+    };
+    (command.eq_ignore_ascii_case("/auth")
+        && (verb.eq_ignore_ascii_case("token") || verb.eq_ignore_ascii_case("set")))
+        || (command.eq_ignore_ascii_case("/vault") && verb.eq_ignore_ascii_case("set"))
 }
 
 fn inline_secret_start(chars: &[char]) -> Option<usize> {
@@ -1053,6 +1056,18 @@ mod tests {
         assert!(output.contains("/auth token PROOF"));
         assert!(!output.contains("hidden-value"));
         assert!(output.contains("************"));
+        let spaced = " /vault   set  PROOF  hidden-value";
+        let mut editor = LineEditor::new(Vec::new(), false);
+        for ch in spaced.chars() {
+            editor.insert_char(ch);
+        }
+        assert!(
+            !editor
+                .visible_chars()
+                .iter()
+                .collect::<String>()
+                .contains("hidden-value")
+        );
     }
 
     #[test]

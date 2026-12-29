@@ -1,8 +1,9 @@
 use crate::json::Value;
 use crate::paths::{self, FileInformation};
 use crate::shell::banner::run_banner_git;
-use crate::shell::{ShellAction, ShellSession, clean_display};
-use crate::state::secure;
+use crate::shell::session::AgentSnapshot;
+use crate::shell::{ShellAction, ShellSession, clean_display, format_elapsed};
+use crate::state::{redaction, secure};
 use crate::text::Text;
 use crate::{Error, domain, start};
 use std::fs;
@@ -836,8 +837,14 @@ fn child_rows(display: &Value) -> Vec<Value> {
         .collect()
 }
 
-impl ShellSession {
-    pub(super) fn command_agents(&mut self, raw_args: &str) -> Result<ShellAction, Error> {
+struct AgentView {
+    issue: Option<u64>,
+    tree: bool,
+    json: bool,
+}
+
+impl AgentView {
+    fn parse(raw_args: &str, live: bool) -> Result<Self, Error> {
         let mut json = false;
         let mut mode = None;
         let mut issue = None;
@@ -860,13 +867,59 @@ impl ShellSession {
                 }
             }
         }
-        if mode == Some("show") {
-            let number = issue.ok_or_else(|| Error::type_error(CHILD_USAGE))?;
-            return show_child(self, number, json);
+        if mode == Some("show") && issue.is_none() {
+            return Err(Error::type_error(CHILD_USAGE));
         }
-        let tree = mode == Some("tree");
-        let state = clean_display(self.display.get("state"), "idle");
-        let active = self.display.get("busy") == Some(&Value::Boolean(true))
+        Ok(Self {
+            issue,
+            tree: mode == Some("tree") || (live && mode.is_none()),
+            json,
+        })
+    }
+}
+
+impl ShellSession {
+    pub(super) fn command_agents(&mut self, raw_args: &str) -> Result<ShellAction, Error> {
+        let view = AgentView::parse(raw_args, false)?;
+        if let Some(number) = view.issue {
+            return show_child(self, number, view.json);
+        }
+        let steering = self
+            .steering_inbox
+            .lock()
+            .map_err(|_| Error::new("Error", "Cannot inspect steering notes"))?
+            .len();
+        AgentSnapshot {
+            display: &self.display,
+            last_seat: self.last_measured_seat.as_ref().and_then(|v| v.get("seat")),
+            last_worktree: self.last_worktree.as_deref(),
+            queue_count: self.ask_queue.len(),
+            queue_paused: self.queue_paused,
+            queue_readiness: &self.queue_readiness(),
+            steering,
+            config: &self.redaction_config()?,
+        }
+        .render(view, false)
+        .map(ShellAction::Continue)
+    }
+}
+
+impl AgentSnapshot<'_> {
+    pub(in crate::shell) fn live_agents(&self, raw_args: &str) -> Result<String, Error> {
+        let view = AgentView::parse(raw_args, true)?;
+        if view.issue.is_some() {
+            return Ok("Child worktree inspection is available when idle; use /agents tree while running.\n".to_owned());
+        }
+        self.render(view, true)
+    }
+
+    fn render(&self, view: AgentView, live: bool) -> Result<String, Error> {
+        let state = clean_display(
+            self.display.get("state"),
+            if live { "running" } else { "idle" },
+        );
+        let active = live
+            || self.display.get("busy") == Some(&Value::Boolean(true))
             || matches!(
                 state.as_str(),
                 "running" | "planning" | "drafting" | "testing" | "reviewing" | "waiting"
@@ -876,27 +929,29 @@ impl ShellSession {
         } else {
             "-".to_owned()
         };
-        let last_seat = self
-            .last_measured_seat
-            .as_ref()
-            .and_then(|value| value.get("seat"))
-            .map(|value| clean_display(Some(value), "-"))
-            .unwrap_or_else(|| "-".to_owned());
+        let last_seat = clean_display(self.last_seat, "-");
         let model = clean_display(self.display.get("model"), "-");
-        let worktree = self
-            .last_worktree
-            .as_ref()
-            .map(|path| path.display().to_string())
-            .unwrap_or_else(|| "-".to_owned());
-        let steering = self
-            .steering_inbox
-            .lock()
-            .map_err(|_| Error::new("Error", "Cannot inspect steering notes"))?
-            .len();
-        let queue_readiness = self.queue_readiness();
-        let queue_outcome = self.queue_outcome()?;
-        let children = child_rows(&self.display);
-        if json {
+        let observed = display_field(self.display.get("worktree"), 1024);
+        let (worktree, source) = if let Some(path) = observed.filter(|_| live) {
+            (path, "observed")
+        } else if let Some(path) = self.last_worktree.and_then(Path::to_str) {
+            (safe_text(path, 1024), "last")
+        } else {
+            ("-".to_owned(), "-")
+        };
+        let phase = clean_display(self.display.get("agentPhase"), &state);
+        let step = domain::safe_integer(self.display.get("agentStep"));
+        let elapsed = if live || self.display.get("busy") == Some(&Value::Boolean(true)) {
+            format_elapsed(
+                self.display.get("startedAt").and_then(Value::as_number),
+                crate::clock::now_milliseconds()? as f64,
+            )
+        } else {
+            "-".to_owned()
+        };
+        let queue_outcome = self.display.get("lastQueueOutcome");
+        let children = child_rows(self.display);
+        if view.json {
             let value = Value::object(vec![
                 (
                     "topology",
@@ -911,37 +966,55 @@ impl ShellSession {
                 ("seat", Value::string(&seat)),
                 ("lastSeat", Value::string(&last_seat)),
                 ("state", Value::string(&state)),
+                ("phase", Value::string(&phase)),
+                (
+                    "step",
+                    step.map_or(Value::Null, |n| Value::Number(n as f64)),
+                ),
+                ("elapsed", Value::string(&elapsed)),
                 ("model", Value::string(&model)),
                 ("worktree", Value::string(&worktree)),
+                ("worktreeSource", Value::string(source)),
+                ("stopScope", Value::string("current-run-only")),
                 (
                     "queue",
                     Value::object(vec![
-                        ("count", Value::Number(self.ask_queue.len() as f64)),
+                        ("count", Value::Number(self.queue_count as f64)),
                         ("paused", Value::Boolean(self.queue_paused)),
-                        ("readiness", Value::string(&queue_readiness)),
-                        ("lastOutcome", queue_outcome.clone().unwrap_or(Value::Null)),
+                        ("readiness", Value::string(self.queue_readiness)),
+                        ("lastOutcome", queue_outcome.cloned().unwrap_or(Value::Null)),
                     ]),
                 ),
-                ("steering", Value::Number(steering as f64)),
+                ("steering", Value::Number(self.steering as f64)),
                 ("children", Value::Array(children)),
             ]);
-            return Ok(ShellAction::Continue(format!(
+            return Ok(format!(
                 "{}\n",
-                self.redact_text(&value.json())?
-            )));
+                redaction::record(&value, self.config)?.json()
+            ));
         }
+        let step = step.map_or_else(String::new, |n| format!("Step {n}: "));
+        let worktree_label = if live && source == "last" {
+            "Last known worktree"
+        } else {
+            "Worktree"
+        };
         let mut out = format!(
-            "Agents (native sequential seats)\nTopology: planner -> coder -> reviewer\nActive: {} | {state}\nLast measured seat: {last_seat}\nModel: {model}\nWorktree: {worktree}\nQueue: {}/16 ({}) | Steering: {steering} pending\nChildren: {} observed\n",
+            "Agents (native sequential seats)\nTopology: planner -> coder -> reviewer\nActive: {} | {state}\nPhase: {step}{phase} | Elapsed: {elapsed}\nLast measured seat: {last_seat}\nModel: {model}\n{worktree_label}: {worktree}\nQueue: {}/16 ({}) | Steering: {} pending\nChildren: {} observed\n",
             if active { seat.as_str() } else { "none" },
-            self.ask_queue.len(),
-            queue_readiness,
+            self.queue_count,
+            self.queue_readiness,
+            self.steering,
             children.len(),
         );
+        let safe_outcome = queue_outcome
+            .map(|outcome| redaction::record(outcome, self.config))
+            .transpose()?;
         out.push_str(&format!(
             "{}\n",
-            Self::format_queue_outcome(queue_outcome.as_ref())
+            ShellSession::format_queue_outcome(safe_outcome.as_ref())
         ));
-        if tree {
+        if view.tree {
             if children.is_empty() {
                 out.push_str("No child waves observed in this session.\n");
             } else {
@@ -958,8 +1031,8 @@ impl ShellSession {
                 }
             }
         }
-        out.push_str("Use /status, /worktrees or /stop. No separate agent runtime or OS PID list is started.\n");
-        Ok(ShellAction::Continue(self.redact_text(&out)?))
+        out.push_str("Use /status, or /agents show N and /worktrees when idle. /stop requests cancellation of the current run only; it does not clear queued Asks or stop individual children. No separate agent runtime or OS PID list is started.\n");
+        redaction::evidence(&Text::from(out.as_str()), self.config).to_utf8()
     }
 }
 

@@ -85,7 +85,7 @@ Run `roster` with no arguments in an interactive terminal to open the
 github-agent-roster  v0.2.1
 native windows-x86_64 · powershell · D:\oss\github-agent-roster · main
 endpoint configured · qwen3.8-27b · 127.0.0.1:8000
-contracts v0.2.1-6-g0050ada · update skipped · warnings none
+contracts v0.2.1-6-g0050ada · update current (cached) · warnings none
 ───────────────────────────────────────────────────────────────────────────────
 idle │ qwen3.8-27b m │ - / 262.1k │ -
 ───────────────────────────────────────────────────────────────────────────────
@@ -145,6 +145,7 @@ All CLI subcommands below are implemented in the native Rust `roster` binary
 | `roster eval TARGET VERDICT 1-5 y\|n --local\|--post [FLAGS]` | **Working (Native Rust)** | Record a human `AI-Eval` decision (`accept`, `reject`, `rework`) locally in `.roster/evals.jsonl` or post a verified human PR comment (`--post`). |
 | `roster vault set\|list\|get NAME` | **Working (Native Rust)** | Manage AES-256-GCM encrypted secrets in `~/.roster/vault` with OS-enforced owner-only ACLs (`0700`/`0600`). `set` reads from piped stdin; `get` writes to piped stdout. |
 | `roster vault secure` | **Working (Native Rust)** | Move the vault master key to the native OS credential store, verify a round trip, and remove the adjacent file key. |
+| `roster vault status` | **Working (Native Rust)** | Inspect key storage, entry count and passkey policy without retrieving credentials. |
 | `roster identity status\|setup --id ID --key PATH [--replace]\|clear` | **Working (Native Rust)** | Configure machine-scoped GitHub App identity from an external key path. Status is offline; key contents are never stored. |
 | `roster passkey status\|verify` | **Working (Native Rust)** | Inspect native credential/passkey availability or explicitly request OS verification; Windows uses Hello, other platforms may use an operator verifier. |
 | `roster run --seat coder --runtime builtin [--skip-review]` | **Working (Native Rust)** | Execute an existing `TASK.md` in the current worktree through the bounded builtin coder and fresh read-only reviewer. |
@@ -170,7 +171,7 @@ drives help and completion. The [shell guide](docs/REPL.md) covers the
 | --- | --- | --- | --- |
 | `/help [GROUP\|COMMAND]` | `/` | **Working** | Show all command groups (`Session`, `Ask`, `Model`, `Board`, `Human`, `Settings`) or a detailed command page (`/help fleet`). |
 | `/status [N] [--offline]` | — | **Working** | Show current session state (`Issue`, `Branch`, `Seat`, `State`, `Model`, `Host`, `Effort`, `Review`, `Worktree`) or query issue `#N`. |
-| `/agents [status\|tree] [--json]` | `/processes` | **Working** | Show observed sequential seats and child issue waves, queue/steering counts, and the active worktree. Read-only; no separate agent runtime or OS PID list. |
+| `/agents [status\|tree] [--json]` | `/processes` | **Working** | Show phase, elapsed time, observed sequential seats and child waves, queue/steering counts and observed or last worktree, including during work. No separate agent runtime or OS PID list. |
 | `/history [search QUERY]` | — | **Working** | Display the last 20 secret-scrubbed commands or search the latest 20 safe matches, newest first. |
 | `/context` | — | **Working** | Show last seat context readout (`Seat`, `Provider`, `Model`, `Effort`, `Input`, `Output`, `Context max`, `Finish reason`, `Pack budget`). |
 | `/usage` | — | **Working** | Show token usage, cached tokens, tool calls, elapsed time, and thinking state. |
@@ -189,16 +190,17 @@ drives help and completion. The [shell guide](docs/REPL.md) covers the
 | Command | Aliases | Status | Description & Example |
 | --- | --- | --- | --- |
 | `/ask TEXT` (or bare `TEXT`) | — | **Working** | Classify and plan an Ask in `.roster/asks/` with live streaming (`phase`, `tool`, `delta`, `wait`, `verdict`) and live pinned status rail updates, printing the `Task summary` (`Outcome`, `Allowed files`, `Checks`), artifact paths, and `roster run --ask-file` command, or saving a clarification checkpoint. |
+| `/ask --last\|--turns\|--turn N` | `--json` | **Working** | Inspect retained Asks without execution. `/ask --reuse [N] [--steer]` copies one to the queue or steering inbox. |
 | `/question [--files P --] TEXT` | — | **Working** | Answer a read-only scoped repository question without creating a worktree or writing files. |
 | `/btw QUESTION` | — | **Working** | Ask a single-turn, tool-free side question about the active task (`TASK.md`, `PLAN.md`, `REVIEW.md`). |
 | `/clarify [show\|cancel\|continue\|TEXT]` | — | **Working** | Inspect, cancel, or resume a pending private clarification checkpoint with explicit Allowed Files. |
 | `/plan TEXT` | — | **Working** | Preview a private draft (`TASK.md` and `RECIPE.yml` for slices, `PLAN.md` for larger work). Enter accepts a bounded slice; `/stop` keeps the draft without application writes. |
-| `/queue [TEXT\|list [--json]\|show N\|edit N TEXT\|duplicate N\|recall N\|next N\|move FROM TO\|drop N\|pause\|resume\|run\|clear]` | `/qs` | **Working** | Manage 16 session Asks. Recall prefills without executing; Shift+Left recalls #1 from an empty editor. Enter starts a ready Ask; `/queue run` explicitly starts one even while paused. |
+| `/queue [TEXT\|list [--json]\|show N\|edit N TEXT\|duplicate N\|recall N\|steer N\|next N\|move FROM TO\|drop N\|pause\|resume\|run\|clear]` | `/qs` | **Working** | Manage 16 session Asks. List, show, pause and resume work live. Recall prefills without executing; Shift+Left recalls #1 from an empty editor. Enter starts a ready Ask; `/queue run` explicitly starts one even while paused. |
 | `/copyrepo SOURCE DESTINATION` | | **Working** | Copy a standalone local Git repository into a new directory with explicit, optionally recorded approval and byte verification. |
 | `/permissions [status\|rules\|list\|dirs\|sandbox\|mode MODE\|allow RULE\|ask RULE\|deny RULE\|test ACTION TARGET [--json]\|remove ID\|revoke ID\|clear SCOPE\|reset]` | `/permission` | **Working** | Inspect typed allow/ask/deny rules and exact grants, evaluate without execution, and revoke by scope. No blanket approvals or automatic privilege elevation. |
 | `/directory [list\|add PATH [--read-only\|--write] [--scope session\|project\|machine]\|remove PATH\|ID]` | `/add-dir` | **Working** | Grant bounded external read or read/write access. A directory grant never grants shell, elevation, network or publication authority. |
 | `/verbosity [quiet\|normal\|verbose]` | | **Working** | Choose results, progress, or detailed tools and streaming output for this session. |
-| `/remediate [TEST ...]` | — | **Working** | Build a test-only remediation task and select the largest-context fleet profile. |
+| `/remediate [TEST ...]` | — | **Working** | Build a test-only remediation task and request approval for the largest-context fleet profile. |
 | `/publish [SUBJECT] [--model ID]` | — | **Preview only** | Print publication metadata and the App SDK command. Does not verify, stage, commit, push or open a PR. |
 | `/map` | — | **Working** | Generate a bounded ($\le 80$ lines) filename-only `.roster/map.md` in the active worktree and register it in `.git/info/exclude`. |
 | `/checkpoints` | — | **Working** | List recorded product checkpoints (`number \| seat \| status \| time`) in the active worktree. |
@@ -207,7 +209,7 @@ drives help and completion. The [shell guide](docs/REPL.md) covers the
 | `/recap` | — | **Working** | Print a one-line recap (`Outcome \| Files \| Last test \| Review \| Finish reason`) from the active worktree's artifacts. |
 | `/worktrees` | — | **Working** | List registered issue worktrees (`path \| branch \| seat \| status`) from `git worktree list`. |
 | `/stop` | — | **Working** | Cancel an active run or pending confirmation. |
-| `/steer [TEXT\|list [--json]\|show N\|edit N TEXT\|drop N\|clear]` | — | **Scoped** | Add or inspect notes for the next coder turn without interrupting a request or widening `TASK.md` scope. Edit/drop while idle; list/show/clear remain available live. |
+| `/steer [TEXT\|list [--json]\|show N\|edit N TEXT\|queue N\|drop N\|clear]` | — | **Scoped** | Guide the next coder turn or model decision without widening `TASK.md` scope. Edit/drop or move to the queue while idle; list/show/clear work live. |
 | `/run [N]` | — | **Working** | Run a saved Ask or use open issue `N` as local input. Verified consumer outputs are applied locally by default. Use `--review-before-post` with an issue to retain them only in its worktree. |
 | `/retry` | — | **Working** | Retry the saved Ask, or the last Ask text if no draft exists. Does not accept a pending plan or guarantee worktree reuse. |
 | `/review` | — | **Inspection** | Show repository contribution requirements and any saved reviewer report. Does not run a fresh reviewer. |
@@ -252,11 +254,12 @@ drives help and completion. The [shell guide](docs/REPL.md) covers the
 | `/update [--check]` | — | **Working** | Check the source checkout or rebuild and replace the installed native executable. Restart the shell to use the new binary. |
 | `/auth status` | — | **Working** | Inspect credential availability without printing secrets. Presence does not grant permissions. |
 | `/identity [status\|setup --id ID --key PATH [--replace]\|clear]` | — | **Working** | Configure machine GitHub App identity from an external key path; mutations are permissioned. |
-| `/passkey [status\|verify]` | — | **Working** | Inspect or explicitly verify native passkey/OS credential access; verification is process-local. |
+| `/passkey [status\|verify\|forget]` | — | **Working** | Inspect, verify or forget session-local OS verification without deleting credentials. |
 | `/doctor [warm\|copilot\|openshell [FLAGS]]` | — | **Working** | Run offline prerequisite checks (`/doctor`), probe `/v1/models` with the configured request timeout (`/doctor warm`), or run offline Copilot/OpenShell diagnostics (`/doctor copilot`, `/doctor openshell`). |
 | `/config [path\|set KEY VALUE]` | — | **Working** | Display redacted `.roster/config.yml`, print its path (`/config path`), or update effort, context budget, process toggles, or explicit OpenShell fields. Sensitive OpenShell changes ask for approval. |
-| `/settings [status\|path\|set KEY VALUE] [--json]` | — | **Working** | Show grouped effective model, profile, effort, context, queue, permission and OpenShell values. Sensitive OpenShell changes ask for approval. |
-| `/vault [list\|get NAME\|set NAME\|secure]` | — | **Working** | List stored secret names, verify presence without printing the secret, prompt with hidden input, or migrate the master key to the OS credential store (`/vault secure`). |
+| `/settings [status\|path\|explain KEY\|set KEY VALUE] [--json]` | — | **Working** | Inspect effective settings, scope and permissions. Sensitive OpenShell changes ask for approval. |
+| `/settings assist [REQUEST]` | `/settings propose KEY VALUE` for direct review | **Working** | Get offline setup guidance or request one typed model suggestion. Changes need fresh operator consent. [Supported settings](docs/NEXT_GENERATION_CLI.md#settings-and-modelhardware-sources). |
+| `/vault [status\|list\|get NAME\|set NAME\|secure]` | — | **Working** | Inspect storage, list names, verify presence without printing a secret, prompt with hidden input, or migrate the master key to the OS credential store. |
 
 ---
 

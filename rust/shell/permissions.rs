@@ -200,6 +200,25 @@ pub(super) fn validate_output_path(path: &Path) -> Result<(), Error> {
 }
 
 impl ShellSession {
+    fn grant_options(&self, options: PermissionOptions) -> Result<PermissionOptions, Error> {
+        if self.passkey_pending()? {
+            return Ok(PermissionOptions {
+                session: false,
+                permanent: false,
+            });
+        }
+        Ok(options)
+    }
+
+    pub(super) fn pending_options(&self) -> Result<PermissionOptions, Error> {
+        self.grant_options(
+            self.pending_permission
+                .as_ref()
+                .ok_or_else(|| Error::type_error("No pending permission request."))?
+                .options(),
+        )
+    }
+
     pub(super) fn evaluate_actions(&mut self, actions: &[Action]) -> Result<Decision, Error> {
         self.permission_rules.refresh()?;
         let mut decisions = actions
@@ -331,7 +350,7 @@ impl ShellSession {
                 "Cannot display the entire request safely. No action taken.",
             ));
         }
-        let options = action.options();
+        let options = self.grant_options(action.options())?;
         let actions = action.actions();
         let key = action.key(&self.cwd);
         let mut decision = self.evaluate_actions(&actions)?;
@@ -350,15 +369,15 @@ impl ShellSession {
             flush_permission_input()?;
         }
         self.pending_permission = Some(action);
-        let card = permission_card(&description, &actions, &decision, &self.cwd);
+        let mut card = permission_card(&description, &actions, &decision, &self.cwd);
         if decision.effect == Effect::Deny {
             return Ok(format!("\n[Permission Denied]\n{card}\n"));
         }
         if decision.effect == Effect::Allow {
-            return Ok(format!(
-                "\n[Permission Granted]\n{card}\nSource: {}\n",
-                decision.source
-            ));
+            return Ok(format!("\n[Permission Granted]\n{card}\n"));
+        }
+        if !options.session {
+            card.push_str("\nTo save a grant, deny, run /passkey verify, then repeat the action.");
         }
         Ok(format!(
             "\n[Permission Required]\n{card}\n{}\n",
@@ -423,6 +442,7 @@ impl ShellSession {
         }
         let recorded = match choice {
             PermissionChoice::Session => {
+                self.require_passkey()?;
                 if !action.options().session {
                     return Err(Error::type_error(
                         "Session approval is unavailable for this action.",
@@ -435,6 +455,7 @@ impl ShellSession {
                 )?)
             }
             PermissionChoice::Permanent => {
+                self.require_passkey()?;
                 if !action.options().permanent {
                     return Err(Error::type_error(
                         "Permanent approval is unavailable for this action.",
@@ -572,7 +593,10 @@ impl ShellSession {
             action,
             &description,
             &project_check_key(name, root)?,
-            permanent,
+            PermissionOptions {
+                session: true,
+                permanent,
+            },
             scope.as_deref(),
         )
     }
@@ -586,8 +610,24 @@ impl ShellSession {
             action,
             description,
             &operation_key(description),
-            false,
+            PermissionOptions {
+                session: true,
+                permanent: false,
+            },
             None,
+        )
+    }
+
+    pub(super) fn approve_once(&mut self, action: Action, description: &str) -> Result<(), Error> {
+        self.approve_action_key(
+            action,
+            description,
+            "",
+            PermissionOptions {
+                session: false,
+                permanent: false,
+            },
+            Some("This proposal needs a new decision. No grant will be saved."),
         )
     }
 
@@ -596,7 +636,7 @@ impl ShellSession {
         action: Action,
         description: &str,
         key: &str,
-        permanent: bool,
+        options: PermissionOptions,
         scope_note: Option<&str>,
     ) -> Result<(), Error> {
         self.cancellation.token().check()?;
@@ -609,7 +649,13 @@ impl ShellSession {
             ));
         }
         let mut decision = self.evaluate_actions(std::slice::from_ref(&action))?;
-        if decision.effect == Effect::Ask && decision.source == "default" {
+        if !options.session && decision.effect != Effect::Deny {
+            decision = Decision::new(
+                Effect::Ask,
+                "operator confirmation",
+                "this action requires explicit one-time approval",
+            );
+        } else if decision.effect == Effect::Ask && decision.source == "default" {
             self.permission_store.refresh()?;
             if let Some(grant) = self.permission_store.matching(key) {
                 decision = Decision::new(
@@ -632,79 +678,55 @@ impl ShellSession {
             }
             return self.cancellation.token().check();
         }
-        flush_permission_input()?;
+        let locked = options.session && self.passkey_pending()?;
+        let options = self.grant_options(options)?;
         let queue = self
             .live_reader
             .take()
             .map(|reader| reader.live_queue.clone());
-        let options = PermissionOptions {
-            session: true,
-            permanent,
-        };
-        println!(
-            "\n[Permission Required]\n{}{}\n{}",
-            permission_card(
-                description,
-                std::slice::from_ref(&action),
-                &decision,
-                &self.cwd
-            ),
-            scope_note.map_or_else(String::new, |note| format!("\n{note}")),
-            permission_hint(options)
-        );
-        let choice = match permission_menu(options) {
-            Ok(choice) => choice,
-            Err(error) => {
-                if let Some(queue) = queue {
-                    self.live_reader = LiveRunInputGuard::enter(self, queue)?;
-                }
-                return Err(error);
+        let result = (|| {
+            flush_permission_input()?;
+            println!(
+                "\n[Permission Required]\n{}",
+                permission_card(
+                    description,
+                    std::slice::from_ref(&action),
+                    &decision,
+                    &self.cwd
+                )
+            );
+            if locked {
+                println!("To save a grant, deny, run /passkey verify, then repeat the action.");
+            } else if let Some(note) = scope_note {
+                println!("{note}");
             }
-        };
-        if !choice.allows() {
-            if let Some(queue) = queue {
-                self.live_reader = LiveRunInputGuard::enter(self, queue)?;
-            }
-            return Err(Error::new(
-                "PermissionDenied",
-                "Denied. Requested operation not performed.",
-            ));
-        }
-        if matches!(
-            choice,
-            PermissionChoice::Session | PermissionChoice::Permanent
-        ) {
-            let scope = if choice == PermissionChoice::Permanent {
-                if !permanent {
-                    if let Some(queue) = queue {
-                        self.live_reader = LiveRunInputGuard::enter(self, queue)?;
-                    }
-                    return Err(Error::type_error(
-                        "Permanent approval is unavailable for this action.",
+            println!("{}", permission_hint(options));
+            let choice = permission_menu(options)?;
+            self.cancellation.token().check()?;
+            let scope = match choice {
+                PermissionChoice::Once => return Ok(()),
+                PermissionChoice::Session if options.session => Scope::Session,
+                PermissionChoice::Permanent if options.permanent => Scope::Permanent,
+                _ => {
+                    return Err(Error::new(
+                        "PermissionDenied",
+                        "Denied. Requested operation not performed.",
                     ));
                 }
-                Scope::Permanent
-            } else {
-                Scope::Session
             };
-            let grant = match self.permission_store.record(key, description, scope) {
-                Ok(grant) => grant,
-                Err(error) => {
-                    if let Some(queue) = queue {
-                        self.live_reader = LiveRunInputGuard::enter(self, queue)?;
-                    }
-                    return Err(error);
-                }
-            };
+            self.require_passkey()?;
+            let grant = self.permission_store.record(key, description, scope)?;
             println!(
                 "Recorded {} permission {} (exact action only).",
                 scope.label(),
                 grant.short_id()
             );
-        }
+            Ok(())
+        })();
         if let Some(queue) = queue {
             self.live_reader = LiveRunInputGuard::enter(self, queue)?;
         }
+        result?;
         self.cancellation.token().check()
     }
 
@@ -849,12 +871,7 @@ pub(super) async fn settle_permission(session: &mut ShellSession) -> Result<bool
         println!("Using {} permission.", decision.source);
         PermissionChoice::Once
     } else {
-        let options = session
-            .pending_permission
-            .as_ref()
-            .map(PendingPermission::options)
-            .unwrap_or_default();
-        permission_menu(options)?
+        permission_menu(session.pending_options()?)?
     };
     let result = if decision.effect == Effect::Allow {
         session.decide_permission(true).await

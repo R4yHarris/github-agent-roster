@@ -11,7 +11,7 @@ validation, catalog parsing, argument splitting, offline `init`/`doctor`
 checkpoints (`ask`, `ask --pending|--cancel|--resume`), read-only repository
 questions (`question`), fleet listing (`fleet list`), durable provenance
 history (`history list|show`), bounded state cleanup (`clean`), encrypted file
-vault (`vault set|list|get`), analytics and learning (`stats`, `learn --recurring`,
+vault (`vault status|set|list|get|secure`), analytics and learning (`stats`, `learn --recurring`,
 `recommend`, `eval`), Windows-native local TASK/Ask and fresh App-authenticated
 issue delivery, including fixed-profile rescoping, fresh-context perspectives
 and independent review repairs, plus the native NVIDIA OpenShell policy
@@ -105,9 +105,10 @@ for offline readiness. The shell warns from cached `origin/main` when an
 update is available; it never fetches on startup. See [IDENTITY.md](IDENTITY.md)
 for passkey, vault migration and credential-store boundaries.
 
-If compilation fails, the checkout can be newer than the running binary.
-Fix the reported error and rerun `roster update` even when `--check` reports
-the source is current. A running shell keeps its old code until restarted.
+The installer and updater record the installed Git revision privately. If
+compilation fails after a fast-forward, `roster update --check` distinguishes
+an older recorded binary from current source. Fix the reported error and
+rerun `roster update`. A running shell keeps its old code until restarted.
 On Windows, the updater temporarily renames the previous executable to a
 nonce-named `.old` backup so replacement can roll back safely. Windows keeps a
 running executable mapped until its process exits. Roster removes eligible

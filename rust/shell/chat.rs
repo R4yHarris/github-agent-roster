@@ -12,6 +12,7 @@ use std::time::Duration;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum TextTask {
     Translation,
+    Settings,
     InventoryAnswer,
     InventorySummary,
     Report,
@@ -19,7 +20,7 @@ pub(super) enum TextTask {
 
 impl TextTask {
     fn failure(self, message: String) -> Result<Option<String>, Error> {
-        if self == Self::Report {
+        if matches!(self, Self::Report | Self::Settings) {
             return Err(Error::new("ModelError", message));
         }
         eprintln!("Using local processing instead of model assistance: {message}");
@@ -104,6 +105,7 @@ impl ShellSession {
         };
         let (max_tokens, seconds) = match task {
             TextTask::Translation => (1_024, 60),
+            TextTask::Settings => (256, 60),
             TextTask::InventoryAnswer => (4_096, 20),
             TextTask::InventorySummary => (1_024, 12),
             TextTask::Report => (8_192, 120),
@@ -114,9 +116,10 @@ impl ShellSession {
             return Ok(None);
         };
         let mut transport = HttpTransport::new().map_err(|failure| *failure.error)?;
-        let creds = self.llm_credentials();
+        let creds = self.llm_credentials(Some(llm), Some(&chat))?;
         let phase = match task {
             TextTask::Translation => "Planning",
+            TextTask::Settings => "Preparing a settings proposal",
             TextTask::InventoryAnswer => "Answering from repository evidence",
             TextTask::InventorySummary => "Summarizing repository inventory",
             TextTask::Report => "Writing the requested report",
@@ -154,7 +157,7 @@ impl ShellSession {
                         }
                     }
                 }
-                if task == TextTask::InventoryAnswer
+                if matches!(task, TextTask::InventoryAnswer | TextTask::Settings)
                     && domain::is_text(response.finish_reason.as_ref(), "length")
                 {
                     return Ok(None);

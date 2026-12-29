@@ -43,22 +43,26 @@ pending, the shell reports a heartbeat at 10 seconds, again at 20 and 30
 seconds, then every 30 seconds, with `/status`, `/steer` and `/stop` available.
 The rail returns to `idle` after a completed read-only action; a pending
 clarification or approval shows `waiting`, and a ready plan stays `plan`.
-While idle, use `/queue pause`, `/queue list`, `/queue move 2 1` and
+During work, `/queue list [--json]`, `/queue show N`, `/queue pause|resume`
+and `/agents tree` or `/processes --json` remain available. Use `/stop` to
+cancel the current run, not the queue. While idle, use `/queue move 2 1` and
 `/queue run` to control order. `/queue edit N TEXT`, `/queue duplicate N`
 and `/queue recall N` manage entries without starting them; Shift+Left recalls
 the first entry only when the editor is empty. `/agents tree` shows observed
 native seats and child waves; `/agents show N [--json]` inspects a registered
 issue worktree without resuming it. `/settings` shows effective safe settings.
 `/settings explain KEY [--json]` reports its value, type, scope, dedicated
-setter and permission requirement without changing it; model assistance can
-inspect safe keys and propose an exact setter, never auto-write secrets or
-policy.
+setter and permission requirement without changing it. `/settings assist`
+shows offline setup guidance; append a nonsecret request for a single
+model proposal. `/settings propose KEY VALUE` goes directly to the same
+one-time review. No model writes secrets or policy.
 `/queue list [--json]`, `/status` and `/agents` report queue readiness and the
 last attempt without starting work. `/queue run` preserves the FIFO head when
 blocked; failures are not silently requeued. Resolve or retry deliberately.
 `/ask --last [--json]` inspects the last submitted Ask without running it;
-`/ask --reuse` queues an exact copy without executing it. Both are idle
-controls and never replace a pending plan or clarification.
+`/ask --turns` lists retained positions. `/ask --reuse [N] [--steer]`
+copies to the queue or steering without execution. `/queue steer N` and
+`/steer queue N` move entries while idle without replacing pending decisions.
 `/session [status] [--json]` shows the active repository, selected worktree,
 branch and bounded recent Ask/result memory. Follow-up Asks stay in that
 workspace unless they explicitly name another repository or absolute path.

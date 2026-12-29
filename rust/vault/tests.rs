@@ -67,7 +67,34 @@ fn missing_reads_do_not_create_directories_or_keys() -> Result<(), Error> {
     let f = Fixture::new()?;
     assert_eq!(f.vault()?.get("MISSING")?, None);
     assert!(f.vault()?.list()?.is_empty());
+    assert!(f.vault()?.storage_status()?.contains("no key configured"));
     assert!(!f.directory.exists());
+    f.finish()
+}
+
+#[test]
+fn storage_status_reports_interrupted_migration_and_refuses_foreign_markers() -> Result<(), Error> {
+    let f = Fixture::new()?;
+    let vault = f.vault()?;
+    vault.set("FIXTURE", SECRET)?;
+    let status = vault.storage_status()?;
+    assert!(status.contains("1 entries; private file key"));
+    assert!(!status.contains("FIXTURE") && !status.contains(SECRET));
+    let marker = f.directory.join(".provider");
+    let directory =
+        platform::Directory::prepare(&f.directory, false)?.ok_or(VaultError::Directory)?;
+    directory.atomic(".provider", b"os-credential:vault-0000000000000000\n", true)?;
+    assert_eq!(vault.storage_status(), Err(VaultError::InvalidEntry));
+    assert_eq!(vault.get("FIXTURE"), Err(VaultError::InvalidEntry));
+    fs::write(
+        marker,
+        format!("os-credential:{}\n", vault.provider_account()?),
+    )
+    .map_err(io)?;
+    assert!(vault.storage_status()?.contains("migration incomplete"));
+    fs::remove_file(f.directory.join(".key")).map_err(io)?;
+    assert!(vault.storage_status()?.contains("availability not checked"));
+    drop(directory);
     f.finish()
 }
 

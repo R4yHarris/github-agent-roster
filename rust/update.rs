@@ -156,6 +156,13 @@ pub fn run_self_update(
     let remote_short = run_git(&install_dir, &["rev-parse", "--short", target_ref])?;
 
     if check_only && before_full == remote_full {
+        if let Some(installed) = crate::shell::installed_revision(environment)?
+            && installed != remote_full
+        {
+            return Ok(format!(
+                "Update available: installed revision {installed:.7} differs from the current source {remote_short}. Run `roster update` or `/update` to rebuild and install.\n"
+            ));
+        }
         return Ok(format!(
             "Roster is up to date at {before_short} (source checkout: {}). Run `roster update` to rebuild the executable.\n",
             install_dir.display()
@@ -181,7 +188,11 @@ pub fn run_self_update(
         ));
     }
 
+    crate::app_identity::ensure(environment)?;
     if before_full != remote_full {
+        if crate::shell::installed_revision(environment)?.is_none() {
+            crate::shell::record_installed_revision(environment, &install_dir)?;
+        }
         run_git(&install_dir, &["merge", "--ff-only", &remote_full])?;
     }
     eprintln!("Checking pinned contracts...");
@@ -274,18 +285,31 @@ pub fn run_self_update(
         install_binary(&built_bin, dest)?;
     }
 
-    let primary = &targets[0];
-    if before_full == remote_full {
-        Ok(format!(
+    let primary = targets
+        .first()
+        .ok_or_else(|| Error::type_error("Missing installed binary destination."))?;
+    let mut report = if before_full == remote_full {
+        format!(
             "Roster is up to date at {remote_short}; verified and refreshed binary at {}.\n",
             primary.display()
-        ))
+        )
     } else {
-        Ok(format!(
+        format!(
             "Updated Roster {before_short} -> {remote_short} and installed {}.\n",
             primary.display()
-        ))
+        )
+    };
+    if let Err(error) = crate::shell::record_installed_revision(environment, &install_dir) {
+        report.push_str(&format!(
+            "Warning: could not record the installed revision: {}. Retry after resolving the private state.\n",
+            error.message
+        ));
     }
+    report.push_str(&format!(
+        "Pinned contracts verified. GitHub App: {}.\n",
+        crate::app_identity::readiness(environment, &install_dir)?
+    ));
+    Ok(report)
 }
 
 fn install_binary(source: &Path, destination: &Path) -> Result<(), Error> {
@@ -513,6 +537,7 @@ mod tests {
         let mut session = ShellSession::new(&root, &install, &env, false)?;
         let current = session.dispatch_line("/update --check").await?;
         assert!(matches!(current, ShellAction::Continue(s) if s.contains("Roster is up to date")));
+        crate::shell::record_installed_revision(&env, &install)?;
         #[cfg(windows)]
         assert!(!stale.exists());
         git(&["switch", "-c", "local"])?;
@@ -529,6 +554,14 @@ mod tests {
         assert!(
             matches!(behind, ShellAction::Continue(s) if s.contains("Update available:") && s.contains("1 commit(s) behind"))
         );
+        git(&["switch", "main"])?;
+        let rebuild = session.dispatch_line("/update --check").await?;
+        assert!(
+            matches!(rebuild, ShellAction::Continue(s) if s.contains("installed revision") && s.contains("rebuild and install"))
+        );
+        crate::shell::record_installed_revision(&env, &install)?;
+        let current = session.dispatch_line("/update --check").await?;
+        assert!(matches!(current, ShellAction::Continue(s) if s.contains("Roster is up to date")));
         fs::remove_dir_all(root)?;
         Ok(())
     }

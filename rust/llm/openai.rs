@@ -792,7 +792,7 @@ impl Chat {
             })
     }
 
-    fn key_names(&self) -> Vec<Text> {
+    pub(super) fn key_names(&self) -> Vec<Text> {
         if self.endpoint.contains("aperture") {
             vec![
                 Text::from("APERTURE_API_KEY"),

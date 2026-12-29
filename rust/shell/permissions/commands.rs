@@ -15,6 +15,13 @@ pub(super) fn permissions(session: &mut ShellSession, raw: &str) -> Result<Strin
         .unwrap_or((trimmed, ""));
     let command = command.to_ascii_lowercase();
     let rest = rest.trim();
+    if matches!(
+        command.as_str(),
+        "allow" | "deny" | "remove" | "revoke" | "clear" | "reset"
+    ) || (command == "ask" && !rest.is_empty())
+    {
+        session.require_passkey()?;
+    }
     match command.as_str() {
         "" | "status" => status(session),
         "prompt" | "interactive" => mode(session, "prompt"),
@@ -61,6 +68,7 @@ pub(super) fn directory(session: &mut ShellSession, raw: &str) -> Result<String,
         }
         return Ok(format!("{}\n", lines.join("\n")));
     }
+    session.require_passkey()?;
     let (command, rest) = trimmed
         .split_once(char::is_whitespace)
         .unwrap_or((trimmed, ""));
@@ -141,6 +149,7 @@ fn status(session: &mut ShellSession) -> Result<String, Error> {
     session.permission_rules.refresh()?;
     let mut lines = vec![
         format!("Permission gate mode: {}", session.permission_mode),
+        session.passkey_status()?,
         "Precedence: managed deny > operator deny > ask > allow > directory grant > exact grant > mode > default ask.".to_owned(),
         "Default: deny selection; no timeout; no blanket auto/YOLO. Protected edits and secrets stay denied.".to_owned(),
         "Storage: owner-only private state; permission rules never store passwords or key contents.".to_owned(),
@@ -189,6 +198,9 @@ fn mode(session: &mut ShellSession, raw: &str) -> Result<String, Error> {
             ));
         }
     };
+    if value == "accept-edits" {
+        session.require_passkey()?;
+    }
     session.permission_mode = value.to_owned();
     Ok(format!(
         "Permission gate mode: {value} (process only).{}\n",

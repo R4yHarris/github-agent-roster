@@ -626,24 +626,12 @@ fn run(args: &[String]) -> Result<Output, Error> {
         }
         local_cli::Command::Update { check_only } => {
             let environment = environment()?;
-            github_agent_roster::app_identity::ensure(&environment)?;
             let installation = config::default_installation_root(&environment)?;
             let out = github_agent_roster::update::run_self_update(
                 &installation,
                 &environment,
                 check_only,
             )?;
-            if !check_only && (out.contains("Updated Roster") || out.contains("installed")) {
-                if let Err(error) = github_agent_roster::shell::record_installed_revision(
-                    &environment,
-                    &installation,
-                ) {
-                    return Ok(Output::success(format!(
-                        "{out}\nWarning: could not record the installed revision: {}. Run /update again after resolving the private state.\n",
-                        error.message
-                    )));
-                }
-            }
             return Ok(Output::success(out));
         }
         local_cli::Command::Identity(action) => {
@@ -794,7 +782,28 @@ fn run(args: &[String]) -> Result<Output, Error> {
         local_cli::Command::Vault(action) => {
             use std::io::IsTerminal;
             let environment = environment()?;
+            let required = github_agent_roster::credential::required(&environment)?;
+            let verify_transfer = |interactive: bool| -> Result<(), Error> {
+                if required {
+                    if !interactive {
+                        return Err(Error::type_error(
+                            "Passkey-required vault transfers need an interactive terminal on the non-secret side of the pipe.",
+                        ));
+                    }
+                    github_agent_roster::credential::Provider::native().verify()?;
+                }
+                Ok(())
+            };
             match action {
+                local_cli::VaultCommand::Status => {
+                    let vault =
+                        github_agent_roster::vault::FileVault::from_environment(&environment)?;
+                    return Ok(Output::success(format!(
+                        "{}Passkey policy: {}.\n",
+                        vault.storage_status()?,
+                        if required { "required" } else { "optional" }
+                    )));
+                }
                 local_cli::VaultCommand::Set(name) => {
                     github_agent_roster::vault::validate_secret_name(&Text::from(name.as_str()))?;
                     if io::stdin().is_terminal() {
@@ -802,6 +811,7 @@ fn run(args: &[String]) -> Result<Output, Error> {
                             "Pipe the secret to roster vault set NAME through stdin.",
                         ));
                     }
+                    verify_transfer(io::stdout().is_terminal())?;
                     let raw = read_input()
                         .map_err(|_| Error::new("Error", "Unable to read the secret from stdin."))?
                         .to_utf8()
@@ -834,6 +844,7 @@ fn run(args: &[String]) -> Result<Output, Error> {
                             "Pipe roster vault get NAME; refusing to print a secret in a terminal.",
                         ));
                     }
+                    verify_transfer(io::stdin().is_terminal())?;
                     let vault =
                         github_agent_roster::vault::FileVault::from_environment(&environment)?;
                     let Some(value) = vault.get(&name)? else {
@@ -842,7 +853,7 @@ fn run(args: &[String]) -> Result<Output, Error> {
                     return Ok(Output::success(value));
                 }
                 local_cli::VaultCommand::Secure => {
-                    if github_agent_roster::credential::required(&environment)? {
+                    if required {
                         if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
                             return Err(Error::type_error(
                                 "Passkey-required vault migration needs an interactive terminal.",

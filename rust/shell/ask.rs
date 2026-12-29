@@ -66,7 +66,7 @@ impl ShellSession {
         } else {
             text.to_owned()
         };
-        let creds = self.llm_credentials();
+        let creds = self.llm_credentials(self.config.get("llm"), None)?;
         let mut q_opts = crate::ask::QuestionOptions {
             cwd: &root,
             config: &self.config,
@@ -441,7 +441,7 @@ impl ShellSession {
         let mut transport =
             crate::llm::http::HttpTransport::new().map_err(|failure| *failure.error)?;
         let token = self.cancellation.token();
-        let creds = self.llm_credentials();
+        let creds = self.llm_credentials(self.config.get("llm"), None)?;
         let mut write_opts = crate::ask::WriteAskOptions {
             repo_root: root,
             config: &self.config,

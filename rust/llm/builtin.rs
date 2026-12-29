@@ -253,6 +253,10 @@ impl<'a> BuiltinChat<'a> {
         }))
     }
 
+    pub(crate) fn key_names(&self) -> Vec<Text> {
+        self.transport.key_names()
+    }
+
     pub fn last_attempts(&self) -> u32 {
         self.last_attempts
     }

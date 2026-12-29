@@ -76,13 +76,21 @@ pub struct ConfigSetting {
     pub value: ConfigSettingValue,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum ProposalSource {
+    Operator,
+    Model,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SettingKey {
     Model,
     Profile,
     Host,
+    Hardware,
     Effort,
     ContextBudget,
+    Limit(&'static str),
     Statusbar,
     Debug,
     Verbosity,
@@ -104,7 +112,14 @@ impl SettingKey {
             "model" | "llm.model" => Some(Self::Model),
             "profile" | "llm.profile" => Some(Self::Profile),
             "host" | "llm.base_url" => Some(Self::Host),
+            "hardware" | "llm.hardware" => Some(Self::Hardware),
             "effort" | "llm.effort" => Some(Self::Effort),
+            "llm.request_timeout_ms" => Some(Self::Limit("llm.request_timeout_ms")),
+            "llm.max_requests" => Some(Self::Limit("llm.max_requests")),
+            "planner.turn_budget" => Some(Self::Limit("planner.turn_budget")),
+            "seat.turn_budget" | "loop.turns" => Some(Self::Limit("seat.turn_budget")),
+            "seat.max_attempts" => Some(Self::Limit("seat.max_attempts")),
+            "seat.task_timeout_ms" => Some(Self::Limit("seat.task_timeout_ms")),
             "context" | "context-budget" | "context_budget" | "context.budget"
             | "context_chars" | "contextBudget" | "seat.context_chars" => Some(Self::ContextBudget),
             "statusbar" => Some(Self::Statusbar),
@@ -129,8 +144,10 @@ impl SettingKey {
             Self::Model => "model",
             Self::Profile => "profile",
             Self::Host => "host",
+            Self::Hardware => "hardware",
             Self::Effort => "effort",
             Self::ContextBudget => "contextBudget",
+            Self::Limit(field) => field,
             Self::Statusbar => "statusbar",
             Self::Debug => "debug",
             Self::Verbosity => "verbosity",
@@ -152,6 +169,7 @@ impl SettingKey {
             Self::Model
             | Self::Profile
             | Self::Host
+            | Self::Hardware
             | Self::Effort
             | Self::Verbosity
             | Self::PermissionMode
@@ -159,7 +177,7 @@ impl SettingKey {
             | Self::OpenShellProverPath
             | Self::OpenShellGatewayUrl
             | Self::OpenShellSandboxImage => "string",
-            Self::ContextBudget | Self::QueueCount | Self::Steering => "integer",
+            Self::ContextBudget | Self::Limit(_) | Self::QueueCount | Self::Steering => "integer",
             Self::Statusbar | Self::Debug | Self::OpenShell | Self::QueuePaused => "boolean",
             Self::Queue => "object",
         }
@@ -168,9 +186,11 @@ impl SettingKey {
     pub(super) fn scope(self) -> &'static str {
         match self {
             Self::Model => "session; private config with --save",
-            Self::Profile | Self::Host => "session; private fleet or config selection",
+            Self::Profile | Self::Host | Self::Hardware => {
+                "session; private fleet or config selection"
+            }
             Self::Effort => "session via /effort; private config via /settings set",
-            Self::ContextBudget => "private config (effective in this session)",
+            Self::ContextBudget | Self::Limit(_) => "private config (effective in this session)",
             Self::Statusbar
             | Self::Debug
             | Self::Verbosity
@@ -191,6 +211,8 @@ impl SettingKey {
         match self {
             Self::Model => Some("/model ID|clear [--save]"),
             Self::Profile | Self::Host => Some("/fleet use ID"),
+            Self::Hardware => Some("/fleet hardware ID SKU; /settings propose hardware ID:SKU"),
+            Self::Limit(_) => Some("/settings propose KEY VALUE"),
             Self::Effort => Some("/effort l|m|h|x|none; /settings set effort VALUE"),
             Self::ContextBudget => Some("/settings set context.budget VALUE"),
             Self::Statusbar => Some("/statusbar on|off; /settings set statusbar VALUE"),
@@ -212,7 +234,11 @@ impl SettingKey {
     pub(super) fn permission_required(self) -> bool {
         matches!(
             self,
-            Self::OpenShell
+            Self::Limit(_)
+                | Self::Profile
+                | Self::Host
+                | Self::Hardware
+                | Self::OpenShell
                 | Self::OpenShellRuntimePath
                 | Self::OpenShellProverPath
                 | Self::OpenShellGatewayUrl
@@ -221,7 +247,12 @@ impl SettingKey {
     }
 
     pub(super) fn permission(self) -> &'static str {
-        if self.permission_required() {
+        if matches!(
+            self,
+            Self::Limit(_) | Self::Profile | Self::Host | Self::Hardware
+        ) {
+            "fresh one-time approval; no saved grant can approve a proposal"
+        } else if self.permission_required() {
             "scoped Tool approval; an explicit rule may decide; no blanket bypass"
         } else if self == Self::QueueCount {
             "none; derived from queue entries"
@@ -236,6 +267,9 @@ impl SettingKey {
                 Some("No model is silently selected; ROSTER_LLM_MODEL can override at startup.")
             }
             Self::Profile => Some("A custom endpoint is shown as (custom)."),
+            Self::Hardware => Some(
+                "Declared fleet hardware, not measured utilization. Use /fleet list to inspect named sources.",
+            ),
             Self::Host => Some(
                 "Only the endpoint host and optional port are shown; ROSTER_LLM_BASE_URL can override at startup.",
             ),
@@ -380,6 +414,7 @@ pub fn config_setting(
             | "context_budget"
             | "context.budget"
             | "context_chars"
+            | "contextBudget"
             | "seat.context_chars"
     ) {
         let valid = !value.is_empty()
@@ -429,14 +464,34 @@ pub async fn set_config_value(
 ) -> Result<Value, Error> {
     let env_val = crate::ask::environment_value_from_process();
     let root = config::resolve_config_root_with_env(installation, cwd, Some(&env_val))?;
-    let previous = settings::read_private_file(&root, settings::Name::Config)?;
-    let mut cfg = match &previous {
-        Some(src) => config::parse(src)?.as_value().clone(),
-        None => config::load(installation, cwd, &env_val)?
-            .config
-            .as_value()
-            .clone(),
-    };
+    save_config_value(&root, field, value, token).await
+}
+
+pub(super) fn change_config_value(cfg: &mut Value, field: &str, value: &str) -> Result<(), Error> {
+    if let Some(SettingKey::Limit(key)) = SettingKey::parse(field) {
+        let (group, name) = key
+            .split_once('.')
+            .ok_or_else(|| Error::type_error("Invalid limit."))?;
+        let number = value
+            .parse::<u32>()
+            .ok()
+            .filter(|n| *n > 0 && n.to_string() == value)
+            .ok_or_else(|| Error::type_error("Use a positive whole number for this limit."))?;
+        let number = Value::Number(f64::from(number));
+        let mut section = cfg
+            .get(group)
+            .cloned()
+            .ok_or_else(|| Error::type_error("Missing settings group."))?;
+        domain::put(&mut section, name, number.clone())?;
+        domain::put(cfg, group, section)?;
+        if key == "seat.turn_budget"
+            && let Some(mut legacy) = cfg.get("loop").cloned()
+        {
+            domain::put(&mut legacy, "turns", number)?;
+            domain::put(cfg, "loop", legacy)?;
+        }
+        return Ok(());
+    }
     match field {
         "model" => {
             let mut llm = cfg
@@ -444,7 +499,7 @@ pub async fn set_config_value(
                 .cloned()
                 .unwrap_or_else(|| Value::object(Vec::new()));
             domain::put(&mut llm, "model", Value::string(value))?;
-            domain::put(&mut cfg, "llm", llm)?;
+            domain::put(cfg, "llm", llm)?;
         }
         "effort" => {
             let mut llm = cfg
@@ -453,7 +508,7 @@ pub async fn set_config_value(
                 .unwrap_or_else(|| Value::object(Vec::new()));
             domain::put(&mut llm, "effort", Value::string(value))?;
             domain::put(&mut llm, "effort_override", Value::string(value))?;
-            domain::put(&mut cfg, "llm", llm)?;
+            domain::put(cfg, "llm", llm)?;
         }
         "context_budget" => {
             let budget = value
@@ -468,10 +523,10 @@ pub async fn set_config_value(
                 .cloned()
                 .unwrap_or_else(|| Value::object(Vec::new()));
             domain::put(&mut seat, "context_chars", Value::Number(budget as f64))?;
-            domain::put(&mut cfg, "seat", seat)?;
+            domain::put(cfg, "seat", seat)?;
             if let Some(mut ctx) = cfg.get("context").cloned() {
                 domain::put(&mut ctx, "budget", Value::Number(budget as f64))?;
-                domain::put(&mut cfg, "context", ctx)?;
+                domain::put(cfg, "context", ctx)?;
             }
         }
         "openshell.enabled" => {
@@ -484,7 +539,7 @@ pub async fn set_config_value(
                 "enabled",
                 Value::Boolean(matches!(value, "true" | "on")),
             )?;
-            domain::put(&mut cfg, "openshell", openshell)?;
+            domain::put(cfg, "openshell", openshell)?;
         }
         "openshell.runtime_path"
         | "openshell.prover_path"
@@ -499,7 +554,7 @@ pub async fn set_config_value(
                 domain::put(&mut openshell, "enabled", Value::Boolean(false))?;
             }
             domain::put(&mut openshell, subkey, Value::string(value))?;
-            domain::put(&mut cfg, "openshell", openshell)?;
+            domain::put(cfg, "openshell", openshell)?;
         }
         _ => {
             return Err(Error::type_error(
@@ -507,13 +562,46 @@ pub async fn set_config_value(
             ));
         }
     }
+    Ok(())
+}
+
+pub(super) async fn save_config_value(
+    root: &Path,
+    field: &str,
+    value: &str,
+    token: Option<&crate::cancel::CancellationToken>,
+) -> Result<Value, Error> {
+    if let Some(token) = token {
+        token.check()?;
+    }
+    let previous = settings::read_private_file(root, settings::Name::Config)?;
+    save_reviewed_config_value(root, field, value, previous, token).await
+}
+
+pub(super) async fn save_reviewed_config_value(
+    root: &Path,
+    field: &str,
+    value: &str,
+    previous: Option<Text>,
+    token: Option<&crate::cancel::CancellationToken>,
+) -> Result<Value, Error> {
+    let mut cfg = match &previous {
+        Some(src) => config::parse(src)?,
+        None => config::defaults()?,
+    }
+    .as_value()
+    .clone();
+    change_config_value(&mut cfg, field, value)?;
     let formatted = config::format(&cfg)?;
     let validated = config::parse(&formatted)?.as_value().clone();
     if root.join(".git").exists() || root.join(".gitignore").exists() {
-        settings::ensure_private_files_ignored(&root, &[settings::Name::Config], token).await?;
+        settings::ensure_private_files_ignored(root, &[settings::Name::Config], token).await?;
+    }
+    if let Some(token) = token {
+        token.check()?;
     }
     settings::write_private_documents(
-        &root,
+        root,
         &[settings::Document {
             name: settings::Name::Config,
             source: formatted,

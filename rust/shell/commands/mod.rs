@@ -188,9 +188,14 @@ impl<'a> Command<'a> {
         matches!(
             self.verb,
             Verb::Run | Verb::Retry | Verb::Question | Verb::Plan
-        ) || (self.verb == Verb::Ask && ask::ask_command_starts_work(self.args))
+        ) || self.settings_assistance()
+            || (self.verb == Verb::Ask && ask::ask_command_starts_work(self.args))
             || (self.verb == Verb::Queue && self.args == "run")
             || (self.verb == Verb::Clarify && !matches!(self.args, "" | "show" | "cancel"))
+    }
+
+    pub(super) fn settings_assistance(&self) -> bool {
+        self.verb == Verb::Settings && self.args.starts_with("assist ")
     }
 
     pub(super) fn ask_text(&self) -> Option<&'a str> {
@@ -261,7 +266,7 @@ impl ShellSession {
             Verb::Board => self.command_board(args).await,
             Verb::Issues => self.command_issues(args),
             Verb::Issue => self.command_issue(args),
-            Verb::Remediate => self.command_remediate(args),
+            Verb::Remediate => self.command_remediate(args).await,
             Verb::Publish => self.command_publish(args),
             Verb::Stop => self.command_stop(args),
             Verb::Batch => Err(Error::new(

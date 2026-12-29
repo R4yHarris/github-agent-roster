@@ -48,12 +48,14 @@ with Roster authority, safety or the one-runtime/one-board product.
 
 ## Exact Roster UX
 
-### Last Ask
+### Retained Asks
 
 ```text
 /ask TEXT
 /ask --last [--json]
-/ask --reuse
+/ask --turns [--json]
+/ask --turn N [--json]
+/ask --reuse [N] [--steer]
 ```
 
 - `/ask --last` prints the complete last submitted Ask in this shell session;
@@ -65,11 +67,17 @@ with Roster authority, safety or the one-runtime/one-board product.
 - `--json` emits `{"text":"..."}`, or `{"text":null}` if no Ask has been
   submitted. Inspection is read-only and redacts known secrets; it does not
   change the stored Ask.
+- `/ask --turns` lists retained user Asks by their session turn positions.
+  Positions can have gaps: shell escapes and compacted summaries are excluded.
+  `--turn N` shows one, including after resume. JSON returns `turns` of
+  `{position,text}` or one such object. No assistant replies are included.
 - `/ask --reuse` appends an exact copy to the existing Ask queue without
   executing it or changing the last Ask, a pending plan/clarification, or queue
   pause. It does not answer clarification. The queue's 16-entry/4096-byte limit
   applies; secret-bearing or overlong Asks fail without truncation or queue
-  mutation. `/retry` remains the separate saved-draft retry.
+  mutation. Supply `N` for a retained turn, or `--steer` to append a note
+  instead. Truncated and redacted text cannot be replayed. `/retry` remains
+  the separate saved-draft retry.
 - Product trace: FEATURE_SPEC 5.7 (human interface) and 5.3 (bounded Asks).
 
 ### Session workspace and Ask memory
@@ -118,6 +126,7 @@ with Roster authority, safety or the one-runtime/one-board product.
 /steer list [--json]
 /steer show N
 /steer edit N TEXT
+/steer queue N
 /steer drop N
 /steer clear
 
@@ -127,6 +136,7 @@ with Roster authority, safety or the one-runtime/one-board product.
 /queue edit N TEXT
 /queue duplicate N
 /queue recall N
+/queue steer N
 /queue next N
 /queue move FROM TO
 /queue drop N
@@ -142,9 +152,13 @@ with Roster authority, safety or the one-runtime/one-board product.
 - `list` is chronological; `show` prints the complete bounded entry. `edit`
   preserves position; `duplicate` appends a copy; `drop` removes one entry.
 - Live steering supports `list` (counts), `show N` and `clear`. Live queue
-  inspection is counts plus the last outcome; it does not list queued entries.
-  Edit/drop/recall controls require idle input.
-- `--json` is available when idle. Queue JSON is
+  controls include `list [--json]`, `show N`, `pause` and `resume`. The head
+  already executing is not in the pending list. Pausing affects automatic
+  draining, not the current run. Edit/drop/recall controls require idle input.
+- While idle, `/queue steer N` and `/steer queue N` move one literal entry
+  to the other list's tail. The source is removed only after successful
+  validation and insertion. Neither command starts work.
+- Queue JSON works live and idle; steering JSON is idle-only. Queue JSON is
   `{"paused":false,"readiness":"ready","asks":[{"position":1,"text":"..."}],"lastOutcome":null}`;
   steering JSON is `{"notes":[{"position":1,"text":"..."}]}`.
 - `/queue recall N` validates the entry but does not execute it. In an attached
@@ -206,11 +220,13 @@ with Roster authority, safety or the one-runtime/one-board product.
 /processes show N [--json]
 ```
 
-- `status` shows the native `planner -> coder -> reviewer` topology, observed
+- `status` and `tree` work live and idle. They show the native
+  `planner -> coder -> reviewer` topology, phase, elapsed time, observed
   active seat/state/model/worktree, queue and steering counts. `tree` adds
   observed child issue waves. Missing state is `-`; no OS PID or fake child
   process is invented.
 - JSON contains `topology`, `active`, `seat`, `state`, `model`, `worktree`,
+  `phase`, `step`, `elapsed`, `worktreeSource` (observed or last),
   `lastSeat`, `queue:{count,paused,readiness,lastOutcome}`, `steering`, and
   `children`. Child rows expose only `issue`, `wave`, `seat`, `state` and `model`.
 - `show N` selects only a registered ordinary `agents/N` or `issue-N` linked
@@ -239,6 +255,8 @@ with Roster authority, safety or the one-runtime/one-board product.
 
 ```text
 /settings [status|path|explain KEY|set KEY VALUE] [--json]
+/settings assist [REQUEST]
+/settings propose KEY VALUE
 ```
 
 - No arguments shows effective model/profile/host, effort, context budget,
@@ -263,11 +281,37 @@ with Roster authority, safety or the one-runtime/one-board product.
   may decide it, but no blanket bypass exists. Explain reports that requirement
   without requesting approval; optional OpenShell paths/URLs are safe values
   only, and PEM paths are masked.
+- `/settings assist` is an offline setup guide. Add a nonsecret single-line
+  request (up to 1024 bytes) to ask the current model for one proposed value
+  or a help topic. Only the request and fixed instructions are sent, without
+  tools, conversation, queue or repository context. Ordinary Ask tools stay
+  read-only for settings. No proposal drains the queue.
+- `/settings propose KEY VALUE` previews the same change without calling a
+  model. The card shows origin, old/new value, scope and destination. Each
+  proposal needs a new attached-terminal decision (deny or allow once).
+  Deny rules prevail; stored allows cannot substitute for consent.
+- Session: `profile ID`, `model ID`, `statusbar`, `debug`, `verbosity`.
+  A profile pins its model and endpoint and turns off automatic routing.
+  `/fleet list` shows declared hardware and concurrency, not utilization.
+  `hardware ID:SKU` changes a private fleet declaration without moving the
+  endpoint. Re-select the profile to use that metadata in this session.
+  In the shell, `/fleet use`, `/fleet hardware` and the profile selection in
+  `/remediate` share the proposal gate.
+  Probes, discovery and private fleet edits require a fresh decision too.
+  Inventory probes use the profile's explicit credential binding or the
+  configured one for the same endpoint; a new host is probed without credentials.
+  If private settings change while approval is pending, inspect them and retry
+  rather than overwriting the newer version.
+- Private configuration: `effort`, `context.budget`, `openshell.enabled`,
+  `llm.request_timeout_ms`, `llm.max_requests`, `planner.turn_budget`,
+  `seat.turn_budget`, `seat.max_attempts` and `seat.task_timeout_ms`.
+  An attempts cap does not opt a run into retries. These are future limits,
+  not changes to work already in progress.
 - `/model --save`, `/fleet`, `/identity`, `/vault` and `/permissions` remain
-  dedicated controls. A model may inspect `/settings` or `/settings explain
-  KEY [--json]` for known safe keys, or propose an exact command; it cannot
-  auto-write policy, workflows, vendor sources, secrets or GitHub publication.
-  OpenShell status is readiness, not OS containment.
+  dedicated controls. Use them, not model prompts, for raw endpoints,
+  credentials, executable paths and permission changes. No model approval
+  grants policy, workflow, vendor or publication authority. OpenShell
+  readiness does not prove OS containment.
 
 ## Human-interface and authority rules
 

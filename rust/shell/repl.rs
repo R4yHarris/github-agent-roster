@@ -4,8 +4,8 @@ use crate::shell::dispatch::{ParsedLine, is_queue_run};
 use crate::shell::permissions::settle_permission;
 use crate::shell::session::Verbosity;
 use crate::shell::terminal::{
-    InteractiveLineOptions, LiveRunInputGuard, PermissionChoice, ScreenGuard, permission_menu,
-    read_interactive_line, read_interactive_line_with_options, terminal_columns,
+    InteractiveLineOptions, LiveQueue, LiveRunInputGuard, PermissionChoice, ScreenGuard,
+    permission_menu, read_interactive_line, read_interactive_line_with_options, terminal_columns,
 };
 use crate::shell::{
     ShellAction, ShellSession, clean_display, format_banner, format_operator_badges, local_copy,
@@ -25,22 +25,34 @@ pub(super) async fn submit_line(
         session.check_queue_run()?;
     }
     let line = session.parse_line(&text)?;
+    let assistance = line.settings_assistance();
     let work = line.starts_work(session);
+    let previous =
+        assistance.then(|| (session.display.clone(), session.config.get("llm").cloned()));
     let action = if work {
-        dispatch_work(session, line, interactive).await
+        let taking_head =
+            line.is_queue_run() || (text.trim().is_empty() && !session.pending_confirm);
+        dispatch_work(session, line, interactive, taking_head).await
     } else {
         session.dispatch_parsed(line).await
     };
+    if let Some((display, llm)) = previous {
+        session.display = display;
+        if llm.as_ref() != session.config.get("llm") {
+            session.refresh_model_selection()?;
+        }
+    }
     session.persist_session_warning();
-    Ok((action?, work))
+    Ok((action?, work && !assistance))
 }
 
 async fn dispatch_work(
     session: &mut ShellSession,
     line: ParsedLine<'_>,
     interactive: bool,
+    taking_head: bool,
 ) -> Result<ShellAction, Error> {
-    let queue_run = line.is_queue_run()
+    let queue_run = taking_head
         || session
             .queue_outcome()?
             .as_ref()
@@ -48,10 +60,13 @@ async fn dispatch_work(
             .is_some_and(|outcome| domain::is_text(Some(outcome), "started"));
     session.cancellation = crate::cancel::CancellationSource::default();
     let source = session.cancellation.clone();
-    domain::put(&mut session.display, "state", Value::string("running"))?;
+    session.begin_phase("running")?;
     domain::put(&mut session.display, "seat", Value::Null)?;
-    let live_queue = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    session.live_reader = if interactive {
+    domain::put(&mut session.display, "worktree", Value::Null)?;
+    domain::put(&mut session.display, "lastMeasuredSeat", Value::Null)?;
+    let live_queue = interactive
+        .then(|| std::sync::Arc::new(std::sync::Mutex::new(LiveQueue::new(session, taking_head))));
+    session.live_reader = if let Some(live_queue) = &live_queue {
         LiveRunInputGuard::enter(session, live_queue.clone())?
     } else {
         None
@@ -73,9 +88,12 @@ async fn dispatch_work(
     };
     drop(session.live_reader.take());
     session.cancellation = crate::cancel::CancellationSource::default();
-    session
-        .ask_queue
-        .append(&mut live_queue.lock().unwrap_or_else(|e| e.into_inner()));
+    if let Some(live_queue) = live_queue {
+        live_queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .finish(session);
+    }
     let reason = source.token().reason()?;
     if result.is_err() || reason.is_some() {
         let state = if let Some(reason) = reason.filter(|_| queue_run) {
@@ -175,12 +193,7 @@ pub async fn run_prompt(
             println!("Using {} permission.", decision.source);
             PermissionChoice::Once
         } else {
-            let options = session
-                .pending_permission
-                .as_ref()
-                .map(crate::shell::permissions::PendingPermission::options)
-                .unwrap_or_default();
-            permission_menu(options)?
+            permission_menu(session.pending_options()?)?
         };
         if !choice.allows() {
             return Err(Error::type_error("Denied. No action taken."));
@@ -244,7 +257,7 @@ pub async fn start_repl_with_prompt(
             "Describe a task or use /help.  /question read-only  /plan preview  /status progress"
         );
         println!(
-            "During work: /steer NOTE  /queue ASK  /stop   |   /verbosity quiet|normal|verbose"
+            "During work: /steer NOTE  /queue ASK  /agents tree  /stop   |   /settings assist"
         );
     }
     let mut initial = initial.map(|text| format!("/ask {text}"));
@@ -276,6 +289,11 @@ pub async fn start_repl_with_prompt(
                 session.queue_paused,
                 color,
             );
+            let prompt = if session.pending_secret.is_some() {
+                "Secret (input hidden, /cancel to abort): ".to_owned()
+            } else {
+                prompt
+            };
             current_prompt = prompt.clone();
             session.bar_lines = bar_lines + usize::from(badge_line.is_some());
             session.tray_visible = true;

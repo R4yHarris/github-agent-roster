@@ -72,6 +72,10 @@ fn is_queue_status(text: &str) -> bool {
 }
 
 impl ParsedLine<'_> {
+    pub(super) fn settings_assistance(&self) -> bool {
+        matches!(&self.intent, Intent::Command(command) if command.settings_assistance())
+    }
+
     pub(super) fn is_queue_run(&self) -> bool {
         is_queue_run(self.text)
     }
@@ -130,6 +134,11 @@ impl ShellSession {
                 self.check_queue_run()?;
             }
             if !is_queue_status(line) {
+                if line.trim() != "/cancel" && Command::parse(line.trim()).is_some() {
+                    return Err(Error::type_error(
+                        "Secret input is pending. Enter the hidden value or /cancel before using commands.",
+                    ));
+                }
                 return Ok(ParsedLine {
                     text: line,
                     intent: Intent::Secret,
@@ -137,7 +146,15 @@ impl ShellSession {
             }
         }
         let text = line.trim();
-        let command = Command::parse(text);
+        let command = match Command::parse(text) {
+            Some(command) if command.settings_assistance() => {
+                return Ok(ParsedLine {
+                    text,
+                    intent: Intent::Command(command),
+                });
+            }
+            command => command,
+        };
         let copy_text = command.as_ref().and_then(Command::ask_text).unwrap_or(text);
         let lower = text.to_ascii_lowercase();
         let compound = compound_workspace_text(text);
@@ -223,7 +240,11 @@ impl ShellSession {
                 Ok(())
             }
             Intent::Translated(cmd) => self.history.record_entries(&[text, cmd]),
-            Intent::Command(command) if command.inline_secret() => Ok(()),
+            Intent::Command(command)
+                if command.inline_secret() || command.settings_assistance() =>
+            {
+                Ok(())
+            }
             _ => self.history.record(text, false),
         };
         if let Err(error) = recorded {
@@ -342,7 +363,14 @@ impl ShellSession {
             .pending_secret
             .take()
             .ok_or_else(|| Error::type_error("No pending secret."))?;
+        if line.trim() == "/cancel" {
+            self.pending_retry_command = None;
+            return Ok(ShellAction::Continue(
+                "Secret entry cancelled. Nothing stored.\n".to_owned(),
+            ));
+        }
         let value = line.strip_suffix('\r').unwrap_or(line);
+        self.require_passkey()?;
         self.save_session_secret(&secret_name, value)?;
         if let Some(retry_cmd) = self.pending_retry_command.take() {
             let act = Box::pin(self.dispatch_line(&retry_cmd)).await?;

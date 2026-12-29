@@ -47,6 +47,10 @@ impl ShellSession {
                 self.last_issue,
             );
             observer.verbosity = self.verbosity;
+            observer.busy_display = self
+                .live_reader
+                .as_ref()
+                .map(|reader| reader.display.clone());
             observer.write_live(&format!("  -> {message}\n"), false, None);
         }
     }

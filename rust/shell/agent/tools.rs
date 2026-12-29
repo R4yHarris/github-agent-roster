@@ -612,6 +612,69 @@ mod tests {
     use std::fs;
 
     #[tokio::test(flavor = "current_thread")]
+    async fn ordinary_planning_tools_cannot_start_settings_assistance()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::state::files;
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("settings-tool-{}", files::nonce()?));
+        files::create_private_directories(&root)?;
+        let env = Value::object(vec![(
+            "ROSTER_MACHINE_HOME",
+            Value::string(&root.to_string_lossy()),
+        )]);
+        let mut session = ShellSession::new(&root, &root, &env, false)?;
+        let input = TurnInput {
+            user_text: "Please turn off the status bar",
+            prompt: String::new(),
+            repos: Vec::new(),
+            matched_repos: Vec::new(),
+            evidence: String::new(),
+            deliverables: Vec::new(),
+            report: crate::shell::agent::input::Report::None,
+            planning_only: true,
+        };
+        let call = |command: &str| {
+            Value::object(vec![(
+                "function",
+                Value::object(vec![
+                    ("name", Value::string("run_roster_command")),
+                    (
+                        "arguments",
+                        Value::string(
+                            &Value::object(vec![("command", Value::string(command))]).json(),
+                        ),
+                    ),
+                ]),
+            )])
+        };
+        let mut activity = ToolActivity::default();
+        let mut messages = Vec::new();
+        let proposal = "/settings propose statusbar off";
+        assert!(!model_read_only_command(proposal));
+        session.handle_permissions_command("allow Tool(settings:statusbar) --scope session")?;
+        session
+            .run_agent_tools(
+                &input,
+                &mut activity,
+                &mut messages,
+                &Value::Null,
+                &[call(proposal), call("/settings assist turn off statusbar")],
+                1,
+            )
+            .await?;
+        assert_eq!(messages.len(), 3);
+        assert!(
+            messages[1..]
+                .iter()
+                .all(|message| message.json().contains("read-only"))
+        );
+        assert!(session.statusbar);
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn cargo_spawn_failure_is_a_recoverable_model_tool_result()
     -> Result<(), Box<dyn std::error::Error>> {
         let root = std::env::temp_dir().join(format!(

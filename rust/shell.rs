@@ -26,6 +26,7 @@ mod translation;
 mod tray;
 mod workspace;
 
+pub(crate) use banner::installed_revision;
 pub(crate) use render::clean_display;
 
 pub use crate::onboard::{

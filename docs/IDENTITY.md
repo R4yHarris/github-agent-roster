@@ -35,6 +35,8 @@ roster vault secure
 /identity clear
 /passkey status
 /passkey verify
+/passkey forget
+/vault status
 /vault secure
 ```
 
@@ -64,22 +66,34 @@ Windows Credential Locker roaming follows the user's Microsoft account policy;
 Roster does not override it.
 
 Set `ROSTER_REQUIRE_PASSKEY=true` to require verification before shell
-identity setup/clear, vault migration, or hidden credential entry. Top-level
-mutations with this flag require an interactive terminal. `false` is the
-default to preserve unattended local operation; it never claims passkey
-verification occurred.
+identity setup/clear, vault set/get/migration, hidden credential entry,
+permission and directory edits, accept-edits mode, reusable grants, fleet
+changes and probes, and OpenShell changes. Until verified, approval menus
+offer only deny and allow once. Existing grants are not deleted. `/passkey
+forget`, starting verification again, or resuming another session clears
+verification. Failed verification does not preserve a previous success.
+`false` is the default. This option gates operator actions; it is not an OS
+lock on files or a prompt on every model request.
 
 ## Vault and permission persistence
 
 `roster vault set NAME` reads a secret from stdin; `roster vault get NAME`
 refuses terminal stdout and must be piped. `/vault set NAME` and
-`/auth token NAME` use hidden input. Inline `/auth token NAME VALUE` is
+`/auth token NAME` use hidden input. `/cancel` abandons an unfinished entry.
+Roster commands are not stored as hidden values. Inline `/auth token NAME VALUE` is
 refused, masked while typed, and omitted from shell history.
+With verification required, standalone transfers need a terminal on the
+nonsecret side (stdout for set, stdin for get) and verify each transfer.
+`roster vault status` and `/vault status` report an entry count, key storage
+and interrupted migration state without reading secret bodies or testing
+provider availability. `/auth status` reports configured sources, not an
+authenticated GitHub session.
 
 The existing vault encrypts values with AES-256-GCM and authenticates secret
 names. `roster vault secure` or `/vault secure` moves the 32-byte master key
 to the native OS credential store, verifies a round trip, records a bounded
-provider marker and removes the adjacent `.key`. It preserves encrypted entries.
+provider marker bound to this vault directory and removes the adjacent `.key`.
+It preserves encrypted entries. If both keys remain, retry `vault secure`.
 If the provider is unavailable or loses the key, the vault fails closed; do not
 clear the OS credential entry while encrypted vault data is still needed.
 

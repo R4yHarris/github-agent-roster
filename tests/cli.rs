@@ -645,6 +645,7 @@ fn cli_vault_set_list_and_get_roundtrip() -> Result<(), Box<dyn std::error::Erro
         let mut child = Command::new(env!("CARGO_BIN_EXE_roster"))
             .env("USERPROFILE", &home)
             .env("HOME", &home)
+            .env_remove("ROSTER_REQUIRE_PASSKEY")
             .args(args)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
@@ -683,6 +684,22 @@ fn cli_vault_set_list_and_get_roundtrip() -> Result<(), Box<dyn std::error::Erro
     assert!(get_out.status.success());
     assert_eq!(String::from_utf8(get_out.stdout)?, "vault-secret-123");
 
+    let status = run_vault(&["vault", "status"], b"")?;
+    assert!(status.status.success());
+    let output = String::from_utf8(status.stdout)?;
+    assert!(output.contains("private file key"));
+    assert!(!output.contains("CUSTOM_API_KEY") && !output.contains("vault-secret-123"));
+    for operation in ["set", "get"] {
+        let denied = Command::new(env!("CARGO_BIN_EXE_roster"))
+            .env("USERPROFILE", &home)
+            .env("HOME", &home)
+            .env("ROSTER_REQUIRE_PASSKEY", "true")
+            .args(["vault", operation, "CUSTOM_API_KEY"])
+            .stdin(std::process::Stdio::null())
+            .output()?;
+        assert!(!denied.status.success() && denied.stdout.is_empty());
+        assert!(String::from_utf8(denied.stderr)?.contains("interactive terminal"));
+    }
     let missing_out = run_vault(&["vault", "get", "MISSING_KEY"], b"")?;
     assert!(!missing_out.status.success());
     assert!(String::from_utf8(missing_out.stderr)?.contains("No secret stored for MISSING_KEY."));

@@ -71,16 +71,7 @@ impl ShellSession {
         self.ensure_reachable_fleet_endpoint(root);
         ensure_repo_git_exclude(root)?;
         let env_with_tools = ensure_delivery_tool_env_for_root(&self.environment, Some(root));
-        let mut loaded = config::load(&self.installation, root, &env_with_tools)?;
-        if let Some(ref prof_id) = self.fleet_profile_id {
-            let fleet_cat = crate::fleet::load_with_env(
-                root,
-                Some(&self.installation),
-                Some(&self.environment),
-            )?;
-            let prof = crate::fleet::get_profile(&fleet_cat, &Value::string(prof_id))?;
-            loaded.config = loaded.config.with_profile(prof)?;
-        }
+        let loaded = self.load_delivery_config(root, &env_with_tools)?;
         let exe = std::env::current_exe()
             .map_err(|_| Error::new("Error", "Cannot resolve the current native CLI image"))?;
         let (host, approval) =
@@ -189,6 +180,50 @@ impl ShellSession {
             worktree: outcome.worktree,
             applied_files: Vec::new(),
         })
+    }
+
+    pub(super) fn load_delivery_config(
+        &self,
+        root: &Path,
+        environment: &Value,
+    ) -> Result<config::Loaded, Error> {
+        let pinned = self.auto_route_mode == "off";
+        let session = self.config.get("llm");
+        let mut overrides;
+        let mut input = environment;
+        if pinned
+            && self.fleet_profile_id.is_none()
+            && let Some(model) = session
+                .and_then(|llm| llm.get("model"))
+                .filter(|v| domain::truthy(v))
+        {
+            overrides = environment.clone();
+            domain::put(&mut overrides, "ROSTER_LLM_MODEL", model.clone())?;
+            input = &overrides;
+        }
+        let mut loaded = config::load(&self.installation, root, input)?;
+        if let Some(id) = &self.fleet_profile_id {
+            let catalog =
+                crate::fleet::load_with_env(root, Some(&self.installation), Some(environment))?;
+            let profile = crate::fleet::get_profile(&catalog, &Value::string(id))?;
+            crate::fleet::check_profile_binding(
+                loaded.config.as_value(),
+                profile.as_value(),
+                environment,
+            )?;
+            loaded.config = loaded.config.with_profile(profile)?;
+        }
+        let selected = loaded.config.as_value().get("llm");
+        if pinned
+            && ["model", "base_url", "api_key_env"].iter().any(|key| {
+                selected.and_then(|llm| llm.get(key)) != session.and_then(|llm| llm.get(key))
+            })
+        {
+            return Err(Error::type_error(
+                "The pinned model source changed. Inspect /provider and /fleet list before selecting a source again.",
+            ));
+        }
+        Ok(loaded)
     }
 }
 
