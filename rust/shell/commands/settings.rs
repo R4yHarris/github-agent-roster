@@ -963,7 +963,7 @@ mod tests {
         let (root, mut session) = fixture()?;
         let private = root.join("home").join(".roster");
         files::create_private_directories(&private)?;
-        fs::write(private.join("fleet.yml"), FLEET)?;
+        files::atomic_write_file(&private.join("fleet.yml"), &Text::from(FLEET))?;
         let list = output(session.dispatch_line("/fleet list").await?)?;
         assert!(list.contains("hardware DGX Spark | concurrency 2"));
         assert!(!list.contains("private-path"));
@@ -1119,10 +1119,8 @@ mod tests {
         let private = root.join("home").join(".roster");
         files::create_private_directories(&private)?;
         let fleet = private.join("fleet.yml");
-        fs::write(
-            &fleet,
-            FLEET.replace("    api_key_env: BOUND_CREDENTIAL\n", ""),
-        )?;
+        let unbound = FLEET.replace("    api_key_env: BOUND_CREDENTIAL\n", "");
+        files::atomic_write_file(&fleet, &Text::from(unbound.as_str()))?;
         domain::put(
             &mut session.environment,
             "ROSTER_API_KEY",
@@ -1138,7 +1136,7 @@ mod tests {
             "{}",
             error.message
         );
-        fs::write(&fleet, FLEET)?;
+        files::atomic_write_file(&fleet, &Text::from(FLEET))?;
         session.handle_permissions_command("deny Tool(settings:profile) --scope session")?;
         session.handle_permissions_command("deny Tool(fleet:probe) --scope session")?;
         for command in [
@@ -1183,7 +1181,7 @@ mod tests {
         let (root, mut session) = fixture()?;
         let private = root.join("home").join(".roster");
         files::create_private_directories(&private)?;
-        fs::write(private.join("fleet.yml"), FLEET)?;
+        files::atomic_write_file(&private.join("fleet.yml"), &Text::from(FLEET))?;
         assert!(output(session.dispatch_line("/settings assist").await?)?.contains("offline"));
         assert!(
             session
@@ -1316,33 +1314,34 @@ mod tests {
         let private = root.join("home").join(".roster");
         files::create_private_directories(&private)?;
         let fleet = private.join("fleet.yml");
-        fs::write(&fleet, FLEET)?;
+        files::atomic_write_file(&fleet, &Text::from(FLEET))?;
         let before = session.config.clone();
         let changed = session
             .review_setting(
                 "propose profile local-gpu",
                 ProposalSource::Model,
                 |_, _, _| {
-                    fs::write(&fleet, FLEET.replace("private-path", "different-path"))
-                        .map_err(|error| Error::new("TestError", error.to_string()))
+                    let updated = FLEET.replace("private-path", "different-path");
+                    files::atomic_write_file(&fleet, &Text::from(updated.as_str()))?;
+                    Ok(())
                 },
             )
             .await;
         assert!(changed.is_err_and(|error| error.message.contains("changed during approval")));
         let config = private.join("config.yml");
-        let concurrent = crate::config::format(crate::config::defaults()?.as_value())?.to_utf8()?;
+        let concurrent = crate::config::format(crate::config::defaults()?.as_value())?;
         let changed = session
             .review_setting(
                 "propose seat.max_attempts 4",
                 ProposalSource::Model,
                 |_, _, _| {
-                    fs::write(&config, &concurrent)
-                        .map_err(|error| Error::new("TestError", error.to_string()))
+                    files::atomic_write_file(&config, &concurrent)?;
+                    Ok(())
                 },
             )
             .await;
-        assert!(changed.is_err());
-        assert_eq!(fs::read_to_string(&config)?, concurrent);
+        assert!(changed.is_err_and(|error| error.message.contains("changed during setup")));
+        assert_eq!(fs::read_to_string(&config)?, concurrent.to_utf8()?);
         assert_eq!(session.config, before);
         fs::remove_file(config)?;
         let cancelled = session
