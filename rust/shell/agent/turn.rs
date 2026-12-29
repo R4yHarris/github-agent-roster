@@ -63,7 +63,22 @@ fn refuses_native_action(ask: &str, response: &str) -> bool {
         .any(|needle| response.contains(needle))
 }
 
-fn step_phase(activity: &ToolActivity) -> &'static str {
+fn step_phase(activity: &ToolActivity, planning_only: bool) -> &'static str {
+    if planning_only {
+        return match activity
+            .trace
+            .last()
+            .and_then(|trace| trace.split_whitespace().next())
+        {
+            None => {
+                "Planning only: inspecting repository evidence and choosing a bounded first slice (model decision)"
+            }
+            Some("list_dir" | "read_file" | "search_text" | "git_inspect") => {
+                "Planning only: reviewing repository evidence and shaping the next bounded slice"
+            }
+            _ => "Planning only: reviewing evidence and identifying dependencies or blockers",
+        };
+    }
     match activity
         .trace
         .last()
@@ -131,6 +146,7 @@ impl ShellSession {
     pub(in crate::shell) async fn run_agentic_nlp_turn(
         &mut self,
         user_text: &str,
+        planning_only: bool,
     ) -> Result<Option<String>, Error> {
         let Some(base_llm) = self.config.get("llm").cloned() else {
             return Ok(None);
@@ -141,7 +157,11 @@ impl ShellSession {
             return Ok(None);
         }
 
-        self.begin_phase("drafting")?;
+        self.begin_phase(if planning_only {
+            "planning"
+        } else {
+            "drafting"
+        })?;
         self.last_ask_text = Some(user_text.to_owned());
 
         let llm = self.select_nlp_fleet_llm(user_text, base_llm);
@@ -161,7 +181,7 @@ impl ShellSession {
         };
         let mut transport =
             crate::llm::http::HttpTransport::new().map_err(|failure| *failure.error)?;
-        let input = self.agent_input(user_text);
+        let input = self.agent_input(user_text, planning_only);
         let mut request = Value::object(vec![
             (
                 "messages",
@@ -178,25 +198,35 @@ impl ShellSession {
         let token = self.cancellation.token();
         for turn_index in 0..max_turns {
             token.check()?;
-            self.agent_phase(turn_index + 1, step_phase(&activity))?;
+            let phase = step_phase(&activity, planning_only);
+            self.agent_phase(turn_index + 1, phase)?;
             self.apply_agent_steering(request_messages(&mut request)?)?;
             compact_nlp_messages(request_messages(&mut request)?, context_max);
             let mut obs = crate::llm::control::NoObserver;
-            let (res_message, res_usage, res_finish_reason) = match tokio::time::timeout(
-                std::time::Duration::from_secs(180),
-                chat.complete(
-                    &request,
-                    &mut transport,
-                    &mut obs,
-                    &creds,
-                    crate::llm::openai::CallOptions {
-                        signal: Some(&token),
-                        parent: None,
-                        retry_command: None,
+            let (res_message, res_usage, res_finish_reason) = match self
+                .await_model(
+                    tokio::time::timeout(
+                        std::time::Duration::from_secs(180),
+                        chat.complete(
+                            &request,
+                            &mut transport,
+                            &mut obs,
+                            &creds,
+                            crate::llm::openai::CallOptions {
+                                signal: Some(&token),
+                                parent: None,
+                                retry_command: None,
+                            },
+                        ),
+                    ),
+                    turn_index + 1,
+                    if planning_only {
+                        "Planning"
+                    } else {
+                        "Model decision"
                     },
-                ),
-            )
-            .await
+                )
+                .await
             {
                 Ok(Ok(res)) => (res.message, res.usage, res.finish_reason),
                 Ok(Err(failure)) if failure.truncated == Some(true) => {
@@ -317,26 +347,37 @@ impl ShellSession {
                 || !activity.files.is_empty()
                 || !input.evidence.is_empty())
         {
-            self.agent_progress(
-                "Preparing a final summary from the repository evidence and tool results.",
-            );
-            let grace_req = synthesis_request(&input.prompt, request_messages(&mut request)?);
+            self.agent_progress(if planning_only {
+                "Preparing a bounded plan from repository evidence and read-only tool results."
+            } else {
+                "Preparing a final summary from the repository evidence and tool results."
+            });
+            let grace_req = synthesis_request(&input, request_messages(&mut request)?);
             let mut obs = crate::llm::control::NoObserver;
-            let grace_out = match tokio::time::timeout(
-                std::time::Duration::from_secs(180),
-                chat.complete(
-                    &grace_req,
-                    &mut transport,
-                    &mut obs,
-                    &creds,
-                    crate::llm::openai::CallOptions {
-                        signal: Some(&token),
-                        parent: None,
-                        retry_command: None,
+            let grace_out = match self
+                .await_model(
+                    tokio::time::timeout(
+                        std::time::Duration::from_secs(180),
+                        chat.complete(
+                            &grace_req,
+                            &mut transport,
+                            &mut obs,
+                            &creds,
+                            crate::llm::openai::CallOptions {
+                                signal: Some(&token),
+                                parent: None,
+                                retry_command: None,
+                            },
+                        ),
+                    ),
+                    max_turns,
+                    if planning_only {
+                        "Preparing the bounded plan"
+                    } else {
+                        "Preparing the final summary"
                     },
-                ),
-            )
-            .await
+                )
+                .await
             {
                 Ok(Ok(res)) => Some((res.message, res.usage)),
                 Ok(Err(failure)) if failure.truncated == Some(true) => {
@@ -367,9 +408,10 @@ fn shell_model_steps_explain_the_actual_phase_and_consume_operator_steering()
     crate::state::files::create_private_directories(&root)?;
     let mut session = ShellSession::new(&root, &root, &Value::object(Vec::new()), false)?;
     let mut activity = ToolActivity::default();
-    assert!(step_phase(&activity).contains("plan of action"));
+    assert!(step_phase(&activity, false).contains("plan of action"));
+    assert!(step_phase(&activity, true).contains("Planning only"));
     activity.trace.push("run_check cargo_test".to_owned());
-    assert!(step_phase(&activity).contains("check output"));
+    assert!(step_phase(&activity, false).contains("check output"));
     session
         .steering_inbox
         .lock()
@@ -408,6 +450,7 @@ async fn tool_batch_preserves_call_ids_and_rejects_repetition_writes_and_invalid
         evidence: String::new(),
         deliverables: Vec::new(),
         report: Report::None,
+        planning_only: false,
     };
     let mut request = Value::object(vec![("messages", Value::Array(Vec::new()))]);
     let mut activity = ToolActivity::default();
@@ -534,6 +577,7 @@ async fn workspace_tool_requests_native_permission_instead_of_claiming_read_only
         evidence: String::new(),
         deliverables: Vec::new(),
         report: Report::None,
+        planning_only: false,
     };
     let mut request = Value::object(vec![("messages", Value::Array(Vec::new()))]);
     let mut activity = ToolActivity::default();
@@ -578,6 +622,87 @@ async fn workspace_tool_requests_native_permission_instead_of_claiming_read_only
         "explain Git",
         "Git is read-only in this example"
     ));
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[cfg(test)]
+#[tokio::test(flavor = "current_thread")]
+async fn planning_only_refuses_writes_tests_and_delivery_but_allows_repository_reads()
+-> Result<(), Box<dyn std::error::Error>> {
+    use super::input::{Report, TurnInput};
+    use crate::state::files;
+
+    let root = std::env::temp_dir().join(format!("roster-planning-guard-{}", files::nonce()?));
+    files::create_private_directories(&root)?;
+    std::fs::write(root.join("README.md"), "evidence")?;
+    let mut session = ShellSession::new(&root, &root, &Value::object(Vec::new()), false)?;
+    let input = TurnInput {
+        user_text: "Complete the migration of the entire backend to Rust",
+        prompt: "Planning only".to_owned(),
+        repos: Vec::new(),
+        matched_repos: Vec::new(),
+        evidence: String::new(),
+        deliverables: Vec::new(),
+        report: Report::None,
+        planning_only: true,
+    };
+    assert_eq!(input.turn_limit(), 16);
+    let mut activity = ToolActivity::default();
+    let mut messages = Vec::new();
+    let calls = [
+        ("write_file", r#"{"path":"README.md","content":"changed"}"#),
+        ("run_check", r#"{"command":"cargo_test","repo":"."}"#),
+        (
+            "start_sdlc_delivery",
+            r#"{"repo":".","files_allowed":["README.md"]}"#,
+        ),
+        (
+            "workspace_action",
+            r#"{"operation":"git_init","source":"."}"#,
+        ),
+        ("list_dir", r#"{"path":"."}"#),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(index, (name, args))| {
+        Value::object(vec![
+            ("id", Value::string(&format!("planning-{index}"))),
+            (
+                "function",
+                Value::object(vec![
+                    ("name", Value::string(name)),
+                    ("arguments", Value::string(args)),
+                ]),
+            ),
+        ])
+    })
+    .collect::<Vec<_>>();
+    session
+        .run_agent_tools(
+            &input,
+            &mut activity,
+            &mut messages,
+            &Value::Null,
+            &calls,
+            0,
+        )
+        .await?;
+    assert_eq!(std::fs::read_to_string(root.join("README.md"))?, "evidence");
+    assert!(!root.join(".git").exists());
+    assert!(session.pending_permission.is_none());
+    assert!(session.last_ask_file.is_none());
+    assert!(activity.files.is_empty());
+    assert_eq!(activity.trace, ["list_dir ."]);
+    for message in messages.get(1..5).ok_or("missing planning guards")? {
+        assert!(message_text(message).is_some_and(|text| text.contains("planning_guard")));
+    }
+    assert!(
+        messages
+            .last()
+            .and_then(message_text)
+            .is_some_and(|text| text.contains("README.md"))
+    );
     std::fs::remove_dir_all(root)?;
     Ok(())
 }

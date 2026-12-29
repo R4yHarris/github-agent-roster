@@ -29,11 +29,14 @@ pub(in crate::shell) struct TurnInput<'a> {
     pub(in crate::shell) prompt: String,
     pub(in crate::shell) deliverables: Vec<String>,
     pub(in crate::shell) report: Report,
+    pub(in crate::shell) planning_only: bool,
 }
 
 impl TurnInput<'_> {
     pub(super) fn turn_limit(&self) -> usize {
-        if self.report != Report::None
+        if self.planning_only {
+            16
+        } else if self.report != Report::None
             && self.deliverables.is_empty()
             && extract_referenced_project_number(self.user_text).is_none()
         {
@@ -91,12 +94,21 @@ impl ShellSession {
         repos
     }
 
-    pub(in crate::shell) fn agent_input<'a>(&self, user_text: &'a str) -> TurnInput<'a> {
-        if let Some(context) = &self.workspace_context {
+    pub(in crate::shell) fn agent_input<'a>(
+        &mut self,
+        user_text: &'a str,
+        planning_only: bool,
+    ) -> TurnInput<'a> {
+        if let Some(context) = self.workspace_context.clone() {
             self.agent_progress(&format!(
                 "Using session workspace {} ({}); checking explicit repository references...",
                 context.target().display(),
                 context.branch.as_deref().unwrap_or("-")
+            ));
+        } else if self.current_root().join(".git").exists() {
+            self.agent_progress(&format!(
+                "Using current Git repository {}; checking explicit repository references...",
+                self.current_root().display()
             ));
         } else {
             self.agent_progress(&format!(
@@ -104,27 +116,34 @@ impl ShellSession {
                 self.cwd.display()
             ));
         }
-        let direct = if self.workspace_context.is_some() {
+        let current = self.current_root();
+        let current_git = current.join(".git").exists();
+        let direct = if self.workspace_context.is_some() || current_git {
             direct_named_repositories(
                 user_text,
                 &self.cwd,
                 self.workspace_context
                     .as_ref()
-                    .map(|context| context.repository.as_path()),
+                    .map(|context| context.repository.as_path())
+                    .or_else(|| current_git.then_some(current.as_path())),
             )
         } else {
             Vec::new()
         };
-        let discover = self.workspace_context.is_none()
-            || (direct.is_empty()
-                && (explicit_repository_hint(user_text)
-                    || self.workspace_context.as_ref().is_some_and(|context| {
-                        context
-                            .repository
-                            .file_name()
-                            .and_then(|name| name.to_str())
-                            .is_some_and(|name| mentions_name(user_text, name))
-                    })));
+        let discover = if self.workspace_context.is_none() && current_git {
+            direct.is_empty() && explicit_repository_hint(user_text)
+        } else {
+            self.workspace_context.is_none()
+                || (direct.is_empty()
+                    && (explicit_repository_hint(user_text)
+                        || self.workspace_context.as_ref().is_some_and(|context| {
+                            context
+                                .repository
+                                .file_name()
+                                .and_then(|name| name.to_str())
+                                .is_some_and(|name| mentions_name(user_text, name))
+                        })))
+        };
         let drives = if discover {
             discover_drives(&self.cwd, &self.environment)
         } else {
@@ -142,6 +161,17 @@ impl ShellSession {
                 !same_workspace_path(Path::new(&found.path), Path::new(&repo.path))
             });
             repos.insert(0, repo.clone());
+        }
+        if current_git
+            && self.workspace_context.is_none()
+            && !repos
+                .iter()
+                .any(|repo| same_workspace_path(Path::new(&repo.path), &current))
+        {
+            repos.insert(
+                0,
+                inspect_git_repo(&current, current.join(".git").is_file()),
+            );
         }
         let mut matched_repos = if let Some(context) = &self.workspace_context {
             let explicit = explicit_target_repositories(user_text, &repos);
@@ -170,6 +200,18 @@ impl ShellSession {
                     }
                 }
                 matched
+            } else {
+                explicit
+            }
+        } else if current_git {
+            let explicit = explicit_target_repositories(user_text, &repos);
+            if explicit.is_empty() {
+                repos
+                    .iter()
+                    .find(|repo| same_workspace_path(Path::new(&repo.path), &current))
+                    .cloned()
+                    .into_iter()
+                    .collect()
             } else {
                 explicit
             }
@@ -212,7 +254,10 @@ impl ShellSession {
         } else {
             String::new()
         };
-        let prompt = self.agent_prompt(user_text, &drives, &repos, &deep_initial_evidence);
+        let mut prompt = self.agent_prompt(user_text, &drives, &repos, &deep_initial_evidence);
+        if planning_only {
+            prompt.push_str("\n\nPlanning-only Ask: inspect repository evidence and return a bounded plan with a first executable slice, allowed files, acceptance checks, dependencies and blockers. Do not write project files, run implementation tests, start native delivery or publish. State explicitly when no implementation started.");
+        }
         let requested_deliverables = extract_requested_deliverable_files(user_text);
         let report = if wants_html_report(user_text) {
             Report::Html
@@ -231,6 +276,7 @@ impl ShellSession {
             prompt,
             deliverables: requested_deliverables,
             report,
+            planning_only,
         }
     }
 

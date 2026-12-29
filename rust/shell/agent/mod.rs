@@ -11,7 +11,7 @@ mod translation;
 mod turn;
 
 use super::{ShellSession, session::Verbosity};
-use std::io::Write;
+use crate::shell::observer::ShellLiveObserver;
 
 #[cfg(test)]
 pub(super) use context::NLP_ORCHESTRATOR_SYSTEM_PROMPT;
@@ -31,10 +31,23 @@ pub use schema::nlp_agent_tool_definitions;
 pub use translation::{NaturalLanguageTranslation, parse_natural_language_translation_json};
 
 impl ShellSession {
-    fn agent_progress(&self, message: &str) {
+    pub(super) fn agent_progress(&mut self, message: &str) {
         if self.live_output && self.verbosity != Verbosity::Quiet {
-            let _ = writeln!(std::io::stdout(), "  -> {message}");
-            let _ = std::io::stdout().flush();
+            let mut observer = ShellLiveObserver::new(
+                &mut self.display,
+                &mut self.last_measured_seat,
+                &mut self.last_finish_reason,
+                &self.ask_queue,
+                self.statusbar,
+                self.debug.enabled(),
+                self.color,
+                self.live_output,
+                &mut self.tray_visible,
+                &mut self.bar_lines,
+                self.last_issue,
+            );
+            observer.verbosity = self.verbosity;
+            observer.write_live(&format!("  -> {message}\n"), false, None);
         }
     }
 

@@ -72,6 +72,9 @@ impl ShellSession {
         input: &TurnInput<'_>,
         activity: &mut ToolActivity,
     ) -> Result<Option<String>, Error> {
+        if input.planning_only {
+            return Ok(None);
+        }
         let written = &activity.files;
         if written.is_empty() && !delivery_request(input.user_text) {
             return Ok(None);

@@ -18,6 +18,106 @@ use crate::text::Text;
 use crate::{Error, config, domain};
 use std::fs;
 use std::path::{Path, PathBuf};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+
+async fn mock_planning_model(listener: TcpListener) -> Result<Value, Error> {
+    let (mut socket, _) = listener
+        .accept()
+        .await
+        .map_err(|error| Error::new("Error", error.to_string()))?;
+    let mut bytes = Vec::new();
+    let (header_end, length) = loop {
+        let mut chunk = [0; 4096];
+        let count = socket
+            .read(&mut chunk)
+            .await
+            .map_err(|error| Error::new("Error", error.to_string()))?;
+        if count == 0 || bytes.len() > 1_048_576 {
+            return Err(Error::type_error(
+                "Incomplete or oversized mock model request",
+            ));
+        }
+        bytes.extend_from_slice(
+            chunk
+                .get(..count)
+                .ok_or_else(|| Error::type_error("Invalid mock model read length"))?,
+        );
+        let Some(end) = bytes.windows(4).position(|part| part == b"\r\n\r\n") else {
+            continue;
+        };
+        let headers = std::str::from_utf8(
+            bytes
+                .get(..end)
+                .ok_or_else(|| Error::type_error("Missing mock model headers"))?,
+        )
+        .map_err(|_| Error::type_error("Invalid mock model headers"))?;
+        let length = headers
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().ok())
+                    .flatten()
+            })
+            .filter(|length| *length <= 1_048_576)
+            .ok_or_else(|| Error::type_error("Missing bounded mock model body"))?;
+        if bytes.len() >= end + 4 + length {
+            break (end + 4, length);
+        }
+    };
+    let body = std::str::from_utf8(
+        bytes
+            .get(header_end..header_end + length)
+            .ok_or_else(|| Error::type_error("Missing mock model body"))?,
+    )
+    .map_err(|_| Error::type_error("Invalid mock model body"))?;
+    let body = crate::json::parse(&Text::from(body))?;
+    let response = Value::object(vec![
+        ("id", Value::string("mock-planning")),
+        ("model", Value::string("fixture-model")),
+        (
+            "choices",
+            Value::Array(vec![Value::object(vec![
+                ("index", Value::Number(0.0)),
+                (
+                    "message",
+                    Value::object(vec![
+                        ("role", Value::string("assistant")),
+                        (
+                            "content",
+                            Value::string(
+                                "## Plan\n1. Inventory Rust boundaries.\n2. Migrate one bounded service with checks.",
+                            ),
+                        ),
+                    ]),
+                ),
+                ("finish_reason", Value::string("stop")),
+            ])]),
+        ),
+        (
+            "usage",
+            Value::object(vec![
+                ("prompt_tokens", Value::Number(42.0)),
+                ("completion_tokens", Value::Number(12.0)),
+            ]),
+        ),
+    ])
+    .json();
+    let headers = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        response.len()
+    );
+    socket
+        .write_all(format!("{headers}{response}").as_bytes())
+        .await
+        .map_err(|error| Error::new("Error", error.to_string()))?;
+    socket
+        .shutdown()
+        .await
+        .map_err(|error| Error::new("Error", error.to_string()))?;
+    Ok(body)
+}
 
 #[tokio::test(flavor = "current_thread")]
 async fn question_scope_and_plan_keep_the_original_operator_text()
@@ -807,7 +907,7 @@ async fn follow_up_ask_remembers_selected_worktree_and_directory_reads_recover()
     let follow_up = "Complete the migration of the entire backend and api/web services for the monorepo to Rust, maintain quality, security and no comments; deploy to a local or Azure stack via CLI and GitHub Actions. Work to completion.";
     assert!(!explicit_repository_hint(follow_up));
     session.last_ask_text = Some(follow_up.to_owned());
-    let input = session.agent_input(follow_up);
+    let input = session.agent_input(follow_up, false);
     assert_eq!(input.matched_repos.len(), 1);
     assert!(same_workspace_path(
         Path::new(&input.matched_repos[0].path),
@@ -1071,6 +1171,124 @@ async fn saved_sessions_list_empty_and_resume_context_without_restarting_seats()
         .dispatch_line(&format!("/resume session {}", &id[..8]))
         .await?;
     assert!(matches!(alias, ShellAction::Continue(text) if text.contains("Resumed session")));
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn fresh_git_unbounded_ask_uses_current_repo_and_returns_a_plan_without_delivery()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = std::env::temp_dir().join(format!("roster-fresh-planning-{}", files::nonce()?));
+    let repo = root.join("Barberlytics");
+    let sibling = root.join("github-agent-roster");
+    files::create_private_directories(&repo)?;
+    files::create_private_directories(&sibling)?;
+    let git = std::env::var_os("ROSTER_TEST_GIT").unwrap_or_else(|| "git".into());
+    for target in [&repo, &sibling] {
+        assert!(
+            std::process::Command::new(&git)
+                .current_dir(target)
+                .args(["init", "-b", "main", "--quiet"])
+                .status()?
+                .success()
+        );
+    }
+    fs::write(repo.join("README.md"), "Barberlytics planning evidence\n")?;
+    fs::write(sibling.join("README.md"), "unrelated repository\n")?;
+    let env = Value::object(vec![
+        ("HOME", Value::string(&root.display().to_string())),
+        ("USERPROFILE", Value::string(&root.display().to_string())),
+        (
+            "ROSTER_MACHINE_HOME",
+            Value::string(&root.join("machine").display().to_string()),
+        ),
+    ]);
+    let mut session = ShellSession::new(&repo, Path::new(env!("CARGO_MANIFEST_DIR")), &env, false)?;
+    session.config = config::defaults()?.as_value().clone();
+    session.auto_route_mode = "off".to_owned();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+    let address = listener.local_addr()?;
+    let mut llm = session.config.get("llm").cloned().ok_or("missing llm")?;
+    domain::put(
+        &mut llm,
+        "base_url",
+        Value::string(&format!("http://{address}/v1")),
+    )?;
+    domain::put(&mut llm, "model", Value::string("fixture-model"))?;
+    domain::put(&mut llm, "api_key_optional", Value::Boolean(true))?;
+    domain::put(&mut session.config, "llm", llm)?;
+    let ask = "Complete the migration of the entire backend and api/web services for the monorepo to Rust, maintain the quality, security and rules fo the repo incluidng no comments except the copyright statement at the top of files. It should be setup to deploy to a local or azure stack via CLI and github actions deployments via GHID etc. Work to completion.";
+    assert_eq!(
+        crate::planning::intake::classify_ask(ask)?.kind,
+        crate::planning::intake::Kind::Clarify
+    );
+    let (result, request) = tokio::join!(
+        session.run_ask_text_mode(ask, crate::shell::ask::AskMode::Bare),
+        tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            mock_planning_model(listener)
+        )
+    );
+    let request = request??;
+    let output = result?;
+    assert!(output.contains("Planning only: no implementation or publication started."));
+    assert!(output.contains("## Plan"));
+    assert!(output.contains("Migrate one bounded service"));
+    assert_eq!(session.display.get("state"), Some(&Value::string("passed")));
+    assert!(session.last_ask_file.is_none());
+    assert!(!session.pending_confirm);
+    assert!(session.pending_clarification.is_none());
+    assert_eq!(session.conversation_turns.len(), 1);
+    assert!(same_workspace_path(
+        &session
+            .workspace_context
+            .as_ref()
+            .ok_or("missing current workspace")?
+            .repository,
+        &repo
+    ));
+    assert_eq!(
+        fs::read_to_string(repo.join("README.md"))?,
+        "Barberlytics planning evidence\n"
+    );
+    assert!(!repo.join("PLAN.md").exists());
+    let request = request.json();
+    assert!(request.contains("Planning-only Ask"));
+    assert!(request.contains("Barberlytics"));
+    assert!(!request.contains(&sibling.display().to_string().replace('\\', "\\\\")));
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn clarification_waiting_state_clears_when_the_operator_cancels()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = std::env::temp_dir().join(format!("roster-waiting-state-{}", files::nonce()?));
+    files::create_private_directories(&root)?;
+    let env = Value::object(vec![(
+        "ROSTER_MACHINE_HOME",
+        Value::string(&root.join("machine").display().to_string()),
+    )]);
+    let mut session = ShellSession::new(&root, &root, &env, false)?;
+    session.config = config::defaults()?.as_value().clone();
+    let (action, work) =
+        crate::shell::repl::submit_line(&mut session, "/plan Write a deployment checklist", false)
+            .await?;
+    assert!(work);
+    assert!(
+        matches!(action, ShellAction::Continue(text) if text.contains("Checkpoint saved privately"))
+    );
+    assert_eq!(
+        session.display.get("state"),
+        Some(&Value::string("waiting"))
+    );
+    let (action, _) =
+        crate::shell::repl::submit_line(&mut session, "/clarify cancel", false).await?;
+    assert!(
+        matches!(action, ShellAction::Continue(text) if text.contains("Clarification cancelled"))
+    );
+    assert_eq!(session.display.get("state"), Some(&Value::string("idle")));
+    assert!(session.pending_clarification.is_none());
     fs::remove_dir_all(root)?;
     Ok(())
 }

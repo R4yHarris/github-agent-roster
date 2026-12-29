@@ -35,7 +35,14 @@ steering. `/stop` requests cancellation; wait for cleanup before retrying.
 Normal progress names the actual step and tool action, such as choosing a plan
 of action, reading repository evidence, checking permission for Cargo tests,
 or reviewing check output. A model decision is not a claim that `PLAN.md` was
-written; file actions name the actual artifact.
+written; file actions name the actual artifact. Fresh unscoped Asks in a Git
+checkout select that checkout and enter read-only planning: Roster inspects
+evidence and proposes a bounded first slice, allowed files and checks; it does
+not start migration code, tests or publication. While a model response is
+pending, the shell reports a heartbeat at 10 seconds, again at 20 and 30
+seconds, then every 30 seconds, with `/status`, `/steer` and `/stop` available.
+The rail returns to `idle` after a completed read-only action; a pending
+clarification or approval shows `waiting`, and a ready plan stays `plan`.
 While idle, use `/queue pause`, `/queue list`, `/queue move 2 1` and
 `/queue run` to control order. `/queue edit N TEXT`, `/queue duplicate N`
 and `/queue recall N` manage entries without starting them; Shift+Left recalls
