@@ -8,7 +8,7 @@ use crate::{Error, domain};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub(super) fn synthesis_request(user_context: &str, messages: &[Value]) -> Value {
+pub(super) fn synthesis_request(input: &TurnInput<'_>, messages: &[Value]) -> Value {
     let mut collected_tool_evidence = String::new();
     for msg in messages {
         if domain::is_text(msg.get("role"), "tool") {
@@ -29,18 +29,26 @@ pub(super) fn synthesis_request(user_context: &str, messages: &[Value]) -> Value
             }
         }
     }
-    let synth_user = format!(
-        "{user_context}\n\nAdditional Tool Inspection Evidence:\n{collected_tool_evidence}\n\nWrite the complete, self-contained, deeply technical Markdown report fulfilling the user's request in a single response (covering repository structure, supported features & functionality, outstanding items, and quality, security & maintainability evaluations and numeric scores out of 100). Output ONLY the Markdown document; do not emit <tool_call> tags, function calls, or raw HTML tags."
-    );
+    let synth_user = if input.planning_only {
+        format!(
+            "{}\n\nAdditional Tool Inspection Evidence:\n{collected_tool_evidence}\n\nReturn a bounded implementation plan grounded in the supplied repository evidence. Include current state, a first executable slice with allowed files and acceptance checks, dependencies, blockers and the next operator action. Do not claim implementation or tests ran. Output only Markdown, without tool calls.",
+            input.prompt
+        )
+    } else {
+        format!(
+            "{}\n\nAdditional Tool Inspection Evidence:\n{collected_tool_evidence}\n\nWrite the complete, self-contained, deeply technical Markdown report fulfilling the user's request in a single response (covering repository structure, supported features & functionality, outstanding items, and quality, security & maintainability evaluations and numeric scores out of 100). Output ONLY the Markdown document; do not emit <tool_call> tags, function calls, or raw HTML tags.",
+            input.prompt
+        )
+    };
+    let system = if input.planning_only {
+        "You are Roster's planning seat. Inspect only supplied evidence and produce a bounded plan for an unscoped Ask. Never claim that code, tests, delivery or publication completed. Output only Markdown."
+    } else {
+        "You are Roster, a Principal Software Architect, Application Security Auditor, and SDLC Compliance Engineer. Author a thorough, board-ready, evidence-grounded Markdown report based strictly on the supplied repository inspection evidence and tool outputs. Cite real file paths, configurations, workflows, and policies found in the repository. Output only pure Markdown without any <tool_call> tags or tool invocations."
+    };
     let grace_messages = vec![
         Value::object(vec![
             ("role", Value::string("system")),
-            (
-                "content",
-                Value::string(
-                    "You are Roster, a Principal Software Architect, Application Security Auditor, and SDLC Compliance Engineer. Author a thorough, board-ready, evidence-grounded Markdown report based strictly on the supplied repository inspection evidence and tool outputs. Cite real file paths, configurations, workflows, and policies found in the repository. Output only pure Markdown without any <tool_call> tags or tool invocations.",
-                ),
-            ),
+            ("content", Value::string(system)),
         ]),
         Value::object(vec![
             ("role", Value::string("user")),
@@ -71,11 +79,34 @@ impl ShellSession {
                 final_text = Some(written_body.trim().to_owned());
             }
         }
+        if final_text.is_none() && input.planning_only {
+            if self.pending_clarification.is_some() {
+                return Ok(Some(
+                    "Planning only: the model did not return a bounded plan. No implementation or publication started. Reply with a named first slice, allowed files and acceptance checks; /clarify cancel keeps the workspace unchanged.\n".to_owned(),
+                ));
+            }
+            let root = input
+                .matched_repos
+                .first()
+                .map(|repo| PathBuf::from(&repo.path))
+                .unwrap_or_else(|| self.cwd.clone());
+            let clarification = self.request_clarification(
+                &root,
+                input.user_text.to_owned(),
+                crate::shell::ask::AskMode::Explicit,
+            )?;
+            return Ok(Some(format!(
+                "Planning only: repository evidence was inspected, but the model did not return a bounded plan. No implementation or publication started.\n{clarification}"
+            )));
+        }
         if final_text.is_none() && !input.evidence.is_empty() {
             final_text = Some(input.evidence.clone());
         }
 
         domain::put(&mut self.display, "lastTestName", Value::Null)?;
+        if input.planning_only && final_text.is_some() && self.pending_clarification.is_some() {
+            self.clear_clarification()?;
+        }
         let Some(reply) = final_text else {
             if !command_outputs.is_empty() {
                 let joined = command_outputs.join("\n");
@@ -92,6 +123,11 @@ impl ShellSession {
         };
         let reply = self.finish_report(input, &mut wrote_files, reply)?;
         let mut header = String::new();
+        if input.planning_only {
+            header.push_str(
+                "Planning only: no implementation or publication started. Review the proposed first slice before authorizing delivery.\n",
+            );
+        }
         if !tool_trace.is_empty() {
             header.push_str(&format!(
                 "Agent tools executed ({}): {}\n",

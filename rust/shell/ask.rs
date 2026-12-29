@@ -6,8 +6,6 @@ use crate::shell::delivery::LocalDelivery;
 use crate::shell::dispatch::compound_workspace_text;
 use crate::shell::observer::ShellLiveObserver;
 use crate::shell::permissions::PendingPermission;
-use crate::shell::render::ansi_paint;
-use crate::shell::session::Verbosity;
 use crate::shell::workspace::{
     auto_discover_question_files, matches_inventory, repository_overview, wants_html_report,
 };
@@ -147,15 +145,20 @@ impl ShellSession {
         let root = self.ask_target_root(cleaned);
 
         let has_git = root.join(".git").exists();
-        if mode == AskMode::Bare
+        let planning_only = has_git
+            && request.kind == Kind::Clarify
+            && !wants_html_report(cleaned)
+            && !is_direct_file_creation_request(cleaned);
+        if mode != AskMode::Plan
             && !requirements.explicit
             && requirements.output_directory.is_none()
             && self.has_configured_endpoint()
-            && (!has_git
-                || self.workspace_context.is_some()
-                || extract_referenced_project_number(cleaned).is_some())
+            && (!has_git || planning_only || extract_referenced_project_number(cleaned).is_some())
         {
-            if let Some(output) = self.run_agentic_nlp_turn(cleaned).await? {
+            if planning_only {
+                self.remember_explicit_workspace(&root)?;
+            }
+            if let Some(output) = self.run_agentic_nlp_turn(cleaned, planning_only).await? {
                 return Ok(output);
             }
         }
@@ -325,40 +328,14 @@ impl ShellSession {
     }
 
     fn announce_translation(&mut self, root: &Path) -> Result<(), Error> {
-        if !self.live_output || self.verbosity == Verbosity::Quiet {
-            return Ok(());
-        }
         self.begin_phase("planning")?;
-        let mut obs = ShellLiveObserver::new(
-            &mut self.display,
-            &mut self.last_measured_seat,
-            &mut self.last_finish_reason,
-            &self.ask_queue,
-            self.statusbar,
-            self.debug.enabled(),
-            self.color,
-            self.live_output,
-            &mut self.tray_visible,
-            &mut self.bar_lines,
-            self.last_issue,
-        );
-        obs.write_live(
+        self.agent_phase(
+            1,
             &format!(
-                "{}\n",
-                ansi_paint(
-                    &format!(
-                        "local translating natural-language ask via LLM (target: {})",
-                        root.display()
-                    ),
-                    "dim",
-                    self.color
-                )
+                "Planning: identifying a bounded outcome, files and checks for {} (no plan file written yet)",
+                root.display()
             ),
-            false,
-            Some("nlp-translate"),
-        );
-
-        Ok(())
+        )
     }
 
     fn report_task(&self, root: &Path, cleaned: &str) -> AskTranslation {
@@ -417,7 +394,7 @@ impl ShellSession {
         Ok(())
     }
 
-    fn request_clarification(
+    pub(in crate::shell) fn request_clarification(
         &mut self,
         root: &Path,
         cleaned: String,
@@ -425,8 +402,9 @@ impl ShellSession {
     ) -> Result<String, Error> {
         self.cancellation.token().check()?;
         let api_key_env = self.api_key_env();
+        let checkpoint_ask = self.pending_clarification.as_deref().unwrap_or(&cleaned);
         let cp = crate::ask::save_clarification(
-            &cleaned,
+            checkpoint_ask,
             &crate::ask::ClarificationOptions {
                 repo_root: root,
                 env: Some(&self.environment),
@@ -438,6 +416,7 @@ impl ShellSession {
         let original = cp.original_ask.clone();
         let clarify_out = ask::clarify_outcome(&cleaned, Some(cp))?;
         self.pending_clarification = Some(original);
+        domain::put(&mut self.display, "state", Value::string("waiting"))?;
         self.clarification_mode = match mode {
             AskMode::Plan => AskMode::Plan,
             AskMode::Bare | AskMode::Explicit => AskMode::Explicit,
@@ -448,9 +427,13 @@ impl ShellSession {
         ))
     }
 
-    pub(super) fn clear_clarification(&mut self) {
+    pub(super) fn clear_clarification(&mut self) -> Result<(), Error> {
         self.pending_clarification = None;
         self.clarification_mode = AskMode::Explicit;
+        if domain::is_text(self.display.get("state"), "waiting") {
+            domain::put(&mut self.display, "state", Value::string("idle"))?;
+        }
+        Ok(())
     }
 
     async fn draft_ask(&mut self, root: &Path, cleaned: &str) -> Result<AskOutcome, Error> {

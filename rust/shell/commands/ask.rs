@@ -46,7 +46,13 @@ impl ShellSession {
         ask: &str,
     ) -> Result<ShellAction, Error> {
         let out = self.run_ask_text_mode(ask, self.clarification_mode).await?;
-        self.clear_clarification();
+        if self.pending_clarification.is_some()
+            && !self.pending_confirm
+            && crate::domain::is_text(self.display.get("state"), "waiting")
+        {
+            return Ok(ShellAction::Continue(out));
+        }
+        self.clear_clarification()?;
         crate::ask::cancel_clarification(&crate::ask::ClarificationOptions {
             repo_root: root,
             env: Some(&self.environment),
@@ -72,7 +78,7 @@ impl ShellSession {
         }
         if raw_args == "cancel" {
             let cancelled = crate::ask::cancel_clarification(&opts)?;
-            self.clear_clarification();
+            self.clear_clarification()?;
             return Ok(ShellAction::Continue(if cancelled {
                 "Clarification cancelled. No new execution or publication started.\n".to_owned()
             } else {

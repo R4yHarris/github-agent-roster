@@ -93,7 +93,17 @@ async fn dispatch_work(
             "failed"
         };
         domain::put(&mut session.display, "state", Value::string(state))?;
-    } else if domain::is_text(session.display.get("state"), "running") {
+    } else if session.pending_permission.is_some()
+        || session.pending_secret.is_some()
+        || session.pending_clarification.is_some()
+    {
+        domain::put(&mut session.display, "state", Value::string("waiting"))?;
+    } else if session.pending_confirm {
+        domain::put(&mut session.display, "state", Value::string("planning"))?;
+    } else if ["running", "planning", "drafting"]
+        .iter()
+        .any(|state| domain::is_text(session.display.get("state"), state))
+    {
         domain::put(&mut session.display, "state", Value::string("idle"))?;
     }
     if let Some(reason) = reason.filter(|_| queue_run) {

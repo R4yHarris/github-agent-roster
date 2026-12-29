@@ -698,7 +698,15 @@ impl ShellSession {
         let now_ms = crate::clock::now_milliseconds()?;
         domain::put(&mut self.display, "review", Value::Null)?;
         domain::put(&mut self.display, "state", Value::string(phase))?;
-        domain::put(&mut self.display, "startedAt", Value::Number(now_ms as f64))
+        domain::put(&mut self.display, "startedAt", Value::Number(now_ms as f64))?;
+        if let Some(reader) = &self.live_reader {
+            let mut display = reader
+                .display
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            *display = self.display.clone();
+        }
+        Ok(())
     }
 
     pub(super) fn save_session_secret(&mut self, name: &str, value: &str) -> Result<(), Error> {

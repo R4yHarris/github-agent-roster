@@ -192,6 +192,29 @@ fn tool_progress(
     }
 }
 
+fn planning_tool_error(name: &str, args: &Value, input: &TurnInput<'_>) -> Option<String> {
+    if !input.planning_only {
+        return None;
+    }
+    let allowed = match name {
+        "list_dir" | "read_file" | "search_text" | "git_inspect" | "run_roster_command" => true,
+        "run_check" => matches!(str_arg(args, "command").as_str(), "git_status" | "status"),
+        "workspace_action" => matches!(str_arg(args, "operation").as_str(), "read" | "git_status"),
+        "manage_project_board" => {
+            matches!(str_arg(args, "action").as_str(), "list" | "view" | "status")
+        }
+        "write_report" => input.report != super::input::Report::None,
+        _ => false,
+    };
+    if allowed {
+        None
+    } else {
+        Some(format!(
+            "Planning only: '{name}' was not executed. An unbounded Ask may inspect evidence and propose a bounded first slice, but cannot write project files, run implementation tests, start delivery or publish. Ask for explicit allowed files and acceptance checks before implementation."
+        ))
+    }
+}
+
 impl ShellSession {
     pub(in crate::shell) async fn run_agent_tools(
         &mut self,
@@ -246,6 +269,13 @@ impl ShellSession {
                 );
                 let error = Value::object(vec![("repetition_guard", Value::string(&guard_msg))]);
                 messages.push(call.response(&error.json()));
+                continue;
+            }
+            if let Some(error) = planning_tool_error(call_name, &args_val, input) {
+                self.agent_progress(&error);
+                messages.push(call.response(
+                    &Value::object(vec![("planning_guard", Value::string(&error))]).json(),
+                ));
                 continue;
             }
 

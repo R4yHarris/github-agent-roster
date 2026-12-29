@@ -25,13 +25,20 @@ The **transcript** scrolls above the rail. `/verbosity normal` shows phases,
 waits and verdicts; `quiet` suppresses narration and `verbose` adds tool
 and streaming details. Decisions and errors remain visible. Repeated
 identical tool calls collapse into one counted line such as `read README.md · 2`,
-and the waiting line is rewritten in place rather than repeated. While a seat
+and the seat waiting line is rewritten in place rather than repeated. While a seat
 streams, its model text grows on a single line that is rewritten in place, never
 one line per token. Repeated full-buffer paints are idempotent, so a producer
 cannot duplicate the beginning of a sentence in the middle of the line; any
 other printed line ends it, so the next delta starts a fresh line. Model
 prompts and file bodies are never printed, and the streamed text never reaches
 the run log, the debug log or a commit trailer.
+Shell model decisions, including an unscoped Ask in a Git checkout, print
+their actual planning phase and tool actions. They show a heartbeat at 10,
+20 and 30 seconds, then every 30 seconds while waiting for a model response;
+`/status`, `/steer` and `/stop` remain available. Planning-only Asks may read
+repository evidence and propose a first bounded slice, but cannot start code
+delivery or publication. A completed planning-only response is not a claim
+that a plan file was written; an actual artifact is named only when written.
 
 The **rail** is pinned between two bright-cyan rules directly above the
 bright-cyan `roster> ` prompt, for example
@@ -89,6 +96,10 @@ rail, never inside the prompt body.
 `--help` and empty arguments with non-TTY stdin print usage and exit 0.
 Use `roster -p -` for a piped prompt. Empty input to `roster shell` without
 an interactive terminal is an error.
+The rail returns to `idle` when a completed operation leaves no pending
+decision. A pending permission, secret or clarification shows `waiting`;
+a ready plan awaiting confirmation shows `plan`. The prompt is still available
+for a new Ask or steering when the prior operation has completed.
 
 ## Native shell structure
 

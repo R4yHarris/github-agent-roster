@@ -6,6 +6,7 @@ use crate::llm::control::NoObserver;
 use crate::llm::http::HttpTransport;
 use crate::llm::openai::CallOptions;
 use crate::{Error, domain};
+use std::future::Future;
 use std::time::Duration;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -59,6 +60,38 @@ pub(super) fn text_request(system: &str, user: &str) -> Value {
 }
 
 impl ShellSession {
+    pub(super) async fn await_model<F: Future>(
+        &mut self,
+        future: F,
+        step: usize,
+        phase: &str,
+    ) -> F::Output {
+        if !self.live_output || self.verbosity == super::session::Verbosity::Quiet {
+            return future.await;
+        }
+        tokio::pin!(future);
+        let start = tokio::time::Instant::now();
+        let mut ticker =
+            tokio::time::interval_at(start + Duration::from_secs(1), Duration::from_secs(1));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut next = 10;
+        loop {
+            tokio::select! {
+                biased;
+                result = &mut future => return result,
+                _ = ticker.tick() => {
+                    let elapsed = start.elapsed().as_secs();
+                    if elapsed >= next {
+                        self.agent_progress(&format!(
+                            "Step {step}: {phase}; waiting for model response ({elapsed}s). /status, /steer and /stop are available."
+                        ));
+                        next += if elapsed < 30 { 10 } else { 30 };
+                    }
+                }
+            }
+        }
+    }
+
     pub(super) async fn complete_text(
         &mut self,
         task: TextTask,
@@ -82,21 +115,32 @@ impl ShellSession {
         };
         let mut transport = HttpTransport::new().map_err(|failure| *failure.error)?;
         let creds = self.llm_credentials();
-        let result = tokio::time::timeout(
-            Duration::from_secs(seconds),
-            chat.complete(
-                request,
-                &mut transport,
-                &mut NoObserver,
-                &creds,
-                CallOptions {
-                    signal: Some(&token),
-                    parent: None,
-                    retry_command: None,
-                },
-            ),
-        )
-        .await;
+        let phase = match task {
+            TextTask::Translation => "Planning",
+            TextTask::InventoryAnswer => "Answering from repository evidence",
+            TextTask::InventorySummary => "Summarizing repository inventory",
+            TextTask::Report => "Writing the requested report",
+        };
+        let result = self
+            .await_model(
+                tokio::time::timeout(
+                    Duration::from_secs(seconds),
+                    chat.complete(
+                        request,
+                        &mut transport,
+                        &mut NoObserver,
+                        &creds,
+                        CallOptions {
+                            signal: Some(&token),
+                            parent: None,
+                            retry_command: None,
+                        },
+                    ),
+                ),
+                1,
+                phase,
+            )
+            .await;
         token.check()?;
         let message = match result {
             Ok(Ok(response)) => {
@@ -144,4 +188,39 @@ impl ShellSession {
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty()))
     }
+}
+
+#[cfg(test)]
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn model_wait_paints_progress_without_changing_the_actual_phase()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = std::env::temp_dir().join(format!(
+        "roster-model-wait-{}",
+        crate::state::files::nonce()?
+    ));
+    crate::state::files::create_private_directories(&root)?;
+    let mut session = ShellSession::new(&root, &root, &Value::object(Vec::new()), false)?;
+    session.live_output = true;
+    session.statusbar = false;
+    session.color = false;
+    session.agent_phase(1, "Planning: inspecting repository evidence")?;
+    session.tray_visible = false;
+    let result = session
+        .await_model(
+            async {
+                tokio::time::sleep(Duration::from_secs(11)).await;
+                "model result"
+            },
+            1,
+            "Planning",
+        )
+        .await;
+    assert_eq!(result, "model result");
+    assert!(session.tray_visible);
+    assert_eq!(
+        session.display.get("agentPhase"),
+        Some(&Value::string("Planning: inspecting repository evidence"))
+    );
+    std::fs::remove_dir_all(root)?;
+    Ok(())
 }
