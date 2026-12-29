@@ -108,6 +108,22 @@ fn operation_key(description: &str) -> String {
     .json()
 }
 
+fn project_check_key(name: &str, root: &Path) -> Result<String, Error> {
+    let root = paths::absolute(root)?;
+    let root = root.to_string_lossy().replace('\\', "/");
+    let root = if cfg!(windows) {
+        root.to_ascii_lowercase()
+    } else {
+        root
+    };
+    Ok(Value::object(vec![
+        ("kind", Value::string("project-check")),
+        ("check", Value::string(name)),
+        ("root", Value::string(&root)),
+    ])
+    .json())
+}
+
 fn aggregate_decisions(decisions: Vec<Decision>) -> Decision {
     let mut selected: Option<Decision> = None;
     for decision in decisions {
@@ -515,6 +531,7 @@ impl ShellSession {
             Ok(result) => {
                 if let Some(context) = result.context {
                     self.workspace_context = Some(context);
+                    self.persist_session_warning();
                 }
                 self.remember_permission_outcome(&result.output, self.active_workspace_name())?;
                 if let Some(grant) = recorded {
@@ -542,10 +559,45 @@ impl ShellSession {
         self.approve_action(Action::new(Kind::Tool, description), description)
     }
 
+    pub(super) fn approve_project_check(&mut self, name: &str, root: &Path) -> Result<(), Error> {
+        let action = Action::new(Kind::Tool, format!("check:{name}"));
+        let description = format!("Execute project code: {name} in {}", root.display());
+        if name != "cargo_test" {
+            return self.approve_action(action, &description);
+        }
+        let permanent = name == "cargo_test";
+        let scope =
+            permanent.then(|| format!("Permanent scope: cargo_test in {} only.", root.display()));
+        self.approve_action_key(
+            action,
+            &description,
+            &project_check_key(name, root)?,
+            permanent,
+            scope.as_deref(),
+        )
+    }
+
     pub(super) fn approve_action(
         &mut self,
         action: Action,
         description: &str,
+    ) -> Result<(), Error> {
+        self.approve_action_key(
+            action,
+            description,
+            &operation_key(description),
+            false,
+            None,
+        )
+    }
+
+    fn approve_action_key(
+        &mut self,
+        action: Action,
+        description: &str,
+        key: &str,
+        permanent: bool,
+        scope_note: Option<&str>,
     ) -> Result<(), Error> {
         self.cancellation.token().check()?;
         if description.chars().any(char::is_control)
@@ -556,11 +608,10 @@ impl ShellSession {
                 "Cannot display this request safely. No action taken.",
             ));
         }
-        let key = operation_key(description);
         let mut decision = self.evaluate_actions(std::slice::from_ref(&action))?;
         if decision.effect == Effect::Ask && decision.source == "default" {
             self.permission_store.refresh()?;
-            if let Some(grant) = self.permission_store.matching(&key) {
+            if let Some(grant) = self.permission_store.matching(key) {
                 decision = Decision::new(
                     Effect::Allow,
                     format!("{} grant {}", grant.scope.label(), grant.short_id()),
@@ -588,16 +639,17 @@ impl ShellSession {
             .map(|reader| reader.live_queue.clone());
         let options = PermissionOptions {
             session: true,
-            permanent: false,
+            permanent,
         };
         println!(
-            "\n[Permission Required]\n{}\n{}",
+            "\n[Permission Required]\n{}{}\n{}",
             permission_card(
                 description,
                 std::slice::from_ref(&action),
                 &decision,
                 &self.cwd
             ),
+            scope_note.map_or_else(String::new, |note| format!("\n{note}")),
             permission_hint(options)
         );
         let choice = match permission_menu(options) {
@@ -618,9 +670,37 @@ impl ShellSession {
                 "Denied. Requested operation not performed.",
             ));
         }
-        if choice == PermissionChoice::Session {
-            self.permission_store
-                .record(&key, description, Scope::Session)?;
+        if matches!(
+            choice,
+            PermissionChoice::Session | PermissionChoice::Permanent
+        ) {
+            let scope = if choice == PermissionChoice::Permanent {
+                if !permanent {
+                    if let Some(queue) = queue {
+                        self.live_reader = LiveRunInputGuard::enter(self, queue)?;
+                    }
+                    return Err(Error::type_error(
+                        "Permanent approval is unavailable for this action.",
+                    ));
+                }
+                Scope::Permanent
+            } else {
+                Scope::Session
+            };
+            let grant = match self.permission_store.record(key, description, scope) {
+                Ok(grant) => grant,
+                Err(error) => {
+                    if let Some(queue) = queue {
+                        self.live_reader = LiveRunInputGuard::enter(self, queue)?;
+                    }
+                    return Err(error);
+                }
+            };
+            println!(
+                "Recorded {} permission {} (exact action only).",
+                scope.label(),
+                grant.short_id()
+            );
         }
         if let Some(queue) = queue {
             self.live_reader = LiveRunInputGuard::enter(self, queue)?;
@@ -833,6 +913,41 @@ mod tests {
             .options()
             .permanent
         );
+    }
+
+    #[test]
+    fn cargo_test_permanent_grants_match_only_the_exact_repository()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = std::env::temp_dir().join(format!(
+            "roster-cargo-permission-{}",
+            crate::state::files::nonce()?
+        ));
+        let project = root.join("project");
+        let other = root.join("other");
+        crate::state::files::create_private_directories(&project)?;
+        crate::state::files::create_private_directories(&other)?;
+        let env = Value::object(vec![(
+            "ROSTER_MACHINE_HOME",
+            Value::string(&root.display().to_string()),
+        )]);
+        let mut session = ShellSession::new(&project, &root, &env, false)?;
+        let key = project_check_key("cargo_test", &project)?;
+        assert_ne!(key, project_check_key("cargo_test", &other)?);
+        session.permission_store.record(
+            &key,
+            &format!("Execute project code: cargo_test in {}", project.display()),
+            Scope::Permanent,
+        )?;
+        session.approve_project_check("cargo_test", &project)?;
+        assert!(session.permission_store.matching(&key).is_some());
+        assert!(
+            session
+                .permission_store
+                .matching(&project_check_key("cargo_test", &other)?)
+                .is_none()
+        );
+        fs::remove_dir_all(root)?;
+        Ok(())
     }
 
     #[tokio::test(flavor = "current_thread")]

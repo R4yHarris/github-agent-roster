@@ -43,6 +43,7 @@ enum Verb {
     Debug,
     History,
     Session,
+    Sessions,
     Context,
     Usage,
     Status,
@@ -104,7 +105,11 @@ impl<'a> Command<'a> {
         let (name, args) = body
             .split_once(|ch| matches!(ch, ' ' | '\t'..='\r'))
             .unwrap_or((body, ""));
-        let verb = match canonical_command(name) {
+        let verb = match if name == "sessions" {
+            "sessions"
+        } else {
+            canonical_command(name)
+        } {
             "quit" => Verb::Quit,
             "help" => Verb::Help,
             "clear" => Verb::Clear,
@@ -120,6 +125,7 @@ impl<'a> Command<'a> {
             "debug" => Verb::Debug,
             "history" => Verb::History,
             "session" => Verb::Session,
+            "sessions" => Verb::Sessions,
             "context" => Verb::Context,
             "usage" => Verb::Usage,
             "status" => Verb::Status,
@@ -224,6 +230,7 @@ impl ShellSession {
             Verb::Debug => self.command_debug(args),
             Verb::History => self.command_history(args),
             Verb::Session => self.command_session(args),
+            Verb::Sessions => self.command_sessions(args),
             Verb::Context => self.command_context(args),
             Verb::Usage => self.command_usage(args),
             Verb::Status => self.command_status(args).await,

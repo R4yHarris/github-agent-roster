@@ -100,7 +100,7 @@ impl ShellSession {
             ));
         } else {
             self.agent_progress(&format!(
-                "Inspecting workspace & discovering repositories ({})...",
+                "Discovering repositories from {} (no saved workspace selected)...",
                 self.cwd.display()
             ));
         }
@@ -202,7 +202,7 @@ impl ShellSession {
                 .collect::<Vec<_>>()
                 .join(", ");
             self.agent_progress(&format!(
-                "Auditing repository structure, docs & governance ({names})..."
+                "Reading repository structure, documentation and governance evidence ({names})..."
             ));
             deep_inspect_repositories(
                 &matched_repos,

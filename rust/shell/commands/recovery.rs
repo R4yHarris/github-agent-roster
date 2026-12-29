@@ -184,6 +184,19 @@ impl ShellSession {
             }
             return Ok(ShellAction::Continue(out));
         }
+        if let Some(id) = raw_args.strip_prefix("session ").map(str::trim) {
+            return self.command_session_resume(id);
+        }
+        if raw_args.eq_ignore_ascii_case("latest")
+            || (raw_args.len() >= 8
+                && raw_args.len() <= 16
+                && raw_args.bytes().all(|byte| byte.is_ascii_hexdigit())
+                && raw_args
+                    .bytes()
+                    .any(|byte| matches!(byte, b'a'..=b'f' | b'A'..=b'F')))
+        {
+            return self.command_session_resume(raw_args);
+        }
         let parts = arguments::split(&Text::from(raw_args), "Use /resume [N] [--green].")?
             .into_iter()
             .map(|w| w.to_utf8())

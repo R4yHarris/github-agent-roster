@@ -85,12 +85,12 @@ impl ShellSession {
         if compound_workspace_text(text)
             && let Some(request) = crate::shell::local_tasks::Request::parse(&self.cwd, text)?
         {
-            self.last_ask_text = Some(text.to_owned());
+            self.note_session_ask(text);
             self.pending_permission_ask = Some(text.to_owned());
             return self.request_permission(PendingPermission::Workspace(request));
         }
         if let Some(request) = local_copy::Request::parse(&self.cwd, text)? {
-            self.last_ask_text = Some(text.to_owned());
+            self.note_session_ask(text);
             self.pending_permission_ask = Some(text.to_owned());
             return self.request_permission(PendingPermission::Copy(request));
         }
@@ -133,7 +133,7 @@ impl ShellSession {
         mode: AskMode,
     ) -> Result<String, Error> {
         let mut request = intake::classify_ask(text)?;
-        self.last_ask_text = Some(request.text.clone());
+        self.note_session_ask(&request.text);
         let cleaned = &request.text;
         let requirements = &request.requirements;
         let inventory = matches_inventory(cleaned, requirements)?;

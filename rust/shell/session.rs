@@ -5,6 +5,7 @@ use crate::shell::configuration::endpoint_host;
 use crate::shell::permissions::PendingPermission;
 use crate::shell::permissions::rules::RuleStore;
 use crate::shell::permissions::store::PermissionStore;
+use crate::shell::sessions::{SessionList, SessionRecord, SessionStore, child_values, children};
 use crate::shell::terminal::LiveRunInputGuard;
 use crate::shell::{ShellHistory, clean_display};
 use crate::state::redaction;
@@ -184,6 +185,10 @@ pub struct ShellSession {
     pub(super) pending_permission_ask: Option<String>,
     pub conversation_turns: Vec<ConversationTurn>,
     pub(super) conversation_revision: u64,
+    pub(super) session_id: String,
+    pub(super) session_created_at: u64,
+    pub(super) session_persistence: bool,
+    pub(super) session_store: SessionStore,
     pub loaded_context_hint_dirs: std::collections::BTreeSet<PathBuf>,
     pub auto_route_mode: String,
     pub last_route_summary: Option<String>,
@@ -262,8 +267,11 @@ impl ShellSession {
         let permission_root = config::machine_config_root(Some(environment))?
             .unwrap_or_else(|| history_root.clone())
             .join(".roster");
-        let permission_store =
-            PermissionStore::open(&permission_root, &crate::state::files::nonce()?)?;
+        let session_id = crate::state::files::nonce()?;
+        let session_created_at = u64::try_from(crate::clock::now_milliseconds()?)
+            .map_err(|_| Error::type_error("System clock precedes the Unix epoch."))?;
+        let permission_store = PermissionStore::open(&permission_root, &session_id)?;
+        let session_store = SessionStore::new(&permission_root);
         let project_root = config::shared_config_root(cwd)?;
         let workspace_root = paths::resolve_project_root(cwd)?;
         let permission_rules = RuleStore::open(
@@ -319,6 +327,10 @@ impl ShellSession {
             pending_permission_ask: None,
             conversation_turns: Vec::new(),
             conversation_revision: 0,
+            session_id,
+            session_created_at,
+            session_persistence: false,
+            session_store,
             loaded_context_hint_dirs: std::collections::BTreeSet::new(),
             auto_route_mode: "auto".to_owned(),
             last_route_summary: None,
@@ -336,6 +348,18 @@ impl ShellSession {
         paths::resolve_project_root(&self.cwd).unwrap_or_else(|_| self.cwd.clone())
     }
 
+    pub(super) fn session_repository_root(&self) -> PathBuf {
+        if let Some(context) = &self.workspace_context {
+            return context.repository.clone();
+        }
+        if let Some(worktree) = &self.last_worktree
+            && let Ok(paths) = paths::repository_paths(worktree)
+        {
+            return paths.repository;
+        }
+        self.current_root()
+    }
+
     pub(super) fn active_workspace_name(&self) -> Option<String> {
         self.workspace_context
             .as_ref()?
@@ -343,6 +367,284 @@ impl ShellSession {
             .file_name()?
             .to_str()
             .map(str::to_owned)
+    }
+
+    pub(super) fn remember_explicit_workspace(&mut self, root: &Path) -> Result<(), Error> {
+        if !root.join(".git").exists() {
+            return Ok(());
+        }
+        if let Some(existing) = &self.workspace_context
+            && (same_workspace_path(root, existing.target())
+                || same_workspace_path(root, &existing.repository))
+        {
+            return Ok(());
+        }
+        let repository = paths::repository_paths(root)?.repository;
+        let worktree = if same_workspace_path(root, &repository) {
+            None
+        } else {
+            Some(root.to_path_buf())
+        };
+        let branch = match crate::shell::banner::current_branch(root) {
+            Ok(branch) if !branch.is_empty() && branch != "-" && branch != "HEAD" => Some(branch),
+            Ok(_) => {
+                crate::shell::banner::run_banner_git(root, &["symbolic-ref", "--short", "HEAD"])
+                    .ok()
+                    .filter(|branch| !branch.is_empty())
+            }
+            Err(error) => {
+                eprintln!(
+                    "Session workspace branch unavailable: {}",
+                    self.redact_text(&error.message)?
+                );
+                None
+            }
+        };
+        self.workspace_context = Some(WorkspaceContext {
+            repository,
+            requested_worktree: None,
+            worktree,
+            branch,
+        });
+        self.persist_session_warning();
+        Ok(())
+    }
+
+    fn session_meaningful(&self) -> bool {
+        self.last_ask_text.is_some()
+            || self.workspace_context.is_some()
+            || self
+                .conversation_turns
+                .iter()
+                .any(|turn| !turn.user.starts_with('!'))
+    }
+
+    fn session_record(&self) -> Result<Option<SessionRecord>, Error> {
+        if !self.session_meaningful() {
+            return Ok(None);
+        }
+        let title = self
+            .last_ask_text
+            .as_deref()
+            .or_else(|| {
+                self.conversation_turns
+                    .iter()
+                    .rev()
+                    .find(|turn| !turn.user.starts_with('!'))
+                    .map(|turn| turn.user.as_str())
+            })
+            .map(|text| {
+                safe_session_text(text)
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .chars()
+                    .take(120)
+                    .collect::<String>()
+            })
+            .filter(|title| !title.is_empty())
+            .or_else(|| self.active_workspace_name())
+            .unwrap_or_else(|| "Workspace session".to_owned());
+        let state = if self.pending_permission.is_some() {
+            "waiting-permission".to_owned()
+        } else if self.pending_secret.is_some() {
+            "waiting-secret".to_owned()
+        } else if self.pending_clarification.is_some() {
+            "waiting-clarification".to_owned()
+        } else if self.pending_confirm {
+            "waiting-plan".to_owned()
+        } else {
+            clean_display(self.display.get("state"), "idle")
+        };
+        let updated_at = u64::try_from(crate::clock::now_milliseconds()?)
+            .map_err(|_| Error::type_error("System clock precedes the Unix epoch."))?
+            .max(self.session_created_at);
+        let mut observed = children(&self.display);
+        for child in &mut observed {
+            child.seat = self.redact_text(&child.seat)?;
+            child.state = self.redact_text(&child.state)?;
+            child.model = self.redact_text(&child.model)?;
+        }
+        Ok(Some(SessionRecord {
+            id: self.session_id.clone(),
+            created_at: self.session_created_at,
+            updated_at,
+            cwd: self.cwd.clone(),
+            title: self.redact_text(&title)?,
+            state: self.redact_text(&state)?,
+            workspace: self.workspace_context.clone(),
+            last_ask: self
+                .last_ask_text
+                .as_deref()
+                .map(|text| self.redact_text(&safe_session_text(text)))
+                .transpose()?,
+            last_result: self
+                .conversation_turns
+                .last()
+                .map(|turn| self.redact_text(&turn.assistant))
+                .transpose()?,
+            turns: self.conversation_turns.clone(),
+            children: observed,
+            last_worktree: self.last_worktree.clone(),
+            last_issue: self.last_issue,
+            last_task: self
+                .last_task
+                .as_deref()
+                .map(|text| self.redact_text(text))
+                .transpose()?,
+        }))
+    }
+
+    pub(super) fn persist_session(&self) -> Result<bool, Error> {
+        if !self.session_persistence {
+            return Ok(false);
+        }
+        let Some(record) = self.session_record()? else {
+            return Ok(false);
+        };
+        self.session_store.save(&record)?;
+        Ok(true)
+    }
+
+    pub(super) fn persist_session_warning(&self) {
+        if let Err(error) = self.persist_session() {
+            let message = self
+                .redact_text(&error.message)
+                .unwrap_or_else(|_| "session history could not be safely displayed".to_owned());
+            eprintln!("Session history could not be saved: {message}");
+        }
+    }
+
+    pub(super) fn note_session_ask(&mut self, text: &str) {
+        self.last_ask_text = Some(text.to_owned());
+        self.persist_session_warning();
+    }
+
+    pub(super) fn saved_sessions(&self, limit: usize) -> Result<SessionList, Error> {
+        self.session_store.list(limit)
+    }
+
+    pub(super) fn startup_sessions(&self) -> Result<String, Error> {
+        let list = self.saved_sessions(8)?;
+        let mut output = crate::shell::sessions::format_sessions(&list.records, &self.session_id);
+        for warning in list.warnings {
+            output.push_str(&format!("Session history warning: {warning}\n"));
+        }
+        self.redact_text(&output)
+    }
+
+    pub(super) fn resume_saved_session(
+        &mut self,
+        selector: &str,
+    ) -> Result<(SessionRecord, bool), Error> {
+        if self.pending_permission.is_some()
+            || self.pending_secret.is_some()
+            || self.pending_clarification.is_some()
+            || self.pending_confirm
+            || self.live_reader.is_some()
+            || !self.ask_queue.is_empty()
+            || !self.attachments.is_empty()
+        {
+            return Err(Error::type_error(
+                "Resolve pending input, queued Asks and attachments before switching sessions.",
+            ));
+        }
+        let steering = self
+            .steering_inbox
+            .lock()
+            .map_err(|_| Error::type_error("Cannot inspect pending steering notes."))?
+            .len();
+        if steering > 0 {
+            return Err(Error::type_error(
+                "Clear or consume pending steering notes before switching sessions.",
+            ));
+        }
+        self.persist_session()?;
+        let mut record = self.session_store.resolve(selector)?;
+        if record.id == self.session_id {
+            let cwd_ready = record.cwd.is_dir();
+            return Ok((record, cwd_ready));
+        }
+        record.title = self.redact_text(&record.title)?;
+        record.state = self.redact_text(&record.state)?;
+        record.last_ask = record
+            .last_ask
+            .map(|text| self.redact_text(&text))
+            .transpose()?;
+        record.last_result = record
+            .last_result
+            .map(|text| self.redact_text(&text))
+            .transpose()?;
+        for turn in &mut record.turns {
+            turn.user = self.redact_text(&turn.user)?;
+            turn.tool_summary = self.redact_text(&turn.tool_summary)?;
+            turn.assistant = self.redact_text(&turn.assistant)?;
+            turn.target_repo = turn
+                .target_repo
+                .take()
+                .map(|text| self.redact_text(&text))
+                .transpose()?;
+        }
+        for child in &mut record.children {
+            child.seat = self.redact_text(&child.seat)?;
+            child.state = self.redact_text(&child.state)?;
+            child.model = self.redact_text(&child.model)?;
+        }
+        crate::state::secure::check_components(&record.cwd)?;
+        if let Some(workspace) = &record.workspace {
+            crate::state::secure::check_components(&workspace.repository)?;
+            if let Some(path) = &workspace.requested_worktree {
+                crate::state::secure::check_components(path)?;
+            }
+            if let Some(path) = &workspace.worktree {
+                crate::state::secure::check_components(path)?;
+            }
+        }
+        if let Some(path) = &record.last_worktree {
+            crate::state::secure::check_components(path)?;
+        }
+        let cwd_ready = record.cwd.is_dir();
+        if cwd_ready {
+            self.cwd = record.cwd.clone();
+        }
+        self.session_id = record.id.clone();
+        self.session_created_at = record.created_at;
+        self.workspace_context = record.workspace.clone();
+        self.last_ask_text = record.last_ask.clone();
+        self.conversation_turns = record.turns.clone();
+        self.conversation_revision = self.conversation_turns.len() as u64;
+        self.last_worktree = record.last_worktree.clone();
+        self.last_issue = record.last_issue;
+        self.last_task = record.last_task.clone();
+        self.last_ask_file = None;
+        self.last_measured_seat = None;
+        self.last_finish_reason = None;
+        self.issue_cache.clear();
+        self.loaded_context_hint_dirs.clear();
+        self.pending_permission_ask = None;
+        domain::put(
+            &mut self.display,
+            "issue",
+            record
+                .last_issue
+                .map_or(Value::Null, |number| Value::Number(number as f64)),
+        )?;
+        domain::put(&mut self.display, "seat", Value::Null)?;
+        domain::put(&mut self.display, "state", Value::string("idle"))?;
+        domain::put(&mut self.display, "busy", Value::Boolean(false))?;
+        domain::put(&mut self.display, "startedAt", Value::Null)?;
+        domain::put(&mut self.display, "lastTestName", Value::Null)?;
+        domain::put(&mut self.display, "review", Value::Null)?;
+        domain::put(&mut self.display, "waves", child_values(&record.children))?;
+        if let Some(branch) = record
+            .workspace
+            .as_ref()
+            .and_then(|workspace| workspace.branch.as_deref())
+        {
+            domain::put(&mut self.display, "branch", Value::string(branch))?;
+        }
+        self.persist_session()?;
+        Ok((record, cwd_ready))
     }
 
     pub(super) fn remember_turn(
@@ -377,6 +679,7 @@ impl ShellSession {
             self.conversation_turns.drain(0..drain);
         }
         self.conversation_revision = self.conversation_revision.saturating_add(1);
+        self.persist_session_warning();
         Ok(())
     }
 

@@ -37,4 +37,36 @@ impl ShellSession {
             let _ = std::io::stdout().flush();
         }
     }
+
+    pub(super) fn agent_phase(&mut self, step: usize, phase: &str) -> Result<(), crate::Error> {
+        let phase = self.redact_text(&crate::shell::strip_vt_only(phase))?;
+        crate::domain::put(
+            &mut self.display,
+            "agentStep",
+            crate::json::Value::Number(step as f64),
+        )?;
+        crate::domain::put(
+            &mut self.display,
+            "agentPhase",
+            crate::json::Value::string(&phase),
+        )?;
+        if let Some(reader) = &self.live_reader {
+            let mut display = reader
+                .display
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            crate::domain::put(
+                &mut display,
+                "agentStep",
+                crate::json::Value::Number(step as f64),
+            )?;
+            crate::domain::put(
+                &mut display,
+                "agentPhase",
+                crate::json::Value::string(&phase),
+            )?;
+        }
+        self.agent_progress(&format!("Step {step}: {phase}"));
+        Ok(())
+    }
 }

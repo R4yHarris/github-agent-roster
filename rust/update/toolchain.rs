@@ -4,10 +4,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-pub(super) struct Toolchain {
-    pub(super) cargo: PathBuf,
+pub(crate) struct Toolchain {
+    pub(crate) cargo: PathBuf,
     pub(super) toolchain: Option<String>,
-    pub(super) warnings: Vec<String>,
+    pub(crate) warnings: Vec<String>,
     cargo_home: Option<PathBuf>,
     rustup_home: Option<PathBuf>,
     rustc: Option<PathBuf>,
@@ -353,7 +353,7 @@ fn selected_real_cargo(selected: &Path, root: &Path) -> Option<Installed> {
     }
 }
 
-pub(super) fn resolve(environment: &Value) -> Result<Toolchain, Error> {
+pub(crate) fn resolve(environment: &Value) -> Result<Toolchain, Error> {
     let mut warnings = Vec::new();
     let selected = path_env(environment, "ROSTER_CARGO");
     if let Some(path) = &selected
@@ -576,11 +576,246 @@ fn rustflags(value: &str) -> (Option<String>, Vec<String>) {
     )
 }
 
+#[derive(Default)]
+struct WindowsLinker {
+    bin: Option<PathBuf>,
+    libs: Vec<PathBuf>,
+    includes: Vec<PathBuf>,
+}
+
+fn windows_arch() -> &'static str {
+    match std::env::consts::ARCH {
+        "x86_64" => "x64",
+        "aarch64" => "arm64",
+        "x86" => "x86",
+        _ => "x64",
+    }
+}
+
+fn windows_roots(environment: &Value) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    for name in [
+        "ProgramW6432",
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "VSINSTALLDIR",
+        "VCToolsInstallDir",
+        "WindowsSdkDir",
+    ] {
+        if let Some(path) = path_env(environment, name) {
+            push_unique(&mut roots, path);
+        }
+    }
+    if cfg!(windows) {
+        for drive in b'C'..=b'Z' {
+            let root = PathBuf::from(format!("{}:\\", drive as char));
+            push_unique(&mut roots, root.join("Program Files"));
+            push_unique(&mut roots, root.join("Program Files (x86)"));
+        }
+    }
+    roots
+}
+
+fn version_key(path: &Path) -> Vec<u64> {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default()
+        .split('.')
+        .filter_map(|part| part.parse::<u64>().ok())
+        .collect()
+}
+
+fn windows_linker(environment: &Value) -> WindowsLinker {
+    let arch = windows_arch();
+    let mut result = WindowsLinker::default();
+    let mut msvc = Vec::new();
+    let mut sdk = Vec::new();
+    for root in windows_roots(environment) {
+        let mut visual = vec![root.join("Microsoft Visual Studio")];
+        if root
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.eq_ignore_ascii_case("Microsoft Visual Studio"))
+        {
+            visual.push(root.clone());
+        }
+        if root
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.eq_ignore_ascii_case("MSVC"))
+        {
+            msvc.push(root.clone());
+        }
+        if root.join("bin").is_dir() && root.join("lib").is_dir() {
+            msvc.push(root.clone());
+        }
+        for visual in visual {
+            let Ok(years) = fs::read_dir(&visual) else {
+                continue;
+            };
+            for year in years.flatten() {
+                let Ok(editions) = fs::read_dir(year.path()) else {
+                    continue;
+                };
+                for edition in editions.flatten() {
+                    let tools = edition.path().join("VC").join("Tools").join("MSVC");
+                    if tools.is_dir() {
+                        msvc.push(tools);
+                    }
+                }
+            }
+        }
+        let kits = root.join("Windows Kits").join("10");
+        if kits.is_dir() {
+            sdk.push(kits);
+        }
+        if root
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name == "10")
+        {
+            sdk.push(root);
+        }
+    }
+    let mut versions = Vec::new();
+    for root in msvc {
+        if root.join("bin").is_dir() && root.join("lib").is_dir() {
+            versions.push(root);
+        } else if let Ok(entries) = fs::read_dir(&root) {
+            versions.extend(
+                entries
+                    .flatten()
+                    .map(|entry| entry.path())
+                    .filter(|path| path.join("bin").is_dir()),
+            );
+        }
+    }
+    versions.sort_by_key(|path| std::cmp::Reverse(version_key(path)));
+    for version in versions {
+        let hosts = if arch == "arm64" {
+            ["Hostarm64", "Hostx64"]
+        } else {
+            ["Hostx64", "Hostx86"]
+        };
+        let linker = hosts.iter().find_map(|host| {
+            let bin = version.join("bin").join(host).join(arch);
+            bin.join("link.exe").is_file().then_some(bin)
+        });
+        if let Some(bin) = linker {
+            result.bin = Some(bin);
+            let lib = version.join("lib").join(arch);
+            if lib.is_dir() {
+                result.libs.push(lib);
+            }
+            let include = version.join("include");
+            if include.is_dir() {
+                result.includes.push(include);
+            }
+            break;
+        }
+    }
+    let mut sdk_versions = Vec::new();
+    for root in sdk {
+        let lib = root.join("Lib");
+        if let Ok(entries) = fs::read_dir(&lib) {
+            sdk_versions.extend(entries.flatten().map(|entry| entry.path()).filter(|path| {
+                path.join("um").join(arch).is_dir() && path.join("ucrt").join(arch).is_dir()
+            }));
+        }
+    }
+    sdk_versions.sort_by_key(|path| std::cmp::Reverse(version_key(path)));
+    if let Some(version) = sdk_versions.first() {
+        result.libs.push(version.join("um").join(arch));
+        result.libs.push(version.join("ucrt").join(arch));
+        if let Some(name) = version.file_name()
+            && let Some(lib) = version.parent()
+            && let Some(root) = lib.parent()
+        {
+            for directory in ["ucrt", "um", "shared", "winrt", "cppwinrt"] {
+                let include = root.join("Include").join(name).join(directory);
+                if include.is_dir() {
+                    result.includes.push(include);
+                }
+            }
+        }
+    }
+    result
+}
+
+fn prepend_paths(
+    command: &mut Command,
+    name: &str,
+    paths: Vec<PathBuf>,
+    environment: &Value,
+) -> Result<(), Error> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let mut selected = paths;
+    if let Some(value) = env(environment, name) {
+        for path in std::env::split_paths(&OsString::from(value)) {
+            push_unique(&mut selected, path);
+        }
+    }
+    let joined = std::env::join_paths(selected)
+        .map_err(|error| Error::new("UpdateToolchain", error.to_string()))?;
+    command.env(name, joined);
+    Ok(())
+}
+
 impl Toolchain {
-    pub(super) fn configure(
+    pub(crate) fn configure(
         &self,
         command: &mut Command,
         environment: &Value,
+    ) -> Result<(), Error> {
+        self.configure_label(command, environment, "Update toolchain")
+    }
+
+    pub(crate) fn configure_project(
+        &self,
+        command: &mut Command,
+        environment: &Value,
+    ) -> Result<(), Error> {
+        self.configure_label(command, environment, "Cargo setup")?;
+        if cfg!(windows) {
+            let explicit_linker = command
+                .get_envs()
+                .find(|(name, _)| *name == "RUSTFLAGS")
+                .and_then(|(_, value)| value)
+                .is_some_and(|flags| flags.to_string_lossy().contains("linker="))
+                || env(
+                    environment,
+                    &format!(
+                        "CARGO_TARGET_{}_LINKER",
+                        host_triple().replace('-', "_").to_ascii_uppercase()
+                    ),
+                )
+                .is_some();
+            if !explicit_linker {
+                let linker = windows_linker(environment);
+                if let Some(bin) = linker.bin {
+                    let mut paths = vec![bin];
+                    if let Some(cargo_bin) = self.cargo.parent() {
+                        push_unique(&mut paths, cargo_bin.to_path_buf());
+                    }
+                    if let Some(home) = &self.cargo_home {
+                        push_unique(&mut paths, home.join("bin"));
+                    }
+                    prepend_paths(command, "PATH", paths, environment)?;
+                }
+                prepend_paths(command, "LIB", linker.libs, environment)?;
+                prepend_paths(command, "INCLUDE", linker.includes, environment)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn configure_label(
+        &self,
+        command: &mut Command,
+        environment: &Value,
+        label: &str,
     ) -> Result<(), Error> {
         if let Some(home) = &self.cargo_home {
             command.env("CARGO_HOME", home);
@@ -628,7 +863,7 @@ impl Toolchain {
                 command.env_remove("RUSTFLAGS");
             }
             for warning in warnings {
-                eprintln!("Update toolchain: {warning}");
+                eprintln!("{label}: {warning}");
             }
         } else {
             command.env_remove("RUSTFLAGS");
@@ -641,6 +876,48 @@ impl Toolchain {
 mod tests {
     use super::*;
     use crate::state::files;
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_project_linker_discovers_msvc_and_sdk_libraries()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = fixture()?;
+        let msvc = root.join("msvc").join("99.0.99999");
+        let arch = windows_arch();
+        let host = if arch == "arm64" {
+            "Hostarm64"
+        } else {
+            "Hostx64"
+        };
+        let bin = msvc.join("bin").join(host).join(arch);
+        let msvc_lib = msvc.join("lib").join(arch);
+        let msvc_include = msvc.join("include");
+        files::create_private_directories(&bin)?;
+        files::create_private_directories(&msvc_lib)?;
+        files::create_private_directories(&msvc_include)?;
+        fs::write(bin.join("link.exe"), b"fixture")?;
+        let sdk = root.join("sdk").join("10");
+        let sdk_version = "99.0.99999.0";
+        let um = sdk.join("Lib").join(sdk_version).join("um").join(arch);
+        let ucrt = sdk.join("Lib").join(sdk_version).join("ucrt").join(arch);
+        let include = sdk.join("Include").join(sdk_version).join("ucrt");
+        files::create_private_directories(&um)?;
+        files::create_private_directories(&ucrt)?;
+        files::create_private_directories(&include)?;
+        let environment = environment(vec![
+            ("VCToolsInstallDir", msvc.display().to_string()),
+            ("WindowsSdkDir", sdk.display().to_string()),
+        ]);
+        let linker = windows_linker(&environment);
+        assert_eq!(linker.bin, Some(bin));
+        assert!(linker.libs.contains(&msvc_lib));
+        assert!(linker.libs.contains(&um));
+        assert!(linker.libs.contains(&ucrt));
+        assert!(linker.includes.contains(&msvc_include));
+        assert!(linker.includes.contains(&include));
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
 
     fn fixture() -> Result<PathBuf, Error> {
         let root =

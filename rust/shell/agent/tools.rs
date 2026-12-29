@@ -6,11 +6,8 @@ use super::context::canonical_tool_call_signature;
 use super::input::TurnInput;
 use super::translation::model_read_only_command;
 use crate::json::Value;
-use crate::shell::session::Verbosity;
 use crate::shell::workspace::{inspect_git_repo, read_workspace_git};
-use crate::shell::{
-    RepoEntry, ShellAction, ShellSession, deep_inspect_repositories, strip_vt_only,
-};
+use crate::shell::{RepoEntry, ShellAction, ShellSession, deep_inspect_repositories};
 use crate::text::Text;
 use crate::{Error, domain};
 use std::collections::BTreeSet;
@@ -89,6 +86,112 @@ fn str_arg(args: &Value, key: &str) -> String {
         .to_owned()
 }
 
+fn tool_progress(
+    session: &ShellSession,
+    name: &str,
+    args: &Value,
+    input: &TurnInput<'_>,
+) -> String {
+    let raw = str_arg(args, "path");
+    let repo = str_arg(args, "repo");
+    let target = |value: &str| {
+        session
+            .resolve_agent_target(if value.is_empty() { "." } else { value }, &input.repos)
+            .display()
+            .to_string()
+    };
+    match name {
+        "list_dir" => format!("Inspecting directory {}", target(&raw)),
+        "read_file" => format!("Reading file {}", target(&raw)),
+        "search_text" => format!(
+            "Searching {} for {}",
+            target(&raw),
+            str_arg(args, "pattern")
+        ),
+        "git_inspect" => {
+            let operation = str_arg(args, "operation");
+            format!(
+                "Inspecting Git {} in {}",
+                if operation.is_empty() {
+                    "deep audit"
+                } else {
+                    &operation
+                },
+                target(&repo)
+            )
+        }
+        "run_check" => {
+            let command = str_arg(args, "command");
+            let label = match command.as_str() {
+                "cargo" | "cargo_test" => "Cargo tests",
+                "node_build" | "build" => "the Node build",
+                "node_test" => "Node tests",
+                "pytest" | "python_test" => "Python tests",
+                "git_status" | "status" => "Git status",
+                _ => command.as_str(),
+            };
+            format!(
+                "Checking permission and preparing {label} in {}",
+                target(&repo)
+            )
+        }
+        "write_file"
+            if raw
+                .rsplit(['/', '\\'])
+                .next()
+                .is_some_and(|name| name.eq_ignore_ascii_case("PLAN.md")) =>
+        {
+            format!("Writing plan file {}", target(&raw))
+        }
+        "write_file"
+            if raw
+                .rsplit(['/', '\\'])
+                .next()
+                .is_some_and(|name| name.eq_ignore_ascii_case("TASK.md")) =>
+        {
+            format!("Writing task file {}", target(&raw))
+        }
+        "write_file" => format!("Writing file {}", target(&raw)),
+        "edit_file" => format!("Editing file {}", target(&raw)),
+        "write_report" if raw.is_empty() => "Writing the requested report".to_owned(),
+        "write_report" => format!("Writing report {}", target(&raw)),
+        "workspace_action" => {
+            let operation = str_arg(args, "operation");
+            let source = str_arg(args, "source");
+            let destination = str_arg(args, "destination");
+            let label = match operation.as_str() {
+                "git_init" => "Git initialization",
+                "git_status" => "Git status",
+                "git_worktree_add" => "Git worktree creation",
+                "read" => "file read",
+                "create" => "file creation",
+                "write" => "file write",
+                "edit" => "file edit",
+                "delete" => "file deletion",
+                "mkdir" => "directory creation",
+                "copy" => "copy",
+                "move" => "move",
+                _ => operation.as_str(),
+            };
+            if destination.is_empty() {
+                format!("Preparing {label} in {}", target(&source))
+            } else if operation == "git_worktree_add" && !destination.contains(['/', '\\']) {
+                format!("Preparing {label} {destination} in {}", target(&source))
+            } else {
+                format!(
+                    "Preparing {label} from {} to {}",
+                    target(&source),
+                    target(&destination)
+                )
+            }
+        }
+        "manage_project_board" => "Inspecting or requesting a GitHub Project action".to_owned(),
+        "run_roster_command" => format!("Inspecting Roster: {}", str_arg(args, "command")),
+        "start_sdlc_delivery" => "Preparing native planner, coder and reviewer delivery".to_owned(),
+        _ => format!("Preparing tool {name}"),
+    }
+}
+
 impl ShellSession {
     pub(in crate::shell) async fn run_agent_tools(
         &mut self,
@@ -133,6 +236,11 @@ impl ShellSession {
             let sig = canonical_tool_call_signature(call_name, &args_val);
             if !activity.seen.insert(sig) {
                 activity.repeats += 1;
+                if activity.repeats == 1 {
+                    self.agent_progress(
+                        "Repeated action skipped; choosing different evidence is required.",
+                    );
+                }
                 let guard_msg = format!(
                     "Identical tool call '{call_name}' with the same arguments was already executed in this turn. Do not repeat identical tool calls; inspect a different path/range or synthesize your final response now."
                 );
@@ -154,12 +262,10 @@ impl ShellSession {
             } else {
                 format!("{call_name} {label_arg}")
             };
-            if self.verbosity == Verbosity::Verbose {
-                self.agent_progress(&format!(
-                    "Running tool: {}",
-                    self.redact_text(&strip_vt_only(&status_label))?
-                ));
-            }
+            self.agent_phase(
+                turn_index + 1,
+                &tool_progress(self, call_name, &args_val, input),
+            )?;
             domain::put(
                 &mut self.display,
                 "lastTestName",
@@ -179,6 +285,7 @@ impl ShellSession {
                 return Ok(());
             }
         }
+
         Ok(())
     }
 
@@ -219,6 +326,11 @@ impl ShellSession {
         let op = str_arg(args, "operation");
         let target_dir =
             self.resolve_agent_target(if raw_repo.is_empty() { "." } else { &raw_repo }, repos);
+        if !raw_repo.is_empty()
+            && let Err(error) = self.remember_explicit_workspace(&target_dir)
+        {
+            return self.block_tool(error);
+        }
         if let Err(error) = self.approve_action(
             crate::shell::permissions::policy::Action::new(
                 crate::shell::permissions::policy::Kind::Git,
@@ -399,6 +511,11 @@ impl ShellSession {
         let cmd_kind = str_arg(args, "command");
         let target_dir =
             self.resolve_agent_target(if raw_repo.is_empty() { "." } else { &raw_repo }, repos);
+        if !raw_repo.is_empty()
+            && let Err(error) = self.remember_explicit_workspace(&target_dir)
+        {
+            return self.block_tool(error);
+        }
         let check = match cmd_kind.as_str() {
             "git_status" | "status" => ProjectCheck::GitStatus,
             "node_build" | "build" => ProjectCheck::NodeBuild,
@@ -418,6 +535,13 @@ impl ShellSession {
                 ("repo", Value::string(&target_dir.display().to_string())),
                 ("exit_code", Value::Number(result.exit_code as f64)),
                 ("output", Value::string(&result.output)),
+            ])
+            .json(),
+            Err(error) if error.name == "CheckError" => Value::object(vec![
+                ("status", Value::string("error")),
+                ("recoverable", Value::Boolean(true)),
+                ("repo", Value::string(&target_dir.display().to_string())),
+                ("error", Value::string(&error.message)),
             ])
             .json(),
             Err(error) => self.block_tool(error),
@@ -449,5 +573,52 @@ impl ShellSession {
             Ok(_) => Value::object(vec![("status", Value::string("ok"))]).json(),
             Err(e) => Value::object(vec![("error", Value::string(&e.message))]).json(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn cargo_spawn_failure_is_a_recoverable_model_tool_result()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = std::env::temp_dir().join(format!(
+            "roster-cargo-tool-failure-{}",
+            crate::state::files::nonce()?
+        ));
+        let project = root.join("project");
+        let bin = root.join("toolchains").join("stable").join("bin");
+        crate::state::files::create_private_directories(&project)?;
+        crate::state::files::create_private_directories(&bin)?;
+        let cargo = bin.join(if cfg!(windows) { "cargo.exe" } else { "cargo" });
+        let rustc = bin.join(if cfg!(windows) { "rustc.exe" } else { "rustc" });
+        fs::write(&cargo, "not an executable")?;
+        fs::write(&rustc, "not an executable")?;
+        let env = Value::object(vec![
+            (
+                "ROSTER_MACHINE_HOME",
+                Value::string(&root.display().to_string()),
+            ),
+            ("RUSTUP_HOME", Value::string(&root.display().to_string())),
+            ("ROSTER_CARGO", Value::string(&cargo.display().to_string())),
+        ]);
+        let mut session = ShellSession::new(&project, &root, &env, false)?;
+        session.handle_permissions_command("allow Tool(check:cargo_test) --scope session")?;
+        let output = session
+            .tool_run_check(
+                &Value::object(vec![
+                    ("repo", Value::string(".")),
+                    ("command", Value::string("cargo_test")),
+                ]),
+                &[],
+            )
+            .await;
+        assert!(session.blocked_tool.is_none());
+        assert!(output.contains("\"recoverable\":true"));
+        assert!(output.contains("Cannot run cargo_test"));
+        fs::remove_dir_all(root)?;
+        Ok(())
     }
 }

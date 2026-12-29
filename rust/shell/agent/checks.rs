@@ -2,7 +2,7 @@ use crate::execution::policy::FULL_TEST_TIMEOUT_MS;
 use crate::json::Value;
 use crate::process::{self, FailureKind};
 use crate::shell::environment::which_executable;
-use crate::shell::{ShellSession, find_cargo_executable, find_node20_executable};
+use crate::shell::{ShellSession, find_node20_executable};
 use crate::state::secure;
 use crate::{Error, host};
 use std::fs;
@@ -82,7 +82,7 @@ impl ProjectCheck {
         }
     }
 
-    fn command(&self, root: &Path, environment: &Value) -> Result<Command, Error> {
+    fn command(&self, root: &Path, environment: &Value) -> Result<(Command, Vec<String>), Error> {
         let env = host::minimal_environment(environment)?;
         let program = |name: String| {
             let mut command = Command::new(name);
@@ -90,7 +90,7 @@ impl ProjectCheck {
             command
         };
         let node = || program(find_node20_executable().unwrap_or_else(|| "node".to_owned()));
-        Ok(match self {
+        let command = match self {
             Self::GitStatus => {
                 let mut git = program("git".to_owned());
                 git.args([
@@ -133,17 +133,26 @@ impl ProjectCheck {
                 tests
             }
             Self::CargoTest => {
-                let mut tests =
-                    program(find_cargo_executable().unwrap_or_else(|| "cargo".to_owned()));
-                for name in ["CARGO_HOME", "RUSTUP_HOME"] {
-                    if let Some(path) = host::selected_path(environment, name)? {
-                        tests.env(name, path);
-                    }
-                }
+                let toolchain = crate::update::toolchain::resolve(environment).map_err(|error| {
+                    let detail = error
+                        .message
+                        .replace(" The previous Roster binary is unchanged.", "");
+                    Error::new(
+                        "CheckError",
+                        format!(
+                            "Cannot run cargo_test: no usable installed Cargo/rustc toolchain was found. Install Rust with rustup or set ROSTER_CARGO and RUSTUP_HOME; /doctor can inspect readiness. {}",
+                            detail
+                        ),
+                    )
+                })?;
+                let mut tests = Command::new(&toolchain.cargo);
+                tests.current_dir(root).env_clear().envs(&env);
+                toolchain.configure_project(tests.as_std_mut(), environment)?;
                 tests.args(["test", "--offline"]);
-                tests
+                return Ok((tests, toolchain.warnings));
             }
-        })
+        };
+        Ok((command, Vec::new()))
     }
 }
 
@@ -168,15 +177,20 @@ impl ShellSession {
                     "Project checks are disabled by tools.run_test.",
                 ));
             }
-            self.approve_action(
-                crate::shell::permissions::policy::Action::new(
-                    crate::shell::permissions::policy::Kind::Tool,
-                    format!("check:{name}"),
-                ),
-                &format!("Execute project code: {name} in {}", root.display()),
-            )?;
+            self.approve_project_check(name, root)?;
         }
-        let mut command = check.command(root, &self.environment)?;
+        let (mut command, warnings) = check.command(root, &self.environment)?;
+        for warning in &warnings {
+            self.agent_progress(&format!("Cargo setup: {warning}"));
+        }
+        let executable = command
+            .as_std()
+            .get_program()
+            .to_string_lossy()
+            .into_owned();
+        if matches!(check, ProjectCheck::CargoTest) {
+            self.agent_progress(&format!("Using installed Cargo: {executable}"));
+        }
         let limits = process::Limits {
             timeout: Some(Duration::from_millis(FULL_TEST_TIMEOUT_MS)),
             ..process::Limits::default()
@@ -187,7 +201,29 @@ impl ShellSession {
             Err(failure) => match failure.kind {
                 FailureKind::Exit(Some(code)) => (code, failure.captured),
                 _ => {
-                    let error = Error::new("CheckError", format!("Cannot run {name}: {failure}"));
+                    let detail = failure
+                        .source
+                        .as_ref()
+                        .map(|error| format!(" ({error})"))
+                        .unwrap_or_default();
+                    let hint = if matches!(check, ProjectCheck::CargoTest)
+                        && matches!(failure.kind, FailureKind::Spawn)
+                    {
+                        " Check the installed Cargo/rustc paths or use /doctor; no test was started."
+                    } else {
+                        ""
+                    };
+                    let warnings = if warnings.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" {}", warnings.join(" "))
+                    };
+                    let error = Error::new(
+                        "CheckError",
+                        format!(
+                            "Cannot run {name} using {executable}: {failure}{detail}.{hint}{warnings}"
+                        ),
+                    );
                     return Err(match failure.code() {
                         Some(code) => error.coded(code),
                         None => error,
@@ -197,10 +233,26 @@ impl ShellSession {
         };
         token.check()?;
         let combined = format!(
-            "{}{}",
+            "{}{}{}",
+            if warnings.is_empty() {
+                String::new()
+            } else {
+                format!("{}\n", warnings.join("\n"))
+            },
             String::from_utf8_lossy(&captured.stdout),
             String::from_utf8_lossy(&captured.stderr)
         );
+        let combined = if cfg!(windows)
+            && matches!(check, ProjectCheck::CargoTest)
+            && combined.contains("link.exe")
+            && combined.contains("not found")
+        {
+            format!(
+                "Cargo started, but the Windows MSVC linker is unavailable. Install Visual Studio Build Tools with C++ support or configure a valid linker; Roster did not change global PATH.\n{combined}"
+            )
+        } else {
+            combined
+        };
         let output = self.redact_text(&combined)?.chars().take(8000).collect();
         Ok(CheckResult { exit_code, output })
     }
@@ -255,6 +307,37 @@ async fn project_checks_preserve_exit_status_and_respect_run_test_permissions()
         .err()
         .ok_or("Cancelled check executed")?;
     assert_eq!(cancelled.code, Some("ROSTER_CANCELLED"));
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn cargo_project_check_selects_and_configures_the_installed_toolchain()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = std::env::temp_dir().join(format!(
+        "roster-cargo-toolchain-{}",
+        crate::state::files::nonce()?
+    ));
+    let bin = root.join("toolchains").join("stable").join("bin");
+    crate::state::files::create_private_directories(&bin)?;
+    let cargo = bin.join(if cfg!(windows) { "cargo.exe" } else { "cargo" });
+    let rustc = bin.join(if cfg!(windows) { "rustc.exe" } else { "rustc" });
+    fs::write(&cargo, "fixture")?;
+    fs::write(&rustc, "fixture")?;
+    let environment = Value::object(vec![
+        ("RUSTUP_HOME", Value::string(&root.display().to_string())),
+        ("ROSTER_CARGO", Value::string(&cargo.display().to_string())),
+    ]);
+    let (command, _) = ProjectCheck::CargoTest.command(&root, &environment)?;
+    assert_eq!(command.as_std().get_program(), cargo.as_os_str());
+    assert!(command.as_std().get_args().any(|arg| arg == "test"));
+    assert!(command.as_std().get_args().any(|arg| arg == "--offline"));
+    assert!(
+        command
+            .as_std()
+            .get_envs()
+            .any(|(name, value)| { name == "RUSTC" && value == Some(rustc.as_os_str()) })
+    );
     fs::remove_dir_all(root)?;
     Ok(())
 }

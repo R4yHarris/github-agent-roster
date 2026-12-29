@@ -242,12 +242,13 @@ Without a configured endpoint the stub does not implement or claim delivery.
 | `/run` or `/run N` | Run a saved local Ask or read open issue `N` with `gh` and run it locally. Use `/run N --review-before-post` to keep results in the worktree for inspection. |
 | `/retry` | Rerun the saved Ask, or resubmit the most recent Ask text when no draft exists. This is not a resume operation. |
 | `/stop` | Request cancellation of the active seat and wait for cleanup, or cancel a pending plan handoff. |
-| `/steer [TEXT\|list [--json]\|show N\|edit N TEXT\|drop N\|clear]` | Queue scoped guidance for the next coder turn. Does not interrupt an in-flight model response or change TASK or Allowed Files. `list`, `show` and `clear` work live; edit/drop require idle input. |
+| `/steer [TEXT\|list [--json]\|show N\|edit N TEXT\|drop N\|clear]` | Queue scoped guidance for the next shell model decision or coder turn. Does not interrupt an in-flight model response or change TASK or Allowed Files. `list`, `show` and `clear` work live; edit/drop require idle input. |
 | `/status [N] [--offline]` | With no number, show cached issue, branch, seat, state, model, host, effort, last finish reason, last test name, review, queue readiness and last attempt. Current and previously run issue snapshots use no model/GitHub request. An uncached explicit issue uses the existing status reader; `--offline` prohibits GitHub. |
-| `/session [status] [--json]` | Inspect the process-local session ID, active repository/worktree/branch, and bounded recent Ask/result memory. Follow-up Asks prefer the selected worktree unless another repository or absolute path is explicit; a preserved requested-path alias redirects there. `/history` remains separate persisted command history. |
+| `/session [status\|list\|show ID\|resume ID] [--json]` | Inspect the current session, list or show saved sessions, or restore conversation/workspace context without restarting a process or seat. IDs accept a unique 8+ hexadecimal prefix or `latest`. `/history` remains separate persisted command history. |
+| `/sessions [--json]` | List up to 20 saved shell sessions, newest first. Interactive startup shows up to eight and treats an empty list as valid. |
 | `/agents [status\|tree\|show N] [--json]` | Read the native sequential topology, active seat, queue/steering counts, queue readiness/outcome and observed child issue waves. `show N` inspects only a registered ordinary issue worktree; `/processes` is an alias. No OS PID list, spawn or resume is started. |
 | `/history [search QUERY]` | Show the last 20 stored safe commands, or the newest 20 safe matches for a bounded query. |
-| `/resume` or `/resume N` | List local issue runs or attach to an existing `.worktrees/issue-N` for inspection. Does not start a seat or restore files. |
+| `/resume` or `/resume N` or `/resume session ID` | List local issue runs, attach to an existing `.worktrees/issue-N` for inspection, or restore a saved shell session. Does not start a seat or restore files. |
 | `/worktrees` | List registered issue worktree path, branch, last known seat and Git dirty/clean state. Duplicate issue branch registration is refused; missing seat evidence stays `-`. Creation initializes contracts recursively before tests. |
 | `/batch` | Refuse with `One seat at a time. Worktrees are isolated.`; no parallel seat or second board is started. |
 | `/recap` | Print one human metadata line with TASK outcome/files, last test exit, review and finish reason. Never print RESULT completion text. |
@@ -288,9 +289,15 @@ Without a configured endpoint the stub does not implement or claim delivery.
 | `/help COMMAND` | Show usage, aliases, flags and one example, for example `/help run`. Lowercase command names win; `/help Model` selects the Model group. |
 | `/quit` or `/q` or `exit` | Exit with status 0. Ctrl+C cancels an active run; a second interrupt or idle Ctrl+C exits with status 130. |
 
+Interactive startup lists up to eight saved shell sessions. An empty list is
+valid and prints `No saved sessions. Start with an Ask or /help.` `/sessions`
+lists up to 20; `/session show ID [--json]` inspects one; `/session resume ID`
+restores context only. `--json` is supported for status, list and show, not
+resume. Saved sessions do not restore permissions, queued Asks or running seats.
+
 ## Keys and history
 
-While a seat is active, plain text and `/steer TEXT` are **coder guidance**
+While a seat or shell model is active, plain text and `/steer TEXT` are **guidance**
 (16 pending notes, 2048 bytes each). `/queue TEXT`, `/qs TEXT` or `q: TEXT`
 are **separate Asks** (16 pending, 4096 bytes each). Inspect counts with
 `/status` and measurements with `/usage`. Manage queue order while idle.

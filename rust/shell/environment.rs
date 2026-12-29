@@ -84,6 +84,11 @@ pub(super) fn ensure_delivery_tool_env_for_root(env: &Value, root: Option<&Path>
 }
 
 pub fn find_cargo_executable() -> Option<String> {
+    if let Ok(toolchain) =
+        crate::update::toolchain::resolve(&crate::ask::environment_value_from_process())
+    {
+        return Some(toolchain.cargo.display().to_string());
+    }
     let bin_name = if cfg!(windows) { "cargo.exe" } else { "cargo" };
     let mut home_dirs = Vec::new();
     for var in ["USERPROFILE", "HOME"] {

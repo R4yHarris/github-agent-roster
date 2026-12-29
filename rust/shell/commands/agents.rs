@@ -616,7 +616,7 @@ fn redact_observed(value: &Value, session: &ShellSession) -> Result<Value, Error
 }
 
 fn show_child(session: &ShellSession, number: u64, json: bool) -> Result<ShellAction, Error> {
-    let root = session.current_root();
+    let root = session.session_repository_root();
     let registered = registered_child(&root, number)?;
     let selected = &registered.path;
     let branch = registered

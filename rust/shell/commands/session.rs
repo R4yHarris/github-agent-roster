@@ -2,6 +2,7 @@ use super::catalog::format_help;
 use crate::Error;
 use crate::json::Value;
 use crate::shell::session::{Verbosity, safe_session_text};
+use crate::shell::sessions::{SessionRecord, child_values, format_sessions};
 use crate::shell::{ShellAction, ShellSession};
 
 impl ShellSession {
@@ -109,6 +110,36 @@ impl ShellSession {
     }
 
     pub(super) fn command_session(&mut self, raw_args: &str) -> Result<ShellAction, Error> {
+        let mut parts = raw_args.split_whitespace();
+        match parts.next() {
+            Some("list") => {
+                return self.command_sessions(parts.collect::<Vec<_>>().join(" ").as_str());
+            }
+            Some("show") => {
+                let id = parts
+                    .next()
+                    .ok_or_else(|| Error::type_error("Use /session show ID [--json]."))?;
+                let json = match parts.next() {
+                    None => false,
+                    Some("--json") if parts.next().is_none() => true,
+                    _ => return Err(Error::type_error("Use /session show ID [--json].")),
+                };
+                let record = self.session_store.resolve(id)?;
+                return self.session_detail(&record, json);
+            }
+            Some("resume") => {
+                let id = parts.next().ok_or_else(|| {
+                    Error::type_error("Use /session resume ID (8+ hex characters or latest).")
+                })?;
+                if parts.next().is_some() {
+                    return Err(Error::type_error(
+                        "Use /session resume ID (8+ hex characters or latest).",
+                    ));
+                }
+                return self.command_session_resume(id);
+            }
+            _ => {}
+        }
         let mut words = raw_args.split_whitespace();
         let mut status = false;
         let mut json = false;
@@ -116,7 +147,11 @@ impl ShellSession {
             match word {
                 "status" if !status => status = true,
                 "--json" if !json => json = true,
-                _ => return Err(Error::type_error("Use /session [status] [--json].")),
+                _ => {
+                    return Err(Error::type_error(
+                        "Use /session [status|list|show ID|resume ID] [--json].",
+                    ));
+                }
             }
         }
         let workspace = self.workspace_context.as_ref().map(|context| {
@@ -186,8 +221,19 @@ impl ShellSession {
                 })
                 .collect::<Result<Vec<_>, Error>>()?;
             let output = Value::object(vec![
-                ("id", Value::string(self.permission_store.session_id())),
-                ("memory", Value::string("process-local")),
+                ("id", Value::string(&self.session_id)),
+                (
+                    "permissionSession",
+                    Value::string(self.permission_store.session_id()),
+                ),
+                (
+                    "memory",
+                    Value::string(if self.session_persistence {
+                        "saved when meaningful"
+                    } else {
+                        "process-local"
+                    }),
+                ),
                 ("cwd", Value::string(&self.cwd.display().to_string())),
                 ("workspace", workspace.unwrap_or(Value::Null)),
                 (
@@ -237,8 +283,13 @@ impl ShellSession {
             }
         };
         let mut out = format!(
-            "Session: {} (process-local)\nCwd: {}\n",
-            self.permission_store.session_id(),
+            "Session: {} ({})\nCwd: {}\n",
+            self.session_id,
+            if self.session_persistence {
+                "saved after meaningful activity"
+            } else {
+                "process-local"
+            },
             self.cwd.display()
         );
         if let Some(context) = &self.workspace_context {
@@ -273,6 +324,180 @@ impl ShellSession {
             out.push_str(&format!("Last result: {}\n", preview(&result)));
         }
         Ok(ShellAction::Continue(self.redact_text(&out)?))
+    }
+
+    pub(super) fn command_sessions(&mut self, raw_args: &str) -> Result<ShellAction, Error> {
+        if !matches!(raw_args, "" | "--json") {
+            return Err(Error::type_error(
+                "Use /sessions [--json] or /session list [--json].",
+            ));
+        }
+        let list = self.saved_sessions(20)?;
+        if raw_args == "--json" {
+            let records = list
+                .records
+                .iter()
+                .map(|record| {
+                    Value::object(vec![
+                        ("id", Value::string(&record.id)),
+                        ("title", Value::string(&record.title)),
+                        ("state", Value::string(&record.state)),
+                        ("cwd", Value::string(&record.cwd.display().to_string())),
+                        ("updatedAt", Value::Number(record.updated_at as f64)),
+                        ("turnCount", Value::Number(record.turns.len() as f64)),
+                        ("children", Value::Number(record.children.len() as f64)),
+                        (
+                            "workspace",
+                            record.workspace.as_ref().map_or(Value::Null, |workspace| {
+                                Value::string(&workspace.target().display().to_string())
+                            }),
+                        ),
+                        ("current", Value::Boolean(record.id == self.session_id)),
+                    ])
+                })
+                .collect();
+            let warnings = list
+                .warnings
+                .iter()
+                .map(|warning| Value::string(warning))
+                .collect();
+            return Ok(ShellAction::Continue(format!(
+                "{}\n",
+                self.redact_text(
+                    &Value::object(vec![
+                        ("sessions", Value::Array(records)),
+                        ("warnings", Value::Array(warnings)),
+                    ])
+                    .json(),
+                )?
+            )));
+        }
+        let mut output = format_sessions(&list.records, &self.session_id);
+        for warning in list.warnings {
+            output.push_str(&format!("Session history warning: {warning}\n"));
+        }
+        Ok(ShellAction::Continue(self.redact_text(&output)?))
+    }
+
+    fn session_detail(&self, record: &SessionRecord, json: bool) -> Result<ShellAction, Error> {
+        if json {
+            let turns = record
+                .turns
+                .iter()
+                .map(|turn| {
+                    Value::object(vec![
+                        ("user", Value::string(&turn.user)),
+                        ("toolSummary", Value::string(&turn.tool_summary)),
+                        ("assistant", Value::string(&turn.assistant)),
+                        (
+                            "targetRepo",
+                            turn.target_repo
+                                .as_deref()
+                                .map_or(Value::Null, Value::string),
+                        ),
+                    ])
+                })
+                .collect();
+            let value = Value::object(vec![
+                ("id", Value::string(&record.id)),
+                ("title", Value::string(&record.title)),
+                ("state", Value::string(&record.state)),
+                ("cwd", Value::string(&record.cwd.display().to_string())),
+                ("createdAt", Value::Number(record.created_at as f64)),
+                ("updatedAt", Value::Number(record.updated_at as f64)),
+                (
+                    "workspace",
+                    record.workspace.as_ref().map_or(Value::Null, |workspace| {
+                        Value::string(&workspace.target().display().to_string())
+                    }),
+                ),
+                (
+                    "lastAsk",
+                    record
+                        .last_ask
+                        .as_deref()
+                        .map_or(Value::Null, Value::string),
+                ),
+                (
+                    "lastResult",
+                    record
+                        .last_result
+                        .as_deref()
+                        .map_or(Value::Null, Value::string),
+                ),
+                ("turns", Value::Array(turns)),
+                ("children", child_values(&record.children)),
+            ]);
+            return Ok(ShellAction::Continue(format!(
+                "{}\n",
+                self.redact_text(&value.json())?
+            )));
+        }
+        let mut output = format!(
+            "Session {} | {}\nCwd: {}\nLast state: {} | {} turn(s) | {} child/seat observation(s)\n",
+            record.id,
+            record.title,
+            record.cwd.display(),
+            record.state,
+            record.turns.len(),
+            record.children.len()
+        );
+        if let Some(workspace) = &record.workspace {
+            output.push_str(&format!(
+                "Workspace: {} | branch {}\n",
+                workspace.target().display(),
+                workspace.branch.as_deref().unwrap_or("-")
+            ));
+        }
+        if let Some(ask) = &record.last_ask {
+            output.push_str(&format!("Last Ask: {}\n", ask));
+        }
+        if let Some(result) = &record.last_result {
+            output.push_str(&format!("Last result: {}\n", result));
+        }
+        if !record.children.is_empty() {
+            output.push_str("Observed child/seat sessions:\n");
+            for child in &record.children {
+                output.push_str(&format!(
+                    "  #{} wave:{} | {} | {} | {}\n",
+                    child.issue,
+                    child
+                        .wave
+                        .map_or_else(|| "-".to_owned(), |wave| wave.to_string()),
+                    child.seat,
+                    child.state,
+                    child.model
+                ));
+            }
+        }
+        output.push_str(
+            "Use /session resume ID to restore context; no process or seat is restarted.\n",
+        );
+        Ok(ShellAction::Continue(self.redact_text(&output)?))
+    }
+
+    pub(super) fn command_session_resume(&mut self, id: &str) -> Result<ShellAction, Error> {
+        let (record, cwd_ready) = self.resume_saved_session(id)?;
+        let mut output = format!(
+            "Resumed session {} | {} turn(s) | {} child/seat observation(s).\nNo process or seat was restarted; submit a new Ask to continue.\n",
+            record.id,
+            record.turns.len(),
+            record.children.len()
+        );
+        if !cwd_ready {
+            output.push_str("Original cwd is unavailable; the current cwd was preserved.\n");
+        }
+        if let Some(workspace) = &record.workspace {
+            output.push_str(&format!(
+                "Workspace: {} | branch {}\n",
+                workspace.target().display(),
+                workspace.branch.as_deref().unwrap_or("-")
+            ));
+            if !workspace.ready() {
+                output.push_str("Workspace warning: selected Git marker is missing; inspect before continuing.\n");
+            }
+        }
+        Ok(ShellAction::Continue(self.redact_text(&output)?))
     }
 
     pub(super) fn command_verbosity(&mut self, raw_args: &str) -> Result<ShellAction, Error> {

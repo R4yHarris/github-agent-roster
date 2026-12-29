@@ -220,6 +220,11 @@ impl ShellSession {
             )])
             .json();
         }
+        if !raw_repo.is_empty()
+            && let Err(error) = self.remember_explicit_workspace(&target_repo)
+        {
+            return self.block_tool(error);
+        }
         let raw_files = args
             .get("files_allowed")
             .and_then(domain::items)

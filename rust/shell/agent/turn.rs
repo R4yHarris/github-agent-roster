@@ -63,7 +63,52 @@ fn refuses_native_action(ask: &str, response: &str) -> bool {
         .any(|needle| response.contains(needle))
 }
 
+fn step_phase(activity: &ToolActivity) -> &'static str {
+    match activity
+        .trace
+        .last()
+        .and_then(|trace| trace.split_whitespace().next())
+    {
+        None => "Choosing a plan of action from the Ask and repository evidence (model decision)",
+        Some("list_dir" | "read_file" | "search_text" | "git_inspect") => {
+            "Reviewing repository evidence and choosing the next inspection or change"
+        }
+        Some("run_check") => {
+            "Reviewing check output and deciding whether repair or verification is next"
+        }
+        Some("write_file" | "edit_file" | "write_report") => {
+            "Reviewing the written change and choosing the next verification step"
+        }
+        Some("workspace_action") => {
+            "Reviewing the workspace action result and choosing the next step"
+        }
+        Some("start_sdlc_delivery") => "Reviewing the native planner, coder and reviewer handoff",
+        Some("run_roster_command") => "Reviewing Roster status and choosing the next step",
+        _ => "Reviewing the last action and choosing the next step",
+    }
+}
+
 impl ShellSession {
+    fn apply_agent_steering(&mut self, messages: &mut Vec<Value>) -> Result<usize, Error> {
+        let notes = crate::seats::coder::drain_steering_notes(
+            &Some(self.steering_inbox.clone()),
+            &self.redaction_config()?,
+        );
+        if !notes.is_empty() {
+            self.agent_progress(&format!(
+                "Applying {} operator steering note(s) to the next model decision.",
+                notes.len()
+            ));
+            for note in &notes {
+                messages.push(Value::object(vec![
+                    ("role", Value::string("user")),
+                    ("content", Value::String(note.clone())),
+                ]));
+            }
+        }
+        Ok(notes.len())
+    }
+
     fn update_agent_usage(
         &mut self,
         usage: &Value,
@@ -133,7 +178,8 @@ impl ShellSession {
         let token = self.cancellation.token();
         for turn_index in 0..max_turns {
             token.check()?;
-            self.agent_progress(&format!("Synthesizing step {} with LLM...", turn_index + 1));
+            self.agent_phase(turn_index + 1, step_phase(&activity))?;
+            self.apply_agent_steering(request_messages(&mut request)?)?;
             compact_nlp_messages(request_messages(&mut request)?, context_max);
             let mut obs = crate::llm::control::NoObserver;
             let (res_message, res_usage, res_finish_reason) = match tokio::time::timeout(
@@ -272,7 +318,7 @@ impl ShellSession {
                 || !input.evidence.is_empty())
         {
             self.agent_progress(
-                "Synthesizing final comprehensive report from collected evidence...",
+                "Preparing a final summary from the repository evidence and tool results.",
             );
             let grace_req = synthesis_request(&input.prompt, request_messages(&mut request)?);
             let mut obs = crate::llm::control::NoObserver;
@@ -308,6 +354,39 @@ impl ShellSession {
         token.check()?;
         self.finish_agent_turn(&input, activity, final_text)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn shell_model_steps_explain_the_actual_phase_and_consume_operator_steering()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = std::env::temp_dir().join(format!(
+        "roster-agent-steering-{}",
+        crate::state::files::nonce()?
+    ));
+    crate::state::files::create_private_directories(&root)?;
+    let mut session = ShellSession::new(&root, &root, &Value::object(Vec::new()), false)?;
+    let mut activity = ToolActivity::default();
+    assert!(step_phase(&activity).contains("plan of action"));
+    activity.trace.push("run_check cargo_test".to_owned());
+    assert!(step_phase(&activity).contains("check output"));
+    session
+        .steering_inbox
+        .lock()
+        .map_err(|_| "steering lock")?
+        .push_back("Focus on the Rust backend first".to_owned());
+    let mut messages = Vec::new();
+    assert_eq!(session.apply_agent_steering(&mut messages)?, 1);
+    assert_eq!(session.apply_agent_steering(&mut messages)?, 0);
+    assert!(
+        messages[0]
+            .get("content")
+            .and_then(Value::as_string)
+            .and_then(|text| text.to_utf8().ok())
+            .is_some_and(|text| text.contains("Focus on the Rust backend first"))
+    );
+    std::fs::remove_dir_all(root)?;
+    Ok(())
 }
 
 #[cfg(test)]
