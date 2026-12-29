@@ -160,7 +160,7 @@ pub(in crate::shell) fn route_busy(
     let n = guard.len();
     let preview: String = note.chars().take(100).collect();
     Some(format!(
-        "[Steer #{n} queued -> next coder turn; Allowed Files & TASK.md unchanged]: {preview}\n"
+        "[Steer #{n} queued -> next coder turn (or model decision in a shell Ask); Allowed Files & TASK.md unchanged]: {preview}\n"
     ))
 }
 
@@ -278,8 +278,17 @@ impl LiveRunInputGuard {
                                                     queued,
                                                 )
                                                 .unwrap_or_default();
+                                                let phase =
+                                                    clean_display(state.get("agentPhase"), "");
+                                                let step =
+                                                    clean_display(state.get("agentStep"), "");
+                                                let phase = if phase.is_empty() {
+                                                    String::new()
+                                                } else {
+                                                    format!(" | Step {step}: {phase}")
+                                                };
                                                 Some(format!(
-                                                    "{} | {} | {} | {}\n",
+                                                    "{} | {}{phase} | {} | {}\n",
                                                     clean_display(state.get("seat"), "-"),
                                                     clean_display(state.get("state"), "running"),
                                                     counts.trim_end(),

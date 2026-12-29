@@ -774,7 +774,7 @@ async fn follow_up_ask_remembers_selected_worktree_and_directory_reads_recover()
         Some("Barberlytics")
     );
     assert!(session.pending_permission_ask.is_none());
-    assert!(format_help("/session").is_some_and(|help| help.contains("process-local")));
+    assert!(format_help("/session").is_some_and(|help| help.contains("saved sessions")));
     assert!(crate::shell::agent::model_read_only_command(
         "/session --json"
     ));
@@ -946,6 +946,131 @@ async fn follow_up_ask_remembers_selected_worktree_and_directory_reads_recover()
     assert!(session.conversation_turns.last().is_some_and(|turn| {
         turn.user == "safe" && turn.tool_summary == "tool" && turn.assistant == "result"
     }));
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn saved_sessions_list_empty_and_resume_context_without_restarting_seats()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = std::env::temp_dir().join(format!("roster-saved-sessions-{}", files::nonce()?));
+    let machine = root.join("machine");
+    let repo = root.join("Barberlytics");
+    let worktree = repo.join(".worktrees").join("rust-backend-migration-2");
+    files::create_private_directories(&machine)?;
+    files::create_private_directories(&repo.join(".git"))?;
+    files::create_private_directories(&worktree)?;
+    fs::write(worktree.join(".git"), "gitdir: fixture")?;
+    let env = Value::object(vec![
+        (
+            "ROSTER_MACHINE_HOME",
+            Value::string(&machine.display().to_string()),
+        ),
+        ("HOME", Value::string(&root.display().to_string())),
+        ("USERPROFILE", Value::string(&root.display().to_string())),
+    ]);
+    let mut first = ShellSession::new(&root, &root, &env, false)?;
+    first.session_persistence = true;
+    assert!(first.startup_sessions()?.contains("No saved sessions"));
+    let ask = "Complete the Rust migration for Barberlytics";
+    first.note_session_ask(ask);
+    first.workspace_context = Some(crate::shell::session::WorkspaceContext {
+        repository: repo.clone(),
+        requested_worktree: Some(repo.join(".worktrees").join("rust-backend-migration")),
+        worktree: Some(worktree.clone()),
+        branch: Some("feat/rust-backend-migration".to_owned()),
+    });
+    first.last_worktree = Some(worktree.clone());
+    first.last_issue = Some(42);
+    first.last_task = Some("issue-42".to_owned());
+    domain::put(
+        &mut first.display,
+        "waves",
+        Value::Array(vec![Value::object(vec![
+            ("issue", Value::Number(42.0)),
+            ("wave", Value::Number(2.0)),
+            ("seat", Value::string("coder")),
+            ("state", Value::string("drafting")),
+            ("model", Value::string("fixture-model")),
+        ])]),
+    )?;
+    first.remember_turn(
+        ask,
+        "workspace_action",
+        "Selected worktree -2",
+        Some("Barberlytics".to_owned()),
+    )?;
+    assert!(first.persist_session()?);
+    let id = first.session_id.clone();
+
+    let mut second = ShellSession::new(&root, &root, &env, false)?;
+    second.session_persistence = true;
+    assert_ne!(second.permission_store.session_id(), id);
+    assert!(
+        second
+            .startup_sessions()?
+            .contains("Complete the Rust migration")
+    );
+    let listed = second.dispatch_line("/sessions --json").await?;
+    let ShellAction::Continue(listed) = listed else {
+        return Err("missing session list".into());
+    };
+    let listed = crate::json::parse(&Text::from(listed.trim()))?;
+    assert_eq!(
+        listed
+            .get("sessions")
+            .and_then(domain::items)
+            .map(|items| items.len()),
+        Some(1)
+    );
+    let shown = second
+        .dispatch_line(&format!("/session show {} --json", &id[..8]))
+        .await?;
+    let ShellAction::Continue(shown) = shown else {
+        return Err("missing session detail".into());
+    };
+    let shown = crate::json::parse(&Text::from(shown.trim()))?;
+    assert_eq!(
+        shown
+            .get("children")
+            .and_then(domain::items)
+            .map(|items| items.len()),
+        Some(1)
+    );
+    let resumed = second
+        .dispatch_line(&format!("/session resume {}", &id[..8]))
+        .await?;
+    assert!(
+        matches!(resumed, ShellAction::Continue(text) if text.contains("No process or seat was restarted"))
+    );
+    assert_eq!(second.session_id, id);
+    assert_ne!(second.permission_store.session_id(), id);
+    assert_eq!(second.conversation_turns.len(), 1);
+    assert_eq!(second.last_ask_text.as_deref(), Some(ask));
+    assert!(same_workspace_path(
+        second
+            .workspace_context
+            .as_ref()
+            .ok_or("missing workspace")?
+            .target(),
+        &worktree
+    ));
+    assert_eq!(second.last_issue, Some(42));
+    assert_eq!(second.last_task.as_deref(), Some("issue-42"));
+    assert_eq!(
+        second
+            .display
+            .get("waves")
+            .and_then(domain::items)
+            .map(|items| items.len()),
+        Some(1)
+    );
+    let agents = second.dispatch_line("/agents tree").await?;
+    assert!(matches!(agents, ShellAction::Continue(text) if text.contains("#42 wave:2")));
+    let alias = second
+        .dispatch_line(&format!("/resume session {}", &id[..8]))
+        .await?;
+    assert!(matches!(alias, ShellAction::Continue(text) if text.contains("Resumed session")));
     fs::remove_dir_all(root)?;
     Ok(())
 }

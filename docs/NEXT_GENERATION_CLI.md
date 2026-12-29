@@ -35,11 +35,11 @@ with Roster authority, safety or the one-runtime/one-board product.
 | Agents and child visibility | Hermes Ctrl+T/F6 opens a worker monitor; Copilot `/tasks` shows a nested tree; Codex `/subagents` switches threads and supports a concurrency cap. [Hermes](https://hermesagent.com/docs/user-guide/cli), [Copilot](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference), [Codex](https://learn.chatgpt.com/docs/agent-configuration/subagents) | **Added:** `/agents [status|tree] [--json]` and `/processes` show observed sequential seats and child issue waves; `/agents show N [--json]` inspects an existing registered child worktree. **Rejected:** shell-driven spawn/broadcast/kill-all, independent board-owning chats, or claiming OS PIDs. |
 | Process cancellation | Codex `/ps` shows commands and recent output; `/stop` stops session background terminals. Gemini `/shells` has a targeted kill shortcut. [Codex](https://learn.chatgpt.com/docs/developer-commands?surface=cli), [Gemini](https://geminicli.com/docs/reference/keyboard-shortcuts/) | **Working:** `/stop` cancels the active Roster run only; cleanup is awaited. **Rejected:** ambiguous global kill, detached work, or claiming descendant containment from a leader PID. |
 | Settings, model and hardware | Copilot distinguishes session/repository/global model scope; Gemini `/model set --persist` persists selection; Hermes documents local endpoints and model capability limits. [Copilot](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference), [Gemini](https://geminicli.com/docs/reference/commands/), [Hermes](https://hermesagent.com/docs/guides/local-ollama-setup) | **Added:** `/settings` grouped effective values and JSON; sensitive OpenShell changes ask for approval. **Working:** `/model --save`, `/fleet`, `/effort`, `/provider`, `/identity`, `/vault`. **Rejected:** model-authorized policy/workflow/vendor edits and silent model switches. |
-| Context and compaction | Hermes `/context all` separates estimates; Gemini `/compress` summarizes; Copilot `/compact FOCUS` accepts guidance. [Hermes](https://hermesagent.com/docs/user-guide/cli), [Gemini](https://geminicli.com/docs/reference/commands/), [Copilot](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference) | **Working:** `/context`, `/usage`, `/compact [--aggressive]`; missing endpoint counts stay `-`. **Added:** `/session` exposes process-local Ask/result memory and the selected worktree; explicit other repositories still win. **Rejected:** estimated tokens presented as measured or summaries replacing durable task records. |
+| Context and compaction | Hermes `/context all` separates estimates; Gemini `/compress` summarizes; Copilot `/compact FOCUS` accepts guidance. [Hermes](https://hermesagent.com/docs/user-guide/cli), [Gemini](https://geminicli.com/docs/reference/commands/), [Copilot](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference) | **Working:** `/context`, `/usage`, `/compact [--aggressive]`; missing endpoint counts stay `-`. **Added:** `/session` exposes saved Ask/result memory and the selected worktree; explicit other repositories still win. **Rejected:** estimated tokens presented as measured or summaries replacing durable task records. |
 | Attachments and prompt context | Cursor supports `@` file/folder attachment and rules; OpenHands groups tool calls and workspace evidence. [Cursor](https://cursor.com/docs/cli/using), [OpenHands](https://enyst.github.io/openhands-features/index.html) | **Working:** `/paste`/`/attach`, drag-and-drop, `@path` completion, bounded paste collapse and safe history. **Rejected:** secret-bearing attachments or unbounded model-visible file bodies. |
 | Tools, skills, hooks and MCP | Claude/Copilot/Cursor/OpenCode expose tool selection, rules, skills, hooks and MCP; Cline documents tool and team events. [Claude](https://code.claude.com/docs/en/interactive-mode), [Copilot](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference), [Cursor](https://cursor.com/docs/cli/using), [Cline](https://docs.cline.bot/cli/cli-reference) | **Working:** native tool catalog, skills, principals and explicit permission rules. **Deferred:** native MCP/network execution; policy evaluation is not tool enablement. **Rejected:** model-authored policy/workflow/vendor changes or blanket tool approval. |
 | Fleet routing and hardware | Hermes documents local endpoints and model capability limits; Cursor supports worktrees; Roster already has fleet profiles and routing. [Hermes](https://hermesagent.com/docs/guides/local-ollama-setup), [Cursor](https://cursor.com/docs/cli/using), [ROUTING.md](ROUTING.md) | **Working:** `/fleet`, `/route`, `/recommend`, explicit profile selection and measured model provenance. **Rejected:** silent model switching, fabricated GPU usage, or a second fleet scheduler. |
-| Checkpoint and resume | Gemini distinguishes `/resume` chat browsing and `/restore` file restoration; Microsoft checkpoints retain executor state and pending messages. [Gemini](https://geminicli.com/docs/reference/commands/), [Microsoft](https://learn.microsoft.com/en-us/agent-framework/workflows/checkpoints) | **Working:** `/checkpoints` and `/resume` inspect native state. **Deferred:** `/rewind`/`/undo` stay explicitly unavailable until native restore approval exists. **Rejected:** conflating chat resume, file rewind and GitHub board rollback. |
+| Checkpoint and resume | Gemini distinguishes `/resume` chat browsing and `/restore` file restoration; Microsoft checkpoints retain executor state and pending messages. [Gemini](https://geminicli.com/docs/reference/commands/), [Microsoft](https://learn.microsoft.com/en-us/agent-framework/workflows/checkpoints) | **Working:** `/checkpoints` and issue `/resume` inspect native state. **Added:** `/session resume` restores saved shell conversation/workspace context without restarting a seat. **Deferred:** `/rewind`/`/undo` stay explicitly unavailable until native restore approval exists. **Rejected:** conflating chat resume, file rewind and GitHub board rollback. |
 | Replay and recovery | LangGraph replays from the functional entrypoint and restores completed task results; unfinished tasks may run again. OpenAI warns against starting another run on a paused session. [LangGraph](https://docs.langchain.com/oss/python/langgraph/functional-api), [OpenAI SDK](https://openai.github.io/openai-agents-python/sessions/) | **Adopted boundary:** reconcile uncertain GitHub mutations before retry; retain owned state and explicit failure. **Rejected:** exactly-once claims from queue durability alone. |
 | Terminal and automation | Codex offers scrollback/fullscreen choice; Claude can write fullscreen transcript to native scrollback; Cursor documents Ctrl+J/Option+Enter multiline fallback; Hermes supports `--query-file -`; Codex `exec --json` emits JSONL. [Codex](https://learn.chatgpt.com/docs/developer-commands?surface=cli), [Claude](https://code.claude.com/docs/en/interactive-mode), [Cursor](https://cursor.com/docs/cli/using), [Hermes](https://hermesagent.com/docs/user-guide/cli) | **Working/added:** primary screen and scrollback by default, multiline editor, Ctrl+J fallback, Shift+Left recall, and clean non-TTY output. **Rejected:** fullscreen-only UX or approval from pipes. |
 | Status and notification | Copilot distinguishes running, unread completion and questions with shapes; Hermes shows model/context/elapsed/background work and optional completion bell. [Copilot](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference), [Hermes](https://hermesagent.com/docs/user-guide/cli) | **Working:** rail, textual states, queue/steering badges, `/status`, `/usage`, `/agents`. **Rejected:** color-only state, noisy healthy-run bells, or fabricated usage. |
@@ -75,15 +75,23 @@ with Roster authority, safety or the one-runtime/one-board product.
 ### Session workspace and Ask memory
 
 ```text
-/session [status] [--json]
+/sessions [--json]
+/session [status|list|show ID|resume ID] [--json]
 /status
 ```
 
 - The shell keeps up to eight redacted recent Ask/result turns in the current
-  process. Local copy/Git/worktree approvals, automatic exact grants, model
-  results and failures are recorded; explicit `/git` or `/fs` commands do not
-  replace the last Ask. `/history` remains separate persisted safe command
-  history; there is no cross-process chat restore claim.
+  process and saves meaningful interactive sessions privately on this machine.
+  Local copy/Git/worktree approvals, automatic exact grants, model results and
+  failures are recorded; explicit `/git` or `/fs` commands do not replace the
+  last Ask. `/history` remains separate persisted safe command history.
+- Startup lists up to eight saved sessions, newest first; an empty list is
+  valid. `/sessions` lists 20; `/session show ID` inspects one; `/session
+  resume ID` restores conversation, workspace and observed child rows. IDs
+  accept unique 8+ hexadecimal prefixes or `latest`. Resume does not restart
+  processes/seats, restore permissions or replay queued Asks. Prior
+  process-only sessions are not backfilled. `/agents tree` and `/agents show N`
+  use the restored repository/worktree context when available.
 - A successful local setup selects the actual Git-registered worktree, not a
   preserved occupied default path. The selected worktree, branch, repository
   and requested alias are shown by `/session`; `/status` shows the target and
@@ -95,6 +103,11 @@ with Roster authority, safety or the one-runtime/one-board product.
   `lastResult`, `turnCount` and bounded `turns`. It is idle-only and read-only.
   A directory passed to a file-read tool returns a recoverable `list_dir`
   hint; it does not abort the Ask or overwrite the preserved alias.
+- Normal model progress names the actual phase and tool action: choosing a
+  plan of action, reading evidence, checking permission for Cargo tests,
+  reviewing a check result or writing a named plan/task file. Steering notes
+  apply to the next shell model decision or native coder turn; they do not
+  interrupt an in-flight response or change TASK/Allowed Files.
 - Product trace: FEATURE_SPEC 5.4 (worktrees and recovery), 5.7 (human
   interface) and 5.8 (crash/continuity boundaries).
 
@@ -123,8 +136,9 @@ with Roster authority, safety or the one-runtime/one-board product.
 - Positions are 1-based. Steering holds 16 notes of at most 2048 bytes; the Ask
   queue holds 16 entries of at most 4096 bytes. Empty, overlong or secret-bearing
   edits fail without replacing the old entry.
-- Plain text while busy steers the active/next coder turn. `/queue TEXT` is a
-  separate Ask. Steering never edits TASK.md or Allowed Files.
+- Plain text while busy steers the next shell model decision or native coder
+  turn. `/queue TEXT` is a separate Ask. Steering never edits TASK.md or
+  Allowed Files.
 - `list` is chronological; `show` prints the complete bounded entry. `edit`
   preserves position; `duplicate` appends a copy; `drop` removes one entry.
 - Live steering supports `list` (counts), `show N` and `clear`. Live queue

@@ -18,6 +18,7 @@ mod permissions;
 mod render;
 mod repl;
 mod session;
+mod sessions;
 mod terminal;
 #[cfg(test)]
 mod tests;

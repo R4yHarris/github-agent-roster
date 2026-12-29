@@ -57,7 +57,7 @@ impl ShellSession {
         if !raw_args.is_empty() {
             return Err(Error::type_error("Use /worktrees."));
         }
-        let root = self.current_root();
+        let root = self.session_repository_root();
         let raw =
             run_banner_git(&root, &["worktree", "list", "--porcelain", "-z"]).unwrap_or_default();
         let inv = crate::start::parse_inventory(raw.as_bytes()).unwrap_or_default();

@@ -46,6 +46,12 @@ Rules for the card:
 - Proposed path rules are relative inside the current workspace and absolute
   for external targets. The action description still shows the resolved path.
 
+`cargo_test` offers all four choices. Its permanent grant is scoped to the
+exact `cargo_test` action and repository path, not to every project or shell
+command. The card states that scope; `/permissions list` shows the recorded
+grant and `/permissions revoke ID` removes it. Cargo/rustc discovery is
+separate from permission and never installs or changes global PATH.
+
 ## Commands
 
 ```text

@@ -236,7 +236,7 @@ impl ShellSession {
             Intent::Secret => self.store_secret(text).await,
             Intent::Copy(request) => {
                 if let Some(ask) = submitted_ask(text) {
-                    self.last_ask_text = Some(ask.to_owned());
+                    self.note_session_ask(ask);
                     self.pending_permission_ask = Some(ask.to_owned());
                 }
                 self.request_permission(PendingPermission::Copy(request))
@@ -247,7 +247,7 @@ impl ShellSession {
                     && (!request.read_only()
                         || Command::parse(text).is_some_and(|command| command.ask_text().is_some()))
                 {
-                    self.last_ask_text = Some(ask.to_owned());
+                    self.note_session_ask(ask);
                     self.pending_permission_ask = Some(ask.to_owned());
                 }
                 if request.read_only() && !request.outside_read(&self.cwd)? {
@@ -278,6 +278,7 @@ impl ShellSession {
                         };
                         if let Some(context) = result.context {
                             self.workspace_context = Some(context);
+                            self.persist_session_warning();
                         }
                         if let Some(ask) = self.pending_permission_ask.take() {
                             self.remember_turn(

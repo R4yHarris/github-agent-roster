@@ -838,7 +838,7 @@ impl ShellSession {
         let count = guard.len();
         let preview: String = arg.chars().take(120).collect();
         Ok(ShellAction::Continue(format!(
-            "Queued steering note #{count} (applies on next coder turn; Allowed Files and TASK.md remain unchanged): {preview}\n"
+            "Queued steering note #{count} (applies on next coder turn or shell model decision; Allowed Files and TASK.md remain unchanged): {preview}\n"
         )))
     }
 }

@@ -18,10 +18,24 @@ drafts and plans are not verified code changes.
   Recognized local copies bypass issue intake. For private paths prefer the
   explicit `/copyrepo` command rather than relying on prose recognition.
 
+Interactive startup lists up to eight saved shell sessions, newest first,
+with a short ID, last state, workspace, turn count and observed child count.
+An empty list is valid: `No saved sessions. Start with an Ask or /help.`
+Use `/sessions [--json]` for up to 20, `/session show ID [--json]` for one,
+and `/session resume ID` (or `/resume session ID`) to restore its conversation
+and workspace. IDs accept a unique prefix of at least eight hexadecimal
+characters; `latest` is also accepted. Resume never restarts a seat or process,
+restores permissions, or replays queued Asks. Previous process-only sessions
+from before this feature are not backfilled.
+
 During a model run, `/status` and `/usage` inspect progress. Say
-`/steer Keep the API unchanged` for the next coder turn, or
+`/steer Keep the API unchanged` for the next model decision or coder turn, or
 `/queue Add a usage example` for a separate task. Plain text while busy is
 steering. `/stop` requests cancellation; wait for cleanup before retrying.
+Normal progress names the actual step and tool action, such as choosing a plan
+of action, reading repository evidence, checking permission for Cargo tests,
+or reviewing check output. A model decision is not a claim that `PLAN.md` was
+written; file actions name the actual artifact.
 While idle, use `/queue pause`, `/queue list`, `/queue move 2 1` and
 `/queue run` to control order. `/queue edit N TEXT`, `/queue duplicate N`
 and `/queue recall N` manage entries without starting them; Shift+Left recalls
@@ -41,8 +55,9 @@ controls and never replace a pending plan or clarification.
 `/session [status] [--json]` shows the active repository, selected worktree,
 branch and bounded recent Ask/result memory. Follow-up Asks stay in that
 workspace unless they explicitly name another repository or absolute path.
-The memory is process-local; `/history` remains separate persisted command
-history. `/status` also shows the active workspace and recent-turn count.
+Interactive sessions save bounded redacted context privately on this machine;
+`/history` remains separate persisted command history. `/status` also shows
+the active workspace, recent-turn count and last agent step/phase.
 `/verbosity quiet` reduces narration;
 `normal` shows progress and `verbose` includes tools and streaming. For
 all controls see the [shell reference](REPL.md).
@@ -90,6 +105,12 @@ scope. Grants match exact actions, paths and, for shell commands, the working
 directory; file mutations are scoped to the operation and path, not contents.
 They never widen policy or replace OS/GitHub authority. Unsafe
 shell commands and project deletion cannot be permanently approved.
+The `cargo_test` project check offers a permanent grant for that exact check
+and repository path only. It is recorded after operator approval, survives
+restart and is revocable through `/permissions`; it does not authorize other
+checks or repositories. Roster discovers installed Cargo/rustc toolchains
+without requiring a global PATH edit and reports an actionable error if no
+usable toolchain exists.
 
 Use `/permissions test ACTION TARGET [--json]` to inspect a decision without
 executing it, `/directory add PATH [--read-only|--write]` for explicit

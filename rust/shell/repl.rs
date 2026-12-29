@@ -27,11 +27,12 @@ pub(super) async fn submit_line(
     let line = session.parse_line(&text)?;
     let work = line.starts_work(session);
     let action = if work {
-        dispatch_work(session, line, interactive).await?
+        dispatch_work(session, line, interactive).await
     } else {
-        session.dispatch_parsed(line).await?
+        session.dispatch_parsed(line).await
     };
-    Ok((action, work))
+    session.persist_session_warning();
+    Ok((action?, work))
 }
 
 async fn dispatch_work(
@@ -105,6 +106,7 @@ async fn dispatch_work(
 
 async fn settle_repl_permission(session: &mut ShellSession) -> Result<bool, Error> {
     let result = settle_permission(session).await;
+    session.persist_session_warning();
     match &result {
         Ok(allowed) => session.finish_queue_permission(Ok(*allowed))?,
         Err(error) => session.finish_queue_permission(Err(error))?,
@@ -199,6 +201,7 @@ pub async fn start_repl_with_prompt(
 ) -> Result<u8, Error> {
     use std::io::IsTerminal;
     let mut session = ShellSession::new(cwd, installation, environment, debug_enabled)?;
+    session.session_persistence = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
     let color = std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
     session.live_output = true;
     session.color = color;
@@ -220,6 +223,13 @@ pub async fn start_repl_with_prompt(
         .map_err(|e| Error::new("Error", e.to_string()))?;
 
     if std::io::stdout().is_terminal() {
+        match session.startup_sessions() {
+            Ok(output) => print!("{output}"),
+            Err(error) => eprintln!(
+                "Session history unavailable: {}",
+                session.redact_text(&error.message)?
+            ),
+        }
         println!(
             "Describe a task or use /help.  /question read-only  /plan preview  /status progress"
         );
@@ -441,6 +451,7 @@ pub async fn start_repl_with_prompt(
                     }
                 }
                 Ok((ShellAction::Exit, _)) => {
+                    session.persist_session_warning();
                     return Ok(0);
                 }
                 Ok(_) => {}
@@ -454,5 +465,6 @@ pub async fn start_repl_with_prompt(
             }
         }
     }
+    session.persist_session_warning();
     Ok(0)
 }

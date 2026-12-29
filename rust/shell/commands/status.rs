@@ -155,6 +155,13 @@ impl ShellSession {
                     self.conversation_turns.len()
                 ));
             }
+            let phase = crate::shell::clean_display(self.display.get("agentPhase"), "");
+            if !phase.is_empty() {
+                out.push_str(&format!(
+                    "Last agent step: {} | {phase}\n",
+                    crate::shell::clean_display(self.display.get("agentStep"), "-")
+                ));
+            }
             let outcome = self.queue_outcome()?;
             out.push_str(&format!(
                 "{}\n",
