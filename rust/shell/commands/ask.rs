@@ -1,5 +1,5 @@
 use crate::json::Value;
-use crate::shell::ask::AskMode;
+use crate::shell::ask::{AskMode, WorkspacePlan};
 use crate::shell::board::resolve_board_owner_and_repo;
 use crate::shell::{
     BoardDeliveryMode, ShellAction, ShellSession, inspect_repo_pr_compliance,
@@ -20,6 +20,19 @@ pub(super) fn ask_command_starts_work(raw_args: &str) -> bool {
             .and_then(|word| word.split('=').next()),
         Some("--last" | "--turns" | "--turn" | "--reuse" | "--steer")
     )
+}
+
+pub(super) fn plan_edit_requested(args: &str) -> bool {
+    args.split_whitespace()
+        .next()
+        .is_some_and(|arg| arg == "--edit" || arg.starts_with("--edit="))
+}
+
+fn incomplete_ask(text: &str) -> bool {
+    text.ends_with(" [truncated]")
+        || text.contains("[redacted]")
+        || text.contains("[REDACTED:")
+        || text.contains("[REDACTED]")
 }
 
 impl ShellSession {
@@ -205,11 +218,7 @@ impl ShellSession {
                     })?,
             ),
         };
-        if text.ends_with(" [truncated]")
-            || text.contains("[redacted]")
-            || text.contains("[REDACTED:")
-            || text.contains("[REDACTED]")
-        {
+        if incomplete_ask(text) {
             return Err(Error::type_error(
                 "Cannot reuse a truncated or redacted Ask. Submit the complete, safe text instead.",
             ));
@@ -275,9 +284,48 @@ impl ShellSession {
         }
     }
 
+    fn validate_plan_edit(&self, text: &str) -> Result<(), Error> {
+        if text.len() > 4096
+            || text.chars().any(|ch| ch.is_control() && ch != '\n')
+            || incomplete_ask(text)
+            || text.contains("[Pasted text #")
+            || self.redact_text(text)? != text
+            || !crate::shell::safe_history_line(
+                &text.replace('\n', " "),
+                Some(&self.environment),
+                false,
+            )
+        {
+            return Err(Error::type_error(
+                "Plan editing cancelled. Use /plan with complete, nonsecret text of at most 4096 bytes.",
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) async fn command_plan(&mut self, raw_args: &str) -> Result<ShellAction, Error> {
-        if raw_args.is_empty() {
-            return Err(Error::type_error("Use /plan TEXT."));
+        if self.editing_plan() {
+            self.clear_confirmation();
+            self.validate_plan_edit(raw_args)?;
+        }
+        if raw_args.is_empty() || (plan_edit_requested(raw_args) && raw_args != "--edit") {
+            return Err(Error::type_error("Use /plan TEXT or /plan --edit."));
+        }
+        if raw_args == "--edit" {
+            let text = match self.workspace_plan.take() {
+                Some(
+                    WorkspacePlan::File(text)
+                    | WorkspacePlan::Inventory(text)
+                    | WorkspacePlan::Delivery(text),
+                ) if self.pending_confirm => text,
+                _ => return Err(Error::type_error("No pending plan. Use /plan TEXT first.")),
+            };
+            if let Err(error) = self.validate_plan_edit(&text) {
+                self.command_stop("")?;
+                return Err(error);
+            }
+            self.workspace_plan = Some(WorkspacePlan::Editing);
+            return Ok(ShellAction::EditPlan(text));
         }
         let out = self.run_ask_text_mode(raw_args, AskMode::Plan).await?;
         Ok(ShellAction::Continue(out))
@@ -387,9 +435,7 @@ mod tests {
     use std::path::PathBuf;
 
     fn fixture() -> Result<(PathBuf, ShellSession), Box<dyn std::error::Error>> {
-        let root = std::env::current_dir()?
-            .join("target")
-            .join(format!("roster-last-ask-{}", files::nonce()?));
+        let root = std::env::temp_dir().join(format!("roster-last-ask-{}", files::nonce()?));
         files::create_private_directories(&root)?;
         let env = Value::object(vec![
             (
@@ -401,6 +447,122 @@ mod tests {
         let mut session = ShellSession::new(&root, &root, &env, false)?;
         session.config = crate::config::defaults()?.as_value().clone();
         Ok((root, session))
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn plan_edit_repreviews_only_the_pending_ask_before_separate_acceptance()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (root, mut session) = fixture()?;
+        let original = "Make me a markdown file called ORIGINAL.md in this directory";
+        let revised = "Make me a markdown file called REVISED.md in this directory";
+        for command in ["/plan --edit", "/plan --edit extra", "/plan --edit=1"] {
+            assert!(!session.parse_line(command)?.starts_work(&session));
+            assert!(session.dispatch_line(command).await.is_err());
+        }
+        session.dispatch_line(&format!("/plan {original}")).await?;
+        session.dispatch_line("/queue Later").await?;
+        session.note_session_ask("An unrelated later question");
+        let (action, work) =
+            crate::shell::repl::submit_line(&mut session, "/plan --edit", false).await?;
+        assert!(!work);
+        assert_eq!(action, ShellAction::EditPlan(original.to_owned()));
+        assert!(!session.can_drain_queue());
+        let (preview, _) = crate::shell::repl::submit_line(&mut session, revised, false).await?;
+        assert!(matches!(preview, ShellAction::Continue(out) if out.contains("Plan ready.")));
+        assert!(session.pending_confirm && !session.editing_plan());
+        assert_eq!(session.last_ask_text.as_deref(), Some(revised));
+        assert!(!root.join("ORIGINAL.md").exists() && !root.join("REVISED.md").exists());
+        assert!(session.dispatch_line("/run").await.is_err());
+        assert!(session.dispatch_line("/retry").await.is_err());
+        assert!(session.dispatch_line("/queue run").await.is_err());
+        let accepted = session.dispatch_line("").await?;
+        assert!(matches!(accepted, ShellAction::Continue(out) if out.contains("Plan accepted.")));
+        assert!(root.join("REVISED.md").is_file() && !root.join("ORIGINAL.md").exists());
+        assert_eq!(session.ask_queue, ["Later"]);
+        assert!(session.dispatch_line("/plan --edit").await.is_err());
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn plan_edit_cancels_blanks_and_never_dispatches_revisions_as_commands()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (root, mut session) = fixture()?;
+        let task = "Update GUIDE.md\n\n## Files allowed\n- GUIDE.md\n\n## Acceptance checks\n- Explain setup.";
+        for revision in ["", "/stop", "/fs mkdir unexpected", "!echo not-a-command"] {
+            session.dispatch_line(&format!("/plan {task}")).await?;
+            assert_eq!(
+                session.dispatch_line("/plan --edit").await?,
+                ShellAction::EditPlan(task.to_owned())
+            );
+            let output = session.dispatch_line(revision).await?;
+            if revision.is_empty() || revision == "/stop" {
+                assert_eq!(output, ShellAction::Continue("Run cancelled.\n".to_owned()));
+                assert!(!session.pending_confirm);
+            } else {
+                assert_eq!(session.last_ask_text.as_deref(), Some(revision));
+                session.dispatch_line("/clarify cancel").await?;
+                session.dispatch_line("/stop").await?;
+            }
+            assert!(session.pending_permission.is_none());
+            assert!(!root.join("GUIDE.md").exists() && !root.join("unexpected").exists());
+        }
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn plan_edit_rejects_partial_unsafe_and_newly_sensitive_text()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (root, mut session) = fixture()?;
+        for text in [
+            "[redacted]",
+            "Ask [truncated]",
+            "\x1b[3J",
+            "[Pasted text #1]",
+            &"x".repeat(4097),
+        ] {
+            session.pending_confirm = true;
+            session.workspace_plan = Some(WorkspacePlan::Delivery(text.to_owned()));
+            assert!(session.dispatch_line("/plan --edit").await.is_err());
+            assert!(!session.editing_plan());
+            session.dispatch_line("/stop").await?;
+        }
+        let original = "Make me a markdown file called ORIGINAL.md in this directory";
+        session.dispatch_line(&format!("/plan {original}")).await?;
+        session.history.protect_credential("ORIGINAL.md")?;
+        let Err(error) = session.dispatch_line("/plan --edit").await else {
+            return Err("Newly protected Ask entered the editor".into());
+        };
+        assert!(!error.message.contains("ORIGINAL.md"));
+        assert!(!session.pending_confirm);
+        session.dispatch_line("").await?;
+        assert!(!root.join("ORIGINAL.md").exists());
+        session
+            .dispatch_line("/plan Make me a markdown file called NEW.md in this directory")
+            .await?;
+        session.dispatch_line("/plan --edit").await?;
+        let rejected = "/vault set EXAMPLE untrusted-fixture-value";
+        assert!(
+            crate::shell::repl::submit_line(&mut session, rejected, false)
+                .await
+                .is_err()
+        );
+        assert!(
+            !session
+                .history
+                .lines()
+                .iter()
+                .any(|line| line.contains(rejected))
+        );
+        assert!(
+            matches!(session.dispatch_line("/why").await?, ShellAction::Continue(out) if !out.contains("untrusted-fixture-value"))
+        );
+        assert!(!session.pending_confirm && !session.editing_plan());
+        session.dispatch_line("").await?;
+        assert!(!root.join("NEW.md").exists());
+        fs::remove_dir_all(root)?;
+        Ok(())
     }
 
     #[tokio::test(flavor = "current_thread")]

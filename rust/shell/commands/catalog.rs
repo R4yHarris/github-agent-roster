@@ -419,10 +419,12 @@ pub fn commands() -> &'static [CommandPage] {
         CommandPage {
             name: "plan",
             group: "Ask",
-            usage: "/plan TEXT",
+            usage: "/plan TEXT | /plan --edit",
             description: "Preview a private draft. Enter accepts a bounded slice; /stop keeps the draft without executing it.",
             example: "/plan Add a Status section to README.md.",
-            flags: &[],
+            flags: &[
+                "--edit: revise the pending Ask at plan>. Enter previews again; clear and press Enter to cancel.",
+            ],
             aliases: &[],
         },
         CommandPage {

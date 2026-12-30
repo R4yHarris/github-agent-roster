@@ -109,18 +109,25 @@ impl ParsedLine<'_> {
 
 impl ShellSession {
     pub(super) fn input_text<'a>(&self, raw: &'a str) -> Cow<'a, str> {
-        if self.pending_permission.is_some()
-            || self.pending_secret.is_some()
-            || !raw.contains(['[', '<'])
-        {
+        if self.pending_permission.is_some() || self.pending_secret.is_some() {
             return Cow::Borrowed(raw);
         }
-        let clean = attachments::strip_leaked_terminal_sequences(raw);
-        if clean.contains("[Pasted text #") {
-            Cow::Owned(attachments::expand_paste_references(&clean))
-        } else {
-            Cow::Owned(clean)
+        let mut text = Cow::Borrowed(raw);
+        if raw.contains(['[', '<']) {
+            let clean = attachments::strip_leaked_terminal_sequences(raw);
+            text = Cow::Owned(if clean.contains("[Pasted text #") {
+                attachments::expand_paste_references(&clean)
+            } else {
+                clean
+            });
         }
+        if self.editing_plan() {
+            return match text.trim() {
+                "" | "/stop" => Cow::Borrowed("/stop"),
+                ask => Cow::Owned(format!("/plan {ask}")),
+            };
+        }
+        text
     }
 
     pub(super) fn parse_line<'a>(&self, line: &'a str) -> Result<ParsedLine<'a>, Error> {
@@ -147,7 +154,7 @@ impl ShellSession {
         }
         let text = line.trim();
         let command = match Command::parse(text) {
-            Some(command) if command.settings_assistance() => {
+            Some(command) if command.is_plan() || command.settings_assistance() => {
                 return Ok(ParsedLine {
                     text,
                     intent: Intent::Command(command),
@@ -241,7 +248,9 @@ impl ShellSession {
             }
             Intent::Translated(cmd) => self.history.record_entries(&[text, cmd]),
             Intent::Command(command)
-                if command.inline_secret() || command.settings_assistance() =>
+                if self.editing_plan()
+                    || command.inline_secret()
+                    || command.settings_assistance() =>
             {
                 Ok(())
             }

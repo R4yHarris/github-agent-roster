@@ -243,7 +243,7 @@ Without a configured endpoint the stub does not implement or claim delivery.
 | `/exec COMMAND [ARGS]` | Discoverable alias for `!COMMAND`; it uses the same permission gate. |
 | `/verbosity [quiet\|normal\|verbose]` | Inspect or change session narration. |
 | `/queue [TEXT\|list [--json]\|show N\|edit N TEXT\|duplicate N\|recall N\|steer N\|next N\|move FROM TO\|drop N\|clear\|pause\|resume\|run]` | Manage the 16-entry session queue. `/qs` is an alias. `next` promotes, `run` starts only the head even when paused, `recall` prefills without executing, and `steer` moves an entry to guidance. List, show, pause and resume work live. |
-| `/plan TEXT` | Preview a local Ask. The planner may write a private draft. Enter accepts a bounded slice; `/stop` keeps the draft without running it. Features and initiatives remain plans. |
+| `/plan TEXT` or `/plan --edit` | Preview a local Ask or revise a pending slice. Enter at `plan>` previews the revision; Enter at `roster>` accepts a ready slice. `/stop` keeps the private draft without running it. Features and initiatives remain plans. |
 | `/model [ID\|clear] [--save]` | Show the session model and host, or change only this process. `--save` explicitly writes the private model setting; `clear` lets the next run route. |
 | `/effort [l\|m\|h\|x\|none\|status]` | Show or select session effort without writing config; docs still cap at high and their truncation retry drops reasoning. |
 | `/provider` | Show the selected profile name and host, never a key. |
@@ -415,6 +415,15 @@ and inventory output, wait for acceptance of a bounded slice. Press Enter
 to continue or `/stop` to abandon execution. `/run`, `/retry` and
 `/queue run` cannot accept the pending plan. `/run N --plan` and
 `/run N --confirm` are rejected **before** issue lookup or execution.
+
+When a slice says `Plan ready`, use `/plan --edit` to bring its Ask back
+into the multiline editor. The `plan>` prompt accepts text, not commands.
+Use Ctrl+J for a new line. Enter requests a **new preview**, not execution.
+Review the outcome, files and checks before pressing Enter at `roster>`.
+To cancel, clear the text with Ctrl+C and press Enter, or replace it with
+`/stop`. Neither choice executes the original plan or consumes a queued Ask.
+Editing requires an attached terminal and a complete, nonsecret Ask of at
+most 4096 UTF-8 bytes. It does not directly modify planner artifacts.
 
 Up/Down recall entered commands without executing them until Enter. History
 keeps the last 200 safe lines in ignored `.roster/history`, written atomically

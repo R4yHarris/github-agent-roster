@@ -200,10 +200,9 @@ impl<'a> Command<'a> {
     }
 
     pub(super) fn starts_work(&self) -> bool {
-        matches!(
-            self.verb,
-            Verb::Run | Verb::Retry | Verb::Question | Verb::Plan
-        ) || self.settings_assistance()
+        matches!(self.verb, Verb::Run | Verb::Retry | Verb::Question)
+            || (self.is_plan() && !ask::plan_edit_requested(self.args))
+            || self.settings_assistance()
             || (self.verb == Verb::Ask && ask::ask_command_starts_work(self.args))
             || (self.verb == Verb::Queue && self.args == "run")
             || (self.verb == Verb::Clarify && !matches!(self.args, "" | "show" | "cancel"))
@@ -211,6 +210,10 @@ impl<'a> Command<'a> {
 
     pub(super) fn settings_assistance(&self) -> bool {
         self.verb == Verb::Settings && self.args.starts_with("assist ")
+    }
+
+    pub(super) fn is_plan(&self) -> bool {
+        self.verb == Verb::Plan
     }
 
     pub(super) fn is_why(&self) -> bool {

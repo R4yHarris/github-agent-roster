@@ -60,7 +60,7 @@ documents its CLI as no longer actively maintained.
 | Headless JSON output | 11 or more | **Working:** `--json` on the read-only inspection commands that list it in the catalog; `/tools` and `/why` add it. **Rejected:** Cline's one-shot default auto-approval and OpenHands' always-approving headless mode; Roster fails closed without a terminal. **Deferred:** streamed JSONL run events until there is a stable event schema. |
 | MCP server management | 9 or more | **Deferred:** FEATURE_SPEC 5.4 makes Internet access opt-in. External tools need a native execution and permission boundary. `/tools` lists only the available native tools. |
 | File-change rewind | 8 or more | **Deferred:** `/checkpoints` inspects records; `/rewind` and `/undo` stay unavailable until restore runs behind the native tool boundary. Restoring files from the shell without that boundary would bypass containment. |
-| Plan mode before approval | 8 or more | **Working:** `/plan` previews without executing and `/question` is read-only. **Deferred:** editing or commenting on the plan before approval. |
+| Plan mode before approval | 8 or more | **Working:** `/plan` previews without executing and `/question` is read-only. **Added:** `/plan --edit` revises the pending Ask and regenerates its preview. It does not directly edit or annotate generated artifacts. |
 | Lifecycle hooks | 7 or more | **Rejected for now:** user hooks run arbitrary commands outside the permission gate and policy is human-owned. |
 | Failure diagnosis | 7 or more | **Working:** `/doctor` checks prerequisites. **Added:** `/why` explains the last failure with a category, redacted evidence and next steps that are real commands. |
 | `!` shell prefix | 5 or more | **Working:** `!COMMAND` is not sent to the model and runs one command only after an explicit permission decision. |
@@ -70,6 +70,26 @@ documents its CLI as no longer actively maintained.
 | Visible task checklist | 2 | **Working:** `/todos` and the rail project the coder's existing acceptance checks. No second editable list or scheduler. |
 | Spend limits | 2 | **Partial:** `llm.max_requests` and the turn budgets cap work; there is no currency limit because endpoint prices are often unknown. |
 | Accessible pre-apply diff | 1 | **Partial:** every write is gated and named before it happens; a screen-reader diff view is not claimed. |
+
+### Revise before accepting
+
+1. At `roster>`, enter `/plan Add a Status section to README.md.` Wait for
+   `Plan ready`. Type `/plan --edit` instead of accepting.
+2. At `plan>`, edit the original Ask, including any file list and checks.
+   Append a constraint such as `Include the supported Windows versions.`
+   Use Ctrl+J for a new line. Opening the editor calls no model. Enter
+   requests another preview, even if the text looks like a shell command.
+3. A new bounded slice needs its own Enter at `roster>`. If the revision
+   requires clarification, resolve that first. Clearing the editor with
+   Ctrl+C and pressing Enter or submitting `/stop` cancels the handoff.
+   Neither editing nor cancelling starts a queued Ask.
+
+The source is the pending slice, not the most recent conversation turn.
+Both original and revised text must be complete, safe for recall and no more
+than 4096 UTF-8 bytes. A rejected edit cancels the handoff. The edit buffer
+is excluded from command history and `/why`; a valid revision becomes the
+new Ask. Piped input cannot open the editor. The original draft stays on
+disk; editing never grants file, tool or publication authority.
 
 ### Acceptance progress
 

@@ -332,6 +332,7 @@ impl ShellSession {
         }
         let excluded = self.pending_secret.is_some()
             || self.pending_permission.is_some()
+            || self.editing_plan()
             || command
                 .as_ref()
                 .is_some_and(|command| command.inline_secret() || command.settings_assistance());
