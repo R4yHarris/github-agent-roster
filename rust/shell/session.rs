@@ -537,6 +537,13 @@ impl ShellSession {
 
     pub(super) fn note_session_ask(&mut self, text: &str) {
         self.last_ask_text = Some(text.to_owned());
+        if let Some(reader) = &self.live_reader {
+            let mut pending = reader
+                .live_queue
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            pending.active_ask = (text.len() <= 16_384).then(|| text.to_owned());
+        }
         self.persist_session_warning();
     }
 

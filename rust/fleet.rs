@@ -6,7 +6,7 @@ use crate::json::Value;
 use crate::text::{Text, ascii, trim};
 use crate::{Error, catalog, config, request, run, settings};
 
-const FIELDS: &[&str] = &[
+pub(crate) const FIELDS: &[&str] = &[
     "id",
     "base_url",
     "model",
@@ -1372,19 +1372,7 @@ pub fn apply_fleet_hardware(
         .to_utf8()?;
     let memory_gb = domain::safe_integer(hw.get("memory_gb")).unwrap_or(0);
     let nodes = domain::safe_integer(hw.get("nodes")).unwrap_or(1);
-    let profile = get_profile(fleet, &Value::string(id))?;
-    let mut updated_profiles = Vec::with_capacity(fleet.profiles().len());
-    for item in fleet.profiles() {
-        let mut val = item.as_value().clone();
-        if val.get("id") == profile.as_value().get("id") {
-            domain::put(&mut val, "hardware", Value::string(&hw_id))?;
-        }
-        updated_profiles.push(val);
-    }
-    let updated = validate(&Value::object(vec![(
-        "profiles",
-        Value::Array(updated_profiles),
-    )]))?;
+    let updated = update_profile_field(fleet, id, "hardware", Value::string(&hw_id))?;
     let selected = get_profile(&updated, &Value::string(id))?
         .as_value()
         .clone();
@@ -1392,6 +1380,40 @@ pub fn apply_fleet_hardware(
         "Hardware for {id}: {hw_id} ({memory_gb}GB, {nodes} node(s)). Endpoint unchanged.\n"
     );
     Ok((updated, selected, msg))
+}
+
+fn update_profile_field(
+    fleet: &Fleet,
+    id: &str,
+    field: &str,
+    value: Value,
+) -> Result<Fleet, Error> {
+    let mut updated = fleet.clone();
+    let profile = updated
+        .profiles
+        .iter_mut()
+        .find(|p| is_text(p.0.get("id"), id))
+        .ok_or_else(|| Error::type_error("Fleet profile ID was not found in .roster/fleet.yml"))?;
+    put(&mut profile.0, field, value)?;
+    *profile = validate_profile(profile.as_value())?;
+    Ok(updated)
+}
+
+pub(crate) fn apply_fleet_limit(
+    fleet: &Fleet,
+    id: &str,
+    field: &str,
+    value: &str,
+) -> Result<Fleet, Error> {
+    if !matches!(field, "context_max" | "concurrency" | "request_timeout_ms") {
+        return Err(Error::type_error("Unsupported fleet limit."));
+    }
+    let number = value
+        .parse::<u32>()
+        .ok()
+        .filter(|n| *n > 0 && n.to_string() == value)
+        .ok_or_else(|| Error::type_error("Use a positive whole number for this fleet limit."))?;
+    update_profile_field(fleet, id, field, Value::Number(f64::from(number)))
 }
 
 pub(crate) fn check_profile_binding(

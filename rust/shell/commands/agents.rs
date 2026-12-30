@@ -10,8 +10,11 @@ use std::fs;
 use std::io::{self, Read};
 use std::path::Path;
 
-const AGENTS_USAGE: &str = "Use /agents [status|tree|show N] [--json] or /processes.";
+const AGENTS_USAGE: &str = "Use /agents [status|tree|list|show N] [--json] or /processes.";
 const CHILD_USAGE: &str = "Use /agents show N [--json] (/processes is an alias).";
+const CHILD_LIST_LIMIT: usize = 32;
+const CHILD_LIST_HINT: &str =
+    "Use /agents show N to inspect a child when idle or /agents tree for live observations.";
 const ARTIFACTS: [&str; 9] = [
     "ASSIGNMENT.md",
     "RECIPE.yml",
@@ -35,13 +38,11 @@ fn child_error(number: u64, message: &str) -> Error {
     )
 }
 
-fn registered_child(root: &Path, number: u64) -> Result<start::Worktree, Error> {
-    let current = paths::repository_paths(root).map_err(|_| {
-        child_error(
-            number,
-            "current directory is not a Git repository; inspection refused",
-        )
-    })?;
+fn registrations(
+    root: &Path,
+) -> Result<(paths::RepositoryPaths, Vec<start::Worktree>), &'static str> {
+    let current = paths::repository_paths(root)
+        .map_err(|_| "current directory is not a Git repository; inspection refused")?;
     let raw = run_banner_git(
         &current.worktree,
         &[
@@ -52,22 +53,23 @@ fn registered_child(root: &Path, number: u64) -> Result<start::Worktree, Error> 
             "-z",
         ],
     )
-    .map_err(|_| child_error(number, "cannot read Git worktree registrations"))?;
-    let inventory = start::parse_inventory(raw.as_bytes()).map_err(|_| {
-        child_error(
-            number,
-            "Git worktree registrations are invalid or ambiguous",
-        )
-    })?;
+    .map_err(|_| "cannot read Git worktree registrations")?;
+    let inventory = start::parse_inventory(raw.as_bytes())
+        .map_err(|_| "Git worktree registrations are invalid or ambiguous")?;
+    Ok((current, inventory))
+}
+
+fn ordinary_issue(branch: &str) -> Option<u64> {
+    let issue = start::parse_issue_branch(branch)?;
+    issue.attempt.is_none().then_some(issue.number)
+}
+
+fn registered_child(root: &Path, number: u64) -> Result<start::Worktree, Error> {
+    let (current, inventory) =
+        registrations(root).map_err(|message| child_error(number, message))?;
     let matching = inventory
         .iter()
-        .filter(|worktree| {
-            worktree
-                .branch
-                .as_deref()
-                .and_then(start::parse_issue_branch)
-                .is_some_and(|branch| branch.number == number && branch.attempt.is_none())
-        })
+        .filter(|worktree| worktree.branch.as_deref().and_then(ordinary_issue) == Some(number))
         .collect::<Vec<_>>();
     if matching.is_empty() {
         return Err(child_error(number, "no registered issue worktree"));
@@ -138,6 +140,90 @@ fn registered_child(root: &Path, number: u64) -> Result<start::Worktree, Error> 
         ));
     }
     Ok((*worktree).clone())
+}
+
+fn registration_path(path: &Path, number: u64) -> Result<&str, Error> {
+    let path = path
+        .to_str()
+        .ok_or_else(|| child_error(number, "worktree path must be Unicode"))?;
+    if path.len() > 1024
+        || path.chars().any(|ch| {
+            ch.is_control()
+                || matches!(ch, '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+    {
+        return Ok("[omitted]");
+    }
+    Ok(path)
+}
+
+fn list_children(session: &ShellSession, json: bool) -> Result<ShellAction, Error> {
+    let (_, inventory) = registrations(&session.session_repository_root()).map_err(|message| {
+        Error::new(
+            "WorktreeOwnershipError",
+            format!("Child worktrees: {message}"),
+        )
+    })?;
+    render_child_list(&inventory, json, &session.redaction_config()?).map(ShellAction::Continue)
+}
+
+fn render_child_list(
+    inventory: &[start::Worktree],
+    json: bool,
+    config: &redaction::Config,
+) -> Result<String, Error> {
+    let mut children = inventory
+        .iter()
+        .skip(1)
+        .filter_map(|worktree| {
+            let branch = worktree.branch.as_deref()?;
+            Some((ordinary_issue(branch)?, branch, worktree))
+        })
+        .collect::<Vec<_>>();
+    children.sort_unstable_by_key(|(number, ..)| *number);
+    let total = children.len();
+    children.truncate(CHILD_LIST_LIMIT);
+    let mut rows = Vec::new();
+    let mut out = if total == 0 {
+        "No registered child issue worktrees.\n".to_owned()
+    } else {
+        format!(
+            "Registered child issue worktrees ({} of {total}):\n",
+            children.len()
+        )
+    };
+    for (number, branch, worktree) in children {
+        let path = registration_path(&worktree.path, number)?;
+        if json {
+            rows.push(Value::object(vec![
+                ("issue", Value::Number(number as f64)),
+                ("branch", Value::string(branch)),
+                ("worktree", Value::string(path)),
+                ("gitLocked", Value::Boolean(worktree.locked)),
+                ("prunable", Value::Boolean(worktree.prunable)),
+            ]));
+        } else {
+            out.push_str(&format!(
+                "  #{number} | {branch} | Git lock: {} | Prunable: {} | {path}\n",
+                if worktree.locked { "yes" } else { "no" },
+                if worktree.prunable { "yes" } else { "no" },
+            ));
+        }
+    }
+    if json {
+        let report = Value::object(vec![
+            ("authority", Value::string("git-registration-only")),
+            ("total", Value::Number(total as f64)),
+            ("truncated", Value::Boolean(total > CHILD_LIST_LIMIT)),
+            ("children", Value::Array(rows)),
+            ("hint", Value::string(CHILD_LIST_HINT)),
+        ]);
+        return Ok(format!("{}\n", redaction::record(&report, config)?.json()));
+    }
+    out.push_str(&format!(
+        "Git registrations only, not worker liveness. {CHILD_LIST_HINT}\n"
+    ));
+    redaction::evidence(&Text::from(out.as_str()), config).to_utf8()
 }
 
 fn git_dirty(worktree: &Path, number: u64) -> Result<bool, Error> {
@@ -837,9 +923,15 @@ fn child_rows(display: &Value) -> Vec<Value> {
         .collect()
 }
 
+enum AgentMode {
+    Status,
+    Tree,
+    List,
+    Show(u64),
+}
+
 struct AgentView {
-    issue: Option<u64>,
-    tree: bool,
+    mode: AgentMode,
     json: bool,
 }
 
@@ -850,7 +942,7 @@ impl AgentView {
         let mut issue = None;
         for word in raw_args.split_whitespace() {
             match word {
-                "status" | "tree" | "show" if mode.is_none() => mode = Some(word),
+                "status" | "tree" | "list" | "show" if mode.is_none() => mode = Some(word),
                 "--json" if !json => json = true,
                 number if mode == Some("show") && issue.is_none() => {
                     issue = Some(
@@ -867,22 +959,24 @@ impl AgentView {
                 }
             }
         }
-        if mode == Some("show") && issue.is_none() {
-            return Err(Error::type_error(CHILD_USAGE));
-        }
-        Ok(Self {
-            issue,
-            tree: mode == Some("tree") || (live && mode.is_none()),
-            json,
-        })
+        let mode = match mode {
+            Some("show") => AgentMode::Show(issue.ok_or_else(|| Error::type_error(CHILD_USAGE))?),
+            Some("list") => AgentMode::List,
+            Some("tree") => AgentMode::Tree,
+            None if live => AgentMode::Tree,
+            _ => AgentMode::Status,
+        };
+        Ok(Self { mode, json })
     }
 }
 
 impl ShellSession {
     pub(super) fn command_agents(&mut self, raw_args: &str) -> Result<ShellAction, Error> {
         let view = AgentView::parse(raw_args, false)?;
-        if let Some(number) = view.issue {
-            return show_child(self, number, view.json);
+        match view.mode {
+            AgentMode::List => return list_children(self, view.json),
+            AgentMode::Show(number) => return show_child(self, number, view.json),
+            AgentMode::Status | AgentMode::Tree => {}
         }
         let steering = self
             .steering_inbox
@@ -907,7 +1001,7 @@ impl ShellSession {
 impl AgentSnapshot<'_> {
     pub(in crate::shell) fn live_agents(&self, raw_args: &str) -> Result<String, Error> {
         let view = AgentView::parse(raw_args, true)?;
-        if view.issue.is_some() {
+        if matches!(view.mode, AgentMode::List | AgentMode::Show(_)) {
             return Ok("Child worktree inspection is available when idle; use /agents tree while running.\n".to_owned());
         }
         self.render(view, true)
@@ -1020,7 +1114,7 @@ impl AgentSnapshot<'_> {
             "{}\n",
             ShellSession::format_queue_outcome(safe_outcome.as_ref())
         ));
-        if view.tree {
+        if matches!(view.mode, AgentMode::Tree) {
             if children.is_empty() {
                 out.push_str("No child waves observed in this session.\n");
             } else {
@@ -1037,7 +1131,7 @@ impl AgentSnapshot<'_> {
                 }
             }
         }
-        out.push_str("Use /status, or /agents show N and /worktrees when idle. /stop requests cancellation of the current run only; it does not clear queued Asks or stop individual children. No separate agent runtime or OS PID list is started.\n");
+        out.push_str("Use /status, or /agents list, /agents show N and /worktrees when idle. /stop requests cancellation of the current run only; it does not clear queued Asks or stop individual children. No separate agent runtime or OS PID list is started.\n");
         redaction::evidence(&Text::from(out.as_str()), self.config).to_utf8()
     }
 }
@@ -1178,6 +1272,148 @@ mod tests {
 
     fn parsed(text: &str) -> Result<Value, Error> {
         crate::json::parse(&Text::from(text.trim()))
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn child_list_reports_only_ordinary_linked_registrations()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = Fixture::new()?;
+        git(&fixture.root, &["branch", "-m", "agents/6"], None)?;
+        fixture.worktree("agents/1-a1", "attempt")?;
+        fixture.worktree("feature/3", "unrelated")?;
+        files::create_private_directories(&fixture.root.join(".worktrees").join("issue-4"))?;
+        let mut session = fixture.session()?;
+        let empty = output(session.dispatch_line("/agents list").await?)?;
+        assert!(empty.contains("No registered child issue worktrees"));
+        let empty = output(session.dispatch_line("/processes list --json").await?)?;
+        let empty = parsed(&empty)?;
+        assert_eq!(empty.get("children"), Some(&Value::Array(Vec::new())));
+        assert_eq!(empty.get("total"), Some(&Value::Number(0.0)));
+
+        let locked = fixture.worktree("issue-2", "z-private-example")?;
+        let missing = fixture.worktree("agents/10", "a-missing")?;
+        fs::remove_dir_all(&missing)?;
+        git(
+            &fixture.root,
+            &[
+                "worktree",
+                "lock",
+                "--reason",
+                "private lock reason",
+                locked.to_str().ok_or("fixture path")?,
+            ],
+            None,
+        )?;
+        write(&locked, "ASSIGNMENT.md", "invalid assignment\n")?;
+        let logs = locked.join(".roster").join("runs");
+        files::create_private_directories(&logs)?;
+        write(&logs, "roster-2-coder.log", "invalid private log\n")?;
+        let report = output(session.dispatch_line("/agents list --json").await?)?;
+        let text = output(session.dispatch_line("/processes list").await?)?;
+        for rendered in [&text, &report] {
+            assert!(rendered.contains("/agents show N") && rendered.contains("/agents tree"));
+            assert!(rendered.contains("z-[redacted]") && rendered.contains("a-missing"));
+            for hidden in [
+                "private-example",
+                "private lock reason",
+                "invalid private log",
+            ] {
+                assert!(!rendered.contains(hidden));
+            }
+        }
+        assert!(text.contains("#2 | issue-2 | Git lock: yes | Prunable: no"));
+        assert!(text.contains("#10 | agents/10 | Git lock: no | Prunable: yes"));
+        assert!(text.contains("not worker liveness"));
+        let report = parsed(&report)?;
+        assert_eq!(
+            report.get("authority"),
+            Some(&Value::string("git-registration-only"))
+        );
+        assert_eq!(report.get("total"), Some(&Value::Number(2.0)));
+        assert_eq!(report.get("truncated"), Some(&Value::Boolean(false)));
+        let rows = report
+            .get("children")
+            .and_then(domain::items)
+            .ok_or("missing children")?;
+        let [first, second] = rows else {
+            return Err("expected two child registrations".into());
+        };
+        assert_eq!(first.get("issue"), Some(&Value::Number(2.0)));
+        assert_eq!(first.get("branch"), Some(&Value::string("issue-2")));
+        assert_eq!(first.get("gitLocked"), Some(&Value::Boolean(true)));
+        assert_eq!(second.get("issue"), Some(&Value::Number(10.0)));
+        assert_eq!(second.get("prunable"), Some(&Value::Boolean(true)));
+        for key in ["pid", "dirty", "state", "logs"] {
+            assert!(first.get(key).is_none());
+        }
+        assert!(!missing.exists());
+        fixture.worktree("agents/2", "duplicate")?;
+        let error = session
+            .dispatch_line("/agents list")
+            .await
+            .err()
+            .ok_or("duplicate accepted")?;
+        assert!(error.message.contains("ambiguous"));
+        Ok(())
+    }
+
+    #[test]
+    fn child_list_bounds_sorted_results_and_omits_unsafe_paths()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let inventory = (1..=CHILD_LIST_LIMIT + 2)
+            .rev()
+            .map(|number| start::Worktree {
+                path: match number {
+                    1 => PathBuf::from("prefix\x1b[2Jinjected"),
+                    2 => PathBuf::from("prefix\ninjected"),
+                    3 => PathBuf::from("prefix\u{009b}injected"),
+                    4 => PathBuf::from("prefix\u{202e}injected"),
+                    5 => PathBuf::from("injected".repeat(129)),
+                    _ => PathBuf::from("ordinary"),
+                },
+                head: String::new(),
+                branch: Some(format!("agents/{number}")),
+                locked: false,
+                prunable: false,
+            })
+            .collect::<Vec<_>>();
+        let config = redaction::Config::default();
+        let text = render_child_list(&inventory, false, &config)?;
+        let json = render_child_list(&inventory, true, &config)?;
+        for rendered in [&text, &json] {
+            assert!(!rendered.contains("injected"));
+            assert_eq!(rendered.matches("[omitted]").count(), 5);
+        }
+        let report = parsed(&json)?;
+        assert_eq!(report.get("truncated"), Some(&Value::Boolean(true)));
+        let rows = report
+            .get("children")
+            .and_then(domain::items)
+            .ok_or("missing children")?;
+        assert_eq!(rows.len(), CHILD_LIST_LIMIT);
+        assert_eq!(
+            rows.first().and_then(|row| row.get("issue")),
+            Some(&Value::Number(1.0))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn child_list_refuses_busy_and_malformed_requests_without_steering()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let inbox = crate::seats::coder::new_steering_inbox();
+        let queue = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        for line in ["/agents list", "/processes list --json"] {
+            let response = crate::shell::route_live_run_line(line, &inbox, &queue)
+                .ok_or("missing busy response")?;
+            assert!(response.contains("when idle") && response.contains("/agents tree"));
+        }
+        assert!(inbox.lock().map_err(|_| "inbox")?.is_empty());
+        assert!(queue.lock().map_err(|_| "queue")?.is_empty());
+        for args in ["list 2", "list tree", "list show 2", "list --json --json"] {
+            assert!(AgentView::parse(args, false).is_err());
+        }
+        Ok(())
     }
 
     #[tokio::test(flavor = "current_thread")]

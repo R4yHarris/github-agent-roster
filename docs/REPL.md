@@ -252,7 +252,7 @@ Without a configured endpoint the stub does not implement or claim delivery.
 | `/directory [list\|add PATH [--read-only\|--write] [--scope session\|project\|machine]\|remove PATH\|ID]` | Grant bounded external read or read/write access. `/add-dir` is an alias. |
 | `/exec COMMAND [ARGS]` | Discoverable alias for `!COMMAND`; it uses the same permission gate. |
 | `/verbosity [quiet\|normal\|verbose]` | Inspect or change session narration. |
-| `/queue [TEXT\|list [--json]\|show N\|edit N TEXT\|duplicate N\|recall N\|steer N\|next N\|move FROM TO\|drop N\|clear\|pause\|resume\|run]` | Manage the 16-entry session queue. `/qs` is an alias. `next` promotes, `run` starts only the head even when paused, `recall` prefills without executing, and `steer` moves an entry to guidance. List, show, pause and resume work live. |
+| `/queue [TEXT\|list [--brief\|--json]\|show N\|edit N TEXT\|duplicate N\|recall N\|steer N\|next N\|move FROM TO\|drop N\|clear\|pause\|resume\|run]` | Manage the 16-entry session queue. `/qs` is an alias. `next` promotes, `run` starts only the head even when paused, `recall` prefills without executing, and `steer` moves an entry to guidance. List, show, pause and resume work live. `list --brief` shows readiness, next Ask preview and last outcome. |
 | `/plan TEXT` or `/plan --edit` | Preview a local Ask or revise a pending slice. Enter at `plan>` previews the revision; Enter at `roster>` accepts a ready slice. `/stop` keeps the private draft without running it. Features and initiatives remain plans. |
 | `/model [ID\|clear] [--save]` | Show the session model and host, or change only this process. `--save` explicitly writes the private model setting; `clear` lets the next run route. |
 | `/effort [l\|m\|h\|x\|none\|status]` | Show or select session effort without writing config; docs still cap at high and their truncation retry drops reasoning. |
@@ -271,7 +271,7 @@ Without a configured endpoint the stub does not implement or claim delivery.
 | `/todos [--json]` | Inspect the last observed coder acceptance checks during or after work. Shows done/total and numbered, redacted checks, not the Ask queue or a review verdict. Returns `{"checklist":null}` when no checklist is tracked. |
 | `/session [status\|list\|show ID\|resume ID] [--json]` | Inspect the current session, list or show saved sessions, or restore conversation/workspace context without restarting a process or seat. Use a displayed number, unique 8+ hexadecimal ID prefix or `latest`. `/history` remains separate persisted command history. |
 | `/sessions [--json]` | List up to 20 saved shell sessions, newest first. Interactive startup shows up to eight and treats an empty list as valid. |
-| `/agents [status\|tree\|show N] [--json]` | Read the native sequential topology, active seat, queue/steering counts, queue readiness/outcome and observed child issue waves. `show N` inspects only a registered ordinary issue worktree; `/processes` is an alias. No OS PID list, spawn or resume is started. |
+| `/agents [status\|tree\|list\|show N] [--json]` | Read the native sequential topology, active seat, queue/steering counts, queue readiness/outcome and observed child issue waves. `list` discovers registered child worktrees; `show N` inspects one. `/processes` is an alias. No OS PID list, spawn or resume is started. |
 | `/tools [--json]` | List the native tools a model may call, each with its access class, whether a planning-only Ask may use it and its permission gate, then the fixed boundaries (deny rules win; no settings, permission, identity, vault, policy, workflow or publication changes). Calls no model and grants nothing. |
 | `/history [search QUERY]` | Show the last 20 stored safe commands, or the newest 20 safe matches for a bounded query. |
 | `/resume` or `/resume N` or `/resume session ID` | List local issue runs, attach to an existing `.worktrees/issue-N` for inspection, or restore a saved shell session. Does not start a seat or restore files. |
@@ -307,6 +307,7 @@ Without a configured endpoint the stub does not implement or claim delivery.
 | `/config` or `/config path` | Show validated private config with secret material and PEM paths redacted, or only its resolved path. An absent private file is explicitly identified before showing installed defaults. |
 | `/config set KEY VALUE` | Save effort, positive context budget (character budget, not model token capacity), or explicit OpenShell fields. Sensitive OpenShell changes ask for approval. Debug/statusbar changes are process-only. Endpoint keys, model selection, PEM paths, secrets and policy are refused; use dedicated model/fleet commands for their deliberate actions. |
 | `/settings [status\|path\|explain KEY\|set KEY VALUE] [--json]` | Show effective session settings. `explain` reports value, type, scope, setter and permission without mutation. Sensitive OpenShell changes ask for approval. |
+| `/settings list [GROUP\|KEY] [--json]` | Find every native config and fleet field's setup route without loading or revealing its value. Try `/settings list seat` or `/settings list fleet.concurrency`. |
 | `/settings assist [REQUEST]` | Show offline guidance, or ask the current model for a single change or help topic. No projects, prior turns or tools are supplied. |
 | `/settings propose KEY VALUE` | Preview one typed change, including model, fleet profile, hardware declaration or runtime limits. Requires a fresh terminal decision. [Supported settings and scopes](NEXT_GENERATION_CLI.md#settings-and-modelhardware-sources). |
 | `/passkey status\|verify\|forget` | Inspect policy, verify for this session or clear verification without deleting grants. |
@@ -314,7 +315,7 @@ Without a configured endpoint the stub does not implement or claim delivery.
 | `/vault` or `/vault list` | List vault entry names, never values. |
 | `/vault get NAME` | Check whether an entry exists without revealing its value; use piped `roster vault get NAME` to retrieve it. |
 | `/vault set NAME` | Read the next line without terminal echo or history, then store it in the file vault. `/cancel` abandons the hidden entry. |
-| `/auth status` | Inspect credential availability, not policy grants. Never paste a token on the command line. |
+| `/auth status` | Inspect App readiness, the active credential source, passkey and vault storage, not policy grants. Never paste a token on the command line. |
 | `/update [--check]` | Compare the installation checkout with `origin/main` or rebuild and replace the installed executable. See [update recovery](INSTALL.md#update-and-recovery). |
 | `/help` or `/` | Show the six command groups: Session, Ask, Model, Board, Human, Settings. |
 | `/help GROUP` | List one group's commands, for example `/help Session` or `/help Board`. |
@@ -342,8 +343,9 @@ Inspect counts with
 `/status` and measurements with `/usage`. Live `/agents tree` and
 `/processes --json` include phase, step, elapsed time, worktree source and
 observed child waves. While no native seat is active, live `/status` and
-`/agents tree` label the work `shell orchestrator`. `/agents show N`
-requires idle input. Manage queue order while idle.
+`/agents tree` label the work `shell orchestrator`. `/steer list [--json]`
+shows pending notes without consuming them. `/agents list` and `/agents show N`
+require idle input. Manage queue order while idle.
 
 Use `/todos` at either prompt to see what the coder still needs to do.
 `pending` means open, `in progress` means active, `done` counts toward the
@@ -398,8 +400,13 @@ answering clarification. The queue's 4096-byte and secret checks apply.
 `/ask --turns` lists retained positions from this or a resumed session;
 `/ask --turn N` shows the selected Ask. Use `/ask --reuse N --steer` for a
 steering note instead. Redacted or truncated Asks cannot be replayed.
-These controls are available while idle; use `/status` during a seat.
+During work only `/ask --last [--json]` is available, and only after this run
+records an Ask of at most 16,384 bytes. Otherwise wait for idle inspection;
+the live reader never substitutes a previous run's Ask.
 
+`/agents list [--json]` (also `/processes list`) shows up to 32 linked issue
+worktrees by issue number, excluding attempts and the primary checkout.
+It reports Git locks and prunable registrations, not running processes.
 `/agents show N [--json]` (also `/processes show N`) inspects an existing
 registered `agents/N` or `issue-N` linked worktree without resuming it. It
 reports Git registration/lock/dirty state, known artifact names, bounded log

@@ -1,5 +1,8 @@
 use crate::json::Value;
+use crate::seats::coder::SteeringInbox;
 use crate::shell::{ShellAction, ShellSession};
+use crate::state::redaction;
+use crate::text::Text;
 use crate::{Error, domain};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -200,18 +203,39 @@ impl ShellSession {
 
     pub(super) fn queue_preview(&self, text: &str, limit: usize) -> Result<String, Error> {
         let safe = self.redact_text(text)?;
-        let clean = crate::shell::render::strip_vt_only(&safe);
+        Ok(Self::single_line_preview(&safe, limit))
+    }
+
+    fn single_line_preview(safe: &str, limit: usize) -> String {
+        let clean = crate::shell::render::strip_vt_only(safe);
         let printable = clean
             .chars()
             .map(|ch| if ch.is_control() { ' ' } else { ch })
             .collect::<String>();
-        Ok(printable
+        printable
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ")
             .chars()
             .take(limit)
-            .collect())
+            .collect()
+    }
+
+    pub(in crate::shell) fn brief_queue(
+        count: usize,
+        readiness: &str,
+        next: Option<&str>,
+        outcome: Option<&Value>,
+    ) -> String {
+        let preview = match next {
+            Some(text) => Self::single_line_preview(text, 120),
+            None if count == 0 => "none".to_owned(),
+            None => "use /queue show 1".to_owned(),
+        };
+        format!(
+            "Queue: {count}/16 ({readiness})\nNext Ask: {preview}\n{}\n",
+            Self::format_queue_outcome(outcome)
+        )
     }
 
     fn set_queue_outcome(
@@ -477,6 +501,19 @@ impl ShellSession {
     }
 
     pub(super) async fn command_queue(&mut self, raw_args: &str) -> Result<ShellAction, Error> {
+        if raw_args == "list --brief" {
+            let next = self
+                .ask_queue
+                .first()
+                .map(|ask| self.redact_text(ask))
+                .transpose()?;
+            return Ok(ShellAction::Continue(Self::brief_queue(
+                self.ask_queue.len(),
+                &self.queue_readiness(),
+                next.as_deref(),
+                self.queue_outcome()?.as_ref(),
+            )));
+        }
         if raw_args == "list --json" {
             let asks = self
                 .ask_queue
@@ -735,6 +772,46 @@ impl ShellSession {
         Ok(ShellAction::Continue("No active run.\n".to_owned()))
     }
 
+    pub(in crate::shell) fn format_steering_list(
+        inbox: &SteeringInbox,
+        config: &redaction::Config,
+        json: bool,
+    ) -> Result<(usize, String), Error> {
+        let notes = {
+            let guard = inbox.lock().unwrap_or_else(|error| error.into_inner());
+            if guard.len() > 16 || guard.iter().any(|note| note.len() > 2048) {
+                return Err(Error::type_error(
+                    "Cannot list more than 16 steering notes or notes over 2048 bytes.",
+                ));
+            }
+            guard.clone()
+        };
+        let mut out = String::new();
+        let mut rows = Vec::new();
+        for (index, note) in notes.iter().enumerate() {
+            let clean = crate::ask::strip_vt_and_controls(note);
+            let safe = redaction::evidence(&Text::from(clean.as_str()), config).to_utf8()?;
+            let position = index + 1;
+            if json {
+                rows.push(Value::object(vec![
+                    ("position", Value::Number(position as f64)),
+                    ("text", Value::string(&safe)),
+                ]));
+            } else {
+                out.push_str(&format!("{position}. {safe}\n"));
+            }
+        }
+        if json {
+            out = format!(
+                "{}\n",
+                Value::object(vec![("notes", Value::Array(rows))]).json()
+            );
+        } else if notes.is_empty() {
+            out.push_str("No pending steering notes.\n");
+        }
+        Ok((notes.len(), out))
+    }
+
     pub(super) fn command_steer(&mut self, raw_args: &str) -> Result<ShellAction, Error> {
         let arg = raw_args.trim();
         if arg.is_empty() {
@@ -743,35 +820,11 @@ impl ShellSession {
             ));
         }
         if arg == "list" || arg == "list --json" {
-            let notes = match self.steering_inbox.lock() {
-                Ok(guard) => guard.iter().cloned().collect::<Vec<_>>(),
-                Err(poisoned) => poisoned.into_inner().iter().cloned().collect::<Vec<_>>(),
-            };
-            if arg == "list --json" {
-                let notes = notes
-                    .iter()
-                    .enumerate()
-                    .map(|(index, note)| {
-                        Ok(Value::object(vec![
-                            ("position", Value::Number((index + 1) as f64)),
-                            ("text", Value::string(&self.redact_text(note)?)),
-                        ]))
-                    })
-                    .collect::<Result<Vec<_>, Error>>()?;
-                return Ok(ShellAction::Continue(format!(
-                    "{}\n",
-                    Value::object(vec![("notes", Value::Array(notes))]).json()
-                )));
-            }
-            if notes.is_empty() {
-                return Ok(ShellAction::Continue(
-                    "No pending steering notes.\n".to_owned(),
-                ));
-            }
-            let mut out = String::new();
-            for (idx, note) in notes.iter().enumerate() {
-                out.push_str(&format!("{}. {}\n", idx + 1, self.redact_text(note)?));
-            }
+            let (_, out) = Self::format_steering_list(
+                &self.steering_inbox,
+                &self.redaction_config()?,
+                arg == "list --json",
+            )?;
             return Ok(ShellAction::Continue(out));
         }
         if arg == "clear" {
@@ -926,6 +979,51 @@ mod tests {
         crate::json::parse(&crate::text::Text::from(text.trim()))
     }
 
+    #[test]
+    fn live_steering_lists_match_idle_and_follow_the_coder_drain()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_fixture, mut session) = Fixture::new()?;
+        let inbox = session.steering_inbox.clone();
+        let queue = std::sync::Arc::new(std::sync::Mutex::new(vec!["Separate Ask".to_owned()]));
+        let config = session.redaction_config()?;
+        let send = |line: &str| {
+            crate::shell::terminal::route_busy(line, &inbox, &queue, &config, 0)
+                .ok_or("missing live response")
+        };
+        session.enqueue_steering("First note")?;
+        inbox
+            .lock()
+            .map_err(|_| "lock")?
+            .push_back("\x1b[31mSecond\x1b[0m\nprivate-example".to_owned());
+        let pending = inbox.lock().map_err(|_| "lock")?.clone();
+        let text = send("/steer list")?;
+        let (header, notes) = text.split_once('\n').ok_or("missing live count header")?;
+        assert!(header.contains("Queue: 1/16 (running) | Steering: 2 pending"));
+        assert_eq!(notes, "1. First note\n2. Second\n[redacted]\n");
+        assert_eq!(notes, output(session.command_steer("list")?)?);
+        let report = send("/steer list --json")?;
+        assert_eq!(report, output(session.command_steer("list --json")?)?);
+        assert_eq!(
+            json(&report)?,
+            json(
+                r#"{"notes":[{"position":1,"text":"First note"},{"position":2,"text":"Second\n[redacted]"}]}"#
+            )?
+        );
+        assert_eq!(
+            send("/steer show 2")?,
+            "Steering note 2:\nSecond\n[redacted]\n"
+        );
+        assert_eq!(*inbox.lock().map_err(|_| "lock")?, pending);
+        let drained = crate::seats::coder::drain_steering_notes(&Some(inbox.clone()), &config);
+        assert_eq!(drained.len(), 2);
+        let empty = send("/steer list")?;
+        assert!(empty.contains("Steering: 0 pending"));
+        assert!(empty.ends_with("\nNo pending steering notes.\n"));
+        assert_eq!(send("/steer list --json")?, "{\"notes\":[]}\n");
+        assert_eq!(*queue.lock().map_err(|_| "lock")?, ["Separate Ask"]);
+        Ok(())
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn idle_transfers_append_literal_text_without_running_or_changing_pending_state()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -1063,6 +1161,11 @@ mod tests {
         assert_eq!(session.queue_readiness(), "waiting (secret)");
         assert!(output(session.dispatch_line("/status").await?)?.contains("waiting (secret)"));
         assert!(output(session.dispatch_line("/queue list").await?)?.contains("waiting (secret)"));
+        let brief = output(session.dispatch_line("/queue list --brief").await?)?;
+        assert!(
+            brief.contains("Queue: 2/16 (waiting (secret))") && brief.contains("Next Ask: First")
+        );
+        assert!(!brief.contains("Second"));
         for command in [
             "/ask --turns",
             "/ask --reuse 1 --steer",

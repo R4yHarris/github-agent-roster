@@ -91,6 +91,10 @@ pub(super) enum SettingKey {
     Effort,
     ContextBudget,
     Limit(&'static str),
+    FleetLimit(&'static str),
+    EvidenceWorkspace,
+    StartBase,
+    StartSync,
     Statusbar,
     Notify,
     Debug,
@@ -113,13 +117,21 @@ impl SettingKey {
             "model" | "llm.model" => Some(Self::Model),
             "profile" | "llm.profile" => Some(Self::Profile),
             "host" | "llm.base_url" => Some(Self::Host),
-            "hardware" | "llm.hardware" => Some(Self::Hardware),
+            "hardware" | "llm.hardware" | "fleet.hardware" => Some(Self::Hardware),
+            "fleet.concurrency" => Some(Self::FleetLimit("fleet.concurrency")),
+            "fleet.context_max" => Some(Self::FleetLimit("fleet.context_max")),
+            "fleet.request_timeout_ms" => Some(Self::FleetLimit("fleet.request_timeout_ms")),
             "effort" | "llm.effort" => Some(Self::Effort),
+            "llm.context_max" => Some(Self::Limit("llm.context_max")),
             "llm.request_timeout_ms" => Some(Self::Limit("llm.request_timeout_ms")),
             "llm.max_requests" => Some(Self::Limit("llm.max_requests")),
             "planner.turn_budget" => Some(Self::Limit("planner.turn_budget")),
             "seat.turn_budget" | "loop.turns" => Some(Self::Limit("seat.turn_budget")),
             "seat.max_attempts" => Some(Self::Limit("seat.max_attempts")),
+            "seat.scope_expansion" => Some(Self::Limit("seat.scope_expansion")),
+            "seat.evidence_workspace" => Some(Self::EvidenceWorkspace),
+            "start.base" => Some(Self::StartBase),
+            "start.sync" => Some(Self::StartSync),
             "seat.task_timeout_ms" => Some(Self::Limit("seat.task_timeout_ms")),
             "context" | "context-budget" | "context_budget" | "context.budget"
             | "context_chars" | "contextBudget" | "seat.context_chars" => Some(Self::ContextBudget),
@@ -149,7 +161,10 @@ impl SettingKey {
             Self::Hardware => "hardware",
             Self::Effort => "effort",
             Self::ContextBudget => "contextBudget",
-            Self::Limit(field) => field,
+            Self::Limit(field) | Self::FleetLimit(field) => field,
+            Self::EvidenceWorkspace => "seat.evidence_workspace",
+            Self::StartBase => "start.base",
+            Self::StartSync => "start.sync",
             Self::Statusbar => "statusbar",
             Self::Notify => "notify",
             Self::Debug => "debug",
@@ -174,6 +189,8 @@ impl SettingKey {
             | Self::Host
             | Self::Hardware
             | Self::Effort
+            | Self::StartBase
+            | Self::StartSync
             | Self::Notify
             | Self::Verbosity
             | Self::PermissionMode
@@ -181,8 +198,16 @@ impl SettingKey {
             | Self::OpenShellProverPath
             | Self::OpenShellGatewayUrl
             | Self::OpenShellSandboxImage => "string",
-            Self::ContextBudget | Self::Limit(_) | Self::QueueCount | Self::Steering => "integer",
-            Self::Statusbar | Self::Debug | Self::OpenShell | Self::QueuePaused => "boolean",
+            Self::ContextBudget
+            | Self::Limit(_)
+            | Self::FleetLimit(_)
+            | Self::QueueCount
+            | Self::Steering => "integer",
+            Self::Statusbar
+            | Self::Debug
+            | Self::OpenShell
+            | Self::QueuePaused
+            | Self::EvidenceWorkspace => "boolean",
             Self::Queue => "object",
         }
     }
@@ -194,7 +219,12 @@ impl SettingKey {
                 "session; private fleet or config selection"
             }
             Self::Effort => "session via /effort; private config via /settings set",
-            Self::ContextBudget | Self::Limit(_) => "private config (effective in this session)",
+            Self::FleetLimit(_) => "active source; edit a named private fleet profile by ID",
+            Self::ContextBudget
+            | Self::Limit(_)
+            | Self::EvidenceWorkspace
+            | Self::StartBase
+            | Self::StartSync => "private config (effective in this session)",
             Self::Statusbar
             | Self::Notify
             | Self::Debug
@@ -217,7 +247,10 @@ impl SettingKey {
             Self::Model => Some("/model ID|clear [--save]"),
             Self::Profile | Self::Host => Some("/fleet use ID"),
             Self::Hardware => Some("/fleet hardware ID SKU; /settings propose hardware ID:SKU"),
-            Self::Limit(_) => Some("/settings propose KEY VALUE"),
+            Self::FleetLimit(_) => Some("/settings propose KEY ID:N"),
+            Self::Limit(_) | Self::EvidenceWorkspace | Self::StartBase | Self::StartSync => {
+                Some("/settings propose KEY VALUE")
+            }
             Self::Effort => Some("/effort l|m|h|x|none; /settings set effort VALUE"),
             Self::ContextBudget => Some("/settings set context.budget VALUE"),
             Self::Statusbar => Some("/statusbar on|off; /settings set statusbar VALUE"),
@@ -241,6 +274,10 @@ impl SettingKey {
         matches!(
             self,
             Self::Limit(_)
+                | Self::FleetLimit(_)
+                | Self::EvidenceWorkspace
+                | Self::StartBase
+                | Self::StartSync
                 | Self::Profile
                 | Self::Host
                 | Self::Hardware
@@ -255,7 +292,14 @@ impl SettingKey {
     pub(super) fn permission(self) -> &'static str {
         if matches!(
             self,
-            Self::Limit(_) | Self::Profile | Self::Host | Self::Hardware
+            Self::Limit(_)
+                | Self::FleetLimit(_)
+                | Self::EvidenceWorkspace
+                | Self::StartBase
+                | Self::StartSync
+                | Self::Profile
+                | Self::Host
+                | Self::Hardware
         ) {
             "fresh one-time approval; no saved grant can approve a proposal"
         } else if self.permission_required() {
@@ -269,6 +313,24 @@ impl SettingKey {
 
     pub(super) fn note(self) -> Option<&'static str> {
         match self {
+            Self::Limit("llm.context_max") => Some(
+                "Declared model capacity in tokens; 0 means unknown. A fleet profile supplies its own capacity.",
+            ),
+            Self::Limit("seat.scope_expansion") => Some(
+                "Additional unprotected files per task: 0 (strict) to 16. Protected files stay denied.",
+            ),
+            Self::EvidenceWorkspace => Some(
+                "Carry validated acceptance state across coder handoffs. Review is still required when configured.",
+            ),
+            Self::StartBase => Some(
+                "Use trunk for the default branch or current for the caller's HEAD. Does not switch the current checkout.",
+            ),
+            Self::StartSync => Some(
+                "fetch contacts origin before new work; offline skips fetching and cannot establish freshness.",
+            ),
+            Self::FleetLimit(_) => Some(
+                "Declared value of the active fleet source, not measured use. Edit with ID:N, then reselect the profile to refresh this session.",
+            ),
             Self::Model => {
                 Some("No model is silently selected; ROSTER_LLM_MODEL can override at startup.")
             }
@@ -492,8 +554,13 @@ pub(super) fn change_config_value(cfg: &mut Value, field: &str, value: &str) -> 
         let number = value
             .parse::<u32>()
             .ok()
-            .filter(|n| *n > 0 && n.to_string() == value)
-            .ok_or_else(|| Error::type_error("Use a positive whole number for this limit."))?;
+            .filter(|n| {
+                (*n > 0 || matches!(key, "seat.scope_expansion" | "llm.context_max"))
+                    && n.to_string() == value
+            })
+            .ok_or_else(|| {
+                Error::type_error("Use a whole number in the supported range for this limit.")
+            })?;
         let number = Value::Number(f64::from(number));
         let mut section = cfg
             .get(group)
@@ -510,6 +577,28 @@ pub(super) fn change_config_value(cfg: &mut Value, field: &str, value: &str) -> 
         return Ok(());
     }
     match field {
+        "seat.evidence_workspace" | "start.base" | "start.sync" => {
+            let next = match (field, value) {
+                ("seat.evidence_workspace", "true" | "false") => Value::Boolean(value == "true"),
+                ("start.base", "trunk" | "current") | ("start.sync", "fetch" | "offline") => {
+                    Value::string(value)
+                }
+                _ => {
+                    return Err(Error::type_error(
+                        "Invalid choice. Use /settings list for supported values.",
+                    ));
+                }
+            };
+            let (group, name) = field
+                .split_once('.')
+                .ok_or_else(|| Error::type_error("Invalid setting."))?;
+            let mut section = cfg
+                .get(group)
+                .cloned()
+                .unwrap_or_else(|| Value::object(Vec::new()));
+            domain::put(&mut section, name, next)?;
+            domain::put(cfg, group, section)?;
+        }
         "model" => {
             let mut llm = cfg
                 .get("llm")

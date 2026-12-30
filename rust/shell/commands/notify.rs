@@ -546,7 +546,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn settings_expose_notify_as_a_process_only_key_and_refuse_proposals()
+    async fn settings_expose_notify_as_a_process_only_key_and_refuse_unapproved_proposals()
     -> Result<(), Box<dyn std::error::Error>> {
         let (root, mut session) = fixture(vec![("ROSTER_NOTIFY", Value::string("all"))])?;
         let effective = json(session.dispatch_line("/settings --json").await?)?;
@@ -630,19 +630,19 @@ mod tests {
         ] {
             assert!(!model_read_only_command(command), "{command}");
         }
+        session.handle_permissions_command("deny Tool(settings:notify) --scope session")?;
         let error = session
             .dispatch_line("/settings propose notify off")
             .await
             .err()
-            .ok_or("notify proposal accepted")?;
-        assert_eq!(error.name, "TypeError");
-        assert!(error.message.starts_with("Use /settings propose KEY VALUE"));
+            .ok_or("notify proposal bypassed denial")?;
+        assert_eq!(error.name, "PermissionDenied");
         let error = session
             .propose_setting("propose notify off", ProposalSource::Model)
             .await
             .err()
             .ok_or("model notify proposal accepted")?;
-        assert_eq!(error.name, "TypeError");
+        assert_eq!(error.name, "PermissionDenied");
         assert_eq!(session.notify, NotifyMode::Attention);
         assert!(!config.exists());
         fs::remove_dir_all(root)?;
