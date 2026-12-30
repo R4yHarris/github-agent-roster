@@ -525,6 +525,34 @@ async fn next_generation_queue_and_steering_controls_are_bounded_and_nonexecutin
     Ok(())
 }
 
+#[test]
+fn idle_ask_controls_never_become_live_notes_or_queued_text()
+-> Result<(), Box<dyn std::error::Error>> {
+    let inbox = crate::seats::coder::new_steering_inbox();
+    inbox
+        .lock()
+        .map_err(|_| "lock")?
+        .push_back("Keep".to_owned());
+    let live = std::sync::Arc::new(std::sync::Mutex::new(vec!["First".to_owned()]));
+    for line in [
+        "/ask --turns",
+        "/ask --turn 1 --json",
+        "/ask --reuse 1",
+        "/ask --reuse 1 --steer",
+        "/queue steer 1",
+        "/qs steer 1",
+        "q:steer 1",
+        "/steer queue 1",
+        "/steer queue",
+    ] {
+        assert!(!model_read_only_command(line));
+        assert!(route_busy(line, &inbox, &live, &redaction::Config::default(), 0).is_some());
+        assert_eq!(*live.lock().map_err(|_| "lock")?, ["First"], "{line}");
+        assert_eq!(*inbox.lock().map_err(|_| "lock")?, ["Keep"], "{line}");
+    }
+    Ok(())
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn agents_settings_and_history_views_are_safe_read_only_snapshots()
 -> Result<(), Box<dyn std::error::Error>> {

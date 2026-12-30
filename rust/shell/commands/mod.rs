@@ -6,16 +6,21 @@ mod feedback;
 mod identity;
 mod media;
 mod model;
+mod notify;
 mod queue;
 mod recovery;
 mod session;
 mod settings;
 mod status;
+mod tools;
+mod why;
 mod workspace;
 
 use crate::Error;
 use crate::shell::{ShellAction, ShellSession};
 use recovery::Checkpoint;
+
+pub(super) use notify::NotifyMode;
 
 pub use catalog::{
     COMMAND_GROUPS, CommandPage, canonical_command, commands, complete_command, format_help,
@@ -40,6 +45,7 @@ enum Verb {
     Update,
     Redraw,
     Statusbar,
+    Notify,
     Debug,
     History,
     Session,
@@ -92,6 +98,8 @@ enum Verb {
     Permissions,
     Directory,
     Exec,
+    Why,
+    Tools,
 }
 
 pub(super) struct Command<'a> {
@@ -122,6 +130,7 @@ impl<'a> Command<'a> {
             "update" => Verb::Update,
             "redraw" => Verb::Redraw,
             "statusbar" => Verb::Statusbar,
+            "notify" => Verb::Notify,
             "debug" => Verb::Debug,
             "history" => Verb::History,
             "session" => Verb::Session,
@@ -176,6 +185,8 @@ impl<'a> Command<'a> {
             "permissions" => Verb::Permissions,
             "directory" => Verb::Directory,
             "exec" => Verb::Exec,
+            "why" => Verb::Why,
+            "tools" => Verb::Tools,
             _ => return None,
         };
         Some(Self {
@@ -188,9 +199,18 @@ impl<'a> Command<'a> {
         matches!(
             self.verb,
             Verb::Run | Verb::Retry | Verb::Question | Verb::Plan
-        ) || (self.verb == Verb::Ask && ask::ask_command_starts_work(self.args))
+        ) || self.settings_assistance()
+            || (self.verb == Verb::Ask && ask::ask_command_starts_work(self.args))
             || (self.verb == Verb::Queue && self.args == "run")
             || (self.verb == Verb::Clarify && !matches!(self.args, "" | "show" | "cancel"))
+    }
+
+    pub(super) fn settings_assistance(&self) -> bool {
+        self.verb == Verb::Settings && self.args.starts_with("assist ")
+    }
+
+    pub(super) fn is_why(&self) -> bool {
+        self.verb == Verb::Why
     }
 
     pub(super) fn ask_text(&self) -> Option<&'a str> {
@@ -227,6 +247,7 @@ impl ShellSession {
             Verb::Update => self.command_update(args),
             Verb::Redraw => self.command_redraw(args),
             Verb::Statusbar => self.command_statusbar(args),
+            Verb::Notify => self.command_notify(args),
             Verb::Debug => self.command_debug(args),
             Verb::History => self.command_history(args),
             Verb::Session => self.command_session(args),
@@ -261,7 +282,7 @@ impl ShellSession {
             Verb::Board => self.command_board(args).await,
             Verb::Issues => self.command_issues(args),
             Verb::Issue => self.command_issue(args),
-            Verb::Remediate => self.command_remediate(args),
+            Verb::Remediate => self.command_remediate(args).await,
             Verb::Publish => self.command_publish(args),
             Verb::Stop => self.command_stop(args),
             Verb::Batch => Err(Error::new(
@@ -282,6 +303,8 @@ impl ShellSession {
             Verb::Permissions => self.command_permissions(args),
             Verb::Directory => self.command_directory(args),
             Verb::Exec => self.request_shell_command(args),
+            Verb::Why => self.command_why(args),
+            Verb::Tools => self.command_tools(args),
         }
     }
 }

@@ -6,6 +6,7 @@ mod chat;
 mod commands;
 mod configuration;
 mod delivery;
+mod diagnosis;
 mod dispatch;
 mod elevation;
 mod environment;
@@ -26,6 +27,7 @@ mod translation;
 mod tray;
 mod workspace;
 
+pub(crate) use banner::installed_revision;
 pub(crate) use render::clean_display;
 
 pub use crate::onboard::{

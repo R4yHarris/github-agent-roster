@@ -102,6 +102,10 @@ impl ShellHistory {
         Arc::clone(&self.lines)
     }
 
+    pub(super) fn protected_credentials(&self) -> &[Text] {
+        &self.filter.evidence.credential_values
+    }
+
     pub(super) fn recent(&self, environment: &Value, count: usize) -> Vec<&str> {
         let filter = HistoryFilter::new(Some(environment));
         let mut recent = self

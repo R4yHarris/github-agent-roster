@@ -198,7 +198,7 @@ impl ShellSession {
         Ok(Some(safe))
     }
 
-    fn queue_preview(&self, text: &str, limit: usize) -> Result<String, Error> {
+    pub(super) fn queue_preview(&self, text: &str, limit: usize) -> Result<String, Error> {
         let safe = self.redact_text(text)?;
         let clean = crate::shell::render::strip_vt_only(&safe);
         let printable = clean
@@ -430,7 +430,7 @@ impl ShellSession {
     }
 
     fn validate_queue_text(&self, text: &str) -> Result<(), Error> {
-        if text.is_empty() || text.len() > 4096 || self.redact_text(text)? != text {
+        if text.trim().is_empty() || text.len() > 4096 || self.redact_text(text)? != text {
             return Err(Error::type_error(
                 "Queued Ask is empty, longer than 4096 bytes, or contains secret material.",
             ));
@@ -451,12 +451,29 @@ impl ShellSession {
     }
 
     fn validate_steering_text(&self, text: &str) -> Result<(), Error> {
-        if text.is_empty() || text.len() > 2048 || self.redact_text(text)? != text {
+        if text.trim().is_empty() || text.len() > 2048 || self.redact_text(text)? != text {
             return Err(Error::type_error(
                 "Steering note is empty, longer than 2048 bytes, or contains secret material.",
             ));
         }
         Ok(())
+    }
+
+    pub(super) fn enqueue_steering(&self, text: &str) -> Result<String, Error> {
+        self.validate_steering_text(text)?;
+        let mut guard = self
+            .steering_inbox
+            .lock()
+            .map_err(|_| Error::type_error("Cannot inspect pending steering notes."))?;
+        if guard.len() >= 16 {
+            return Err(Error::type_error("Steering full (16); use /steer clear."));
+        }
+        guard.push_back(text.to_owned());
+        let count = guard.len();
+        let preview: String = text.chars().take(120).collect();
+        Ok(format!(
+            "Queued steering note #{count} (applies on next coder turn or shell model decision; Allowed Files and TASK.md remain unchanged): {preview}\n"
+        ))
     }
 
     pub(super) async fn command_queue(&mut self, raw_args: &str) -> Result<ShellAction, Error> {
@@ -550,6 +567,20 @@ impl ShellSession {
                 .await?
                 .unwrap_or_else(|| "No Asks queued.\n".to_owned());
             return Ok(ShellAction::Continue(out));
+        }
+        if let Some(("steer", number)) = raw_args.split_once(char::is_whitespace) {
+            let index = position(number.trim(), self.ask_queue.len()).ok_or_else(|| {
+                Error::type_error("Use /queue steer N with a valid queue position.")
+            })?;
+            let ask = self
+                .ask_queue
+                .get(index - 1)
+                .ok_or_else(|| Error::type_error("Queued Ask disappeared."))?;
+            let queued = self.enqueue_steering(ask)?;
+            self.ask_queue.remove(index - 1);
+            return Ok(ShellAction::Continue(format!(
+                "Moved queued Ask {index} to steering.\n{queued}"
+            )));
         }
         if let Some(number) = raw_args.strip_prefix("show ").map(str::trim) {
             let index = position(number, self.ask_queue.len()).ok_or_else(|| {
@@ -677,6 +708,7 @@ impl ShellSession {
                     | "edit"
                     | "duplicate"
                     | "recall"
+                    | "steer"
             )
         ) {
             return Err(Error::type_error(
@@ -707,7 +739,7 @@ impl ShellSession {
         let arg = raw_args.trim();
         if arg.is_empty() {
             return Err(Error::type_error(
-                "Use /steer TEXT, /steer list, /steer show N, /steer edit N TEXT, /steer drop N, or /steer clear.",
+                "Use /steer TEXT, /steer list, /steer show N, /steer edit N TEXT, /steer queue N, /steer drop N, or /steer clear.",
             ));
         }
         if arg == "list" || arg == "list --json" {
@@ -758,6 +790,23 @@ impl ShellSession {
             };
             return Ok(ShellAction::Continue(format!(
                 "Cleared {cleared} pending steering note(s).\n"
+            )));
+        }
+        if let Some(("queue", number)) = arg.split_once(char::is_whitespace) {
+            let inbox = self.steering_inbox.clone();
+            let mut guard = inbox
+                .lock()
+                .map_err(|_| Error::type_error("Cannot inspect pending steering notes."))?;
+            let index = position(number.trim(), guard.len()).ok_or_else(|| {
+                Error::type_error("Use /steer queue N with a valid steering position.")
+            })?;
+            let note = guard
+                .get(index - 1)
+                .ok_or_else(|| Error::type_error("Steering note disappeared."))?;
+            let queued = self.enqueue_ask(note)?;
+            guard.remove(index - 1);
+            return Ok(ShellAction::Continue(format!(
+                "Moved steering note {index} to the Ask queue.\n{queued}"
             )));
         }
         if let Some(number) = arg.strip_prefix("show ").map(str::trim) {
@@ -820,26 +869,13 @@ impl ShellSession {
         }
         if matches!(
             arg.split_whitespace().next(),
-            Some("show" | "edit" | "drop")
+            Some("show" | "edit" | "drop" | "queue")
         ) {
             return Err(Error::type_error(
                 "Invalid steering command. Use /help steer.",
             ));
         }
-        self.validate_steering_text(arg)?;
-        let mut guard = self
-            .steering_inbox
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if guard.len() >= 16 {
-            return Err(Error::type_error("Steering full (16); use /steer clear."));
-        }
-        guard.push_back(arg.to_owned());
-        let count = guard.len();
-        let preview: String = arg.chars().take(120).collect();
-        Ok(ShellAction::Continue(format!(
-            "Queued steering note #{count} (applies on next coder turn or shell model decision; Allowed Files and TASK.md remain unchanged): {preview}\n"
-        )))
+        self.enqueue_steering(arg).map(ShellAction::Continue)
     }
 }
 
@@ -891,6 +927,94 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn idle_transfers_append_literal_text_without_running_or_changing_pending_state()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_fixture, mut session) = Fixture::new()?;
+        let boundary = "é".repeat(1024);
+        session.ask_queue = vec!["First".to_owned(), "clear".to_owned(), boundary.clone()];
+        session.dispatch_line("/steer run").await?;
+        session.dispatch_line("/steer Keep\nboth lines").await?;
+        session.pending_confirm = true;
+        session.queue_paused = true;
+        let (action, work) = submit_line(&mut session, "/queue steer 2", false).await?;
+        assert!(!work);
+        assert!(output(action)?.contains("Allowed Files and TASK.md remain unchanged"));
+        assert_eq!(session.ask_queue, ["First", boundary.as_str()]);
+        assert_eq!(
+            *session.steering_inbox.lock().map_err(|_| "lock")?,
+            ["run", "Keep\nboth lines", "clear"]
+        );
+        for line in ["/qs steer 2", "/steer queue 1", "/steer queue 1"] {
+            let (_, work) = submit_line(&mut session, line, false).await?;
+            assert!(!work);
+        }
+        assert_eq!(session.ask_queue, ["First", "run", "Keep\nboth lines"]);
+        assert_eq!(
+            *session.steering_inbox.lock().map_err(|_| "lock")?,
+            ["clear", boundary.as_str()]
+        );
+        assert!(session.queue_paused && session.pending_confirm);
+        assert!(session.queue_outcome()?.is_none());
+        assert!(session.last_ask_text.is_none());
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn rejected_transfers_leave_both_lists_intact() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let (_fixture, mut session) = Fixture::new()?;
+        session.ask_queue = vec![
+            "First".to_owned(),
+            "é".repeat(1025),
+            "New credential".to_owned(),
+        ];
+        session.dispatch_line("/steer Keep").await?;
+        session.dispatch_line("/steer New credential").await?;
+        domain::put(
+            &mut session.environment,
+            "API_KEY",
+            Value::string("New credential"),
+        )?;
+        let before = session.ask_queue.clone();
+        let notes = session.steering_inbox.lock().map_err(|_| "lock")?.clone();
+        for line in [
+            "/queue steer",
+            "/queue steer 0",
+            "/queue steer 1 extra",
+            "/queue steer 2",
+            "/queue steer 3",
+            "/queue steer 4",
+            "/steer queue",
+            "/steer queue 0",
+            "/steer queue 1 extra",
+            "/steer queue 2",
+            "/steer queue 3",
+        ] {
+            let error = session
+                .dispatch_line(line)
+                .await
+                .err()
+                .ok_or("Unexpected transfer")?;
+            assert!(!error.message.contains("New credential"), "{line}");
+        }
+        assert_eq!(session.ask_queue, before);
+        assert_eq!(*session.steering_inbox.lock().map_err(|_| "lock")?, notes);
+        session.ask_queue.resize(16, "Full".to_owned());
+        session
+            .steering_inbox
+            .lock()
+            .map_err(|_| "lock")?
+            .resize(16, "Full".to_owned());
+        let before = session.ask_queue.clone();
+        let notes = session.steering_inbox.lock().map_err(|_| "lock")?.clone();
+        assert!(session.dispatch_line("/queue steer 1").await.is_err());
+        assert!(session.dispatch_line("/steer queue 1").await.is_err());
+        assert_eq!(session.ask_queue, before);
+        assert_eq!(*session.steering_inbox.lock().map_err(|_| "lock")?, notes);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn explicit_run_preserves_queue_for_every_pending_or_terminal_blocker()
     -> Result<(), Box<dyn std::error::Error>> {
         let (_fixture, mut session) = Fixture::new()?;
@@ -939,9 +1063,25 @@ mod tests {
         assert_eq!(session.queue_readiness(), "waiting (secret)");
         assert!(output(session.dispatch_line("/status").await?)?.contains("waiting (secret)"));
         assert!(output(session.dispatch_line("/queue list").await?)?.contains("waiting (secret)"));
+        for command in [
+            "/ask --turns",
+            "/ask --reuse 1 --steer",
+            "/queue steer 1",
+            "/steer queue 1",
+            "/settings assist change verbosity",
+        ] {
+            assert!(
+                session
+                    .dispatch_line(command)
+                    .await
+                    .is_err_and(|error| error.message.contains("Secret input is pending"))
+            );
+        }
         assert_eq!(session.pending_secret.as_deref(), Some("API_KEY"));
         assert_eq!(session.ask_queue, ["First", "Second"]);
         assert!(session.queue_outcome()?.is_none());
+        assert!(output(session.dispatch_line("/cancel").await?)?.contains("Nothing stored"));
+        assert!(session.pending_secret.is_none());
         Ok(())
     }
 

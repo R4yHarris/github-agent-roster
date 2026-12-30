@@ -41,6 +41,7 @@ pub const HELP: &str = "Usage:
   roster stats [--delivery] [--json] [--ref REVISION_OR_RANGE] [--evals PATH]
   roster learn --recurring
   roster vault set NAME
+  roster vault status
   roster vault list
   roster vault get NAME
   roster vault secure
@@ -111,6 +112,7 @@ pub enum AskCommand {
 #[derive(Debug, Clone)]
 pub enum VaultCommand {
     Set(String),
+    Status,
     List,
     Get(String),
     Secure,
@@ -436,7 +438,7 @@ pub fn subcommand_help(name: &str) -> Option<&'static str> {
             "Usage:\n  roster recommend --task-class feat|fix|docs|test [--difficulty 1-5] [--json]\n\nSuggests a model route from bounded local history.\n",
         ),
         "vault" => Some(
-            "Usage:\n  roster vault set NAME\n  roster vault list\n  roster vault get NAME\n  roster vault secure\n\nManages encrypted local credentials; secure migrates the master key to the native OS credential store.\n",
+            "Usage:\n  roster vault status\n  roster vault set NAME\n  roster vault list\n  roster vault get NAME\n  roster vault secure\n\nStatus checks storage metadata without decrypting values. Secure migrates the master key to the native OS credential store.\n",
         ),
         "init" => Some(
             "Usage:\n  roster init\n\nCopies review-only example configs without overwriting human-owned agent-policy.yml.\n",
@@ -548,6 +550,9 @@ pub fn parse(args: &[String]) -> Result<Command, Error> {
         }
         [command, operation] if command == "vault" && operation == "list" => {
             Ok(Command::Vault(VaultCommand::List))
+        }
+        [command, operation] if command == "vault" && operation == "status" => {
+            Ok(Command::Vault(VaultCommand::Status))
         }
         [command, operation, name] if command == "vault" && operation == "get" => {
             Ok(Command::Vault(VaultCommand::Get(name.clone())))
@@ -793,7 +798,10 @@ pub async fn doctor(
             ));
         }
     }
-    output.push_str("Recording: session-only by default; no durable history claimed\nPublication and GitHub issue orchestration: unavailable\n");
+    output.push_str(&format!(
+        "GitHub App: {}. No authentication attempted; publication requires separate authorization.\n",
+        crate::app_identity::readiness(environment, cwd)?
+    ));
     loaded.require_current()?;
     Ok(Doctor { ok, output })
 }

@@ -10,10 +10,15 @@ use crate::{Error, arguments};
 use std::fs;
 use std::path::Path;
 
+const ASK_USAGE: &str = "Use /ask TEXT, /ask --last [--json], /ask --turns [--json], /ask --turn N [--json], or /ask --reuse [N] [--steer].";
+
 pub(super) fn ask_command_starts_work(raw_args: &str) -> bool {
     !matches!(
-        raw_args.split_whitespace().next(),
-        Some("--last" | "--reuse")
+        raw_args
+            .split_whitespace()
+            .next()
+            .and_then(|word| word.split('=').next()),
+        Some("--last" | "--turns" | "--turn" | "--reuse" | "--steer")
     )
 }
 
@@ -141,55 +146,133 @@ impl ShellSession {
         )))
     }
 
-    pub(super) async fn command_ask(&mut self, raw_args: &str) -> Result<ShellAction, Error> {
-        if raw_args.is_empty() {
-            return Err(Error::type_error(
-                "Use /ask TEXT, /ask --last [--json], or /ask --reuse.",
-            ));
-        }
-        if !ask_command_starts_work(raw_args) {
-            let mut args = raw_args.split_whitespace();
-            match (args.next(), args.next(), args.next()) {
-                (Some("--last"), json, None) if json.is_none() || json == Some("--json") => {
-                    let last = self
-                        .last_ask_text
-                        .as_deref()
-                        .filter(|text| !text.trim().is_empty())
-                        .map(|text| self.redact_text(text))
-                        .transpose()?;
-                    if json.is_some() {
-                        let text = last.map_or(Value::Null, |text| Value::string(&text));
-                        return Ok(ShellAction::Continue(format!(
-                            "{}\n",
-                            Value::object(vec![("text", text)]).json()
-                        )));
-                    }
-                    return Ok(ShellAction::Continue(match last {
-                        Some(text) => format!("Last Ask:\n{text}\n"),
-                        None => "No previous Ask in this session.\n".to_owned(),
-                    }));
-                }
-                (Some("--reuse"), None, None) => {
-                    let last = self
-                        .last_ask_text
-                        .as_deref()
-                        .filter(|text| !text.trim().is_empty())
-                        .ok_or_else(|| {
-                            Error::new("Error", "No previous Ask to reuse. Submit an Ask first.")
-                        })?
-                        .to_owned();
-                    let queued = self.enqueue_ask(&last)?;
-                    return Ok(ShellAction::Continue(format!("Reused last Ask.\n{queued}")));
-                }
-                _ => {
-                    return Err(Error::type_error(
-                        "Use /ask TEXT, /ask --last [--json], or /ask --reuse.",
-                    ));
-                }
+    fn ask_turns(&self) -> impl Iterator<Item = (usize, &str)> {
+        self.conversation_turns
+            .iter()
+            .enumerate()
+            .filter(|(_, turn)| {
+                !turn.user.trim().is_empty()
+                    && !turn.user.starts_with('!')
+                    && turn.tool_summary != "context_compacted"
+            })
+            .map(|(index, turn)| (index + 1, turn.user.as_str()))
+    }
+
+    fn ask_turn(&self, number: &str) -> Result<(usize, &str), Error> {
+        let position = number.parse::<usize>().ok();
+        self.ask_turns()
+            .find(|(index, _)| Some(*index) == position)
+            .ok_or_else(|| Error::type_error("Choose a retained Ask position from /ask --turns."))
+    }
+
+    fn list_ask_turns(&self, json: bool) -> Result<ShellAction, Error> {
+        let mut out = String::new();
+        let mut turns = Vec::new();
+        for (position, text) in self.ask_turns() {
+            if json {
+                turns.push(Value::object(vec![
+                    ("position", Value::Number(position as f64)),
+                    ("text", Value::string(&self.redact_text(text)?)),
+                ]));
+            } else {
+                out.push_str(&format!("{position}. {}\n", self.queue_preview(text, 120)?));
             }
         }
-        let out = self.run_ask_text(raw_args).await?;
+        if json {
+            out = format!(
+                "{}\n",
+                Value::object(vec![("turns", Value::Array(turns))]).json()
+            );
+        } else if out.is_empty() {
+            out.push_str("No retained Ask turns in this session.\n");
+        }
         Ok(ShellAction::Continue(out))
+    }
+
+    fn reuse_ask(&mut self, number: Option<&str>, steer: bool) -> Result<ShellAction, Error> {
+        let (source, text) = match number {
+            Some(number) => {
+                let (position, text) = self.ask_turn(number)?;
+                (format!("Ask from turn {position}"), text)
+            }
+            None => (
+                "last Ask".to_owned(),
+                self.last_ask_text
+                    .as_deref()
+                    .filter(|text| !text.trim().is_empty())
+                    .ok_or_else(|| {
+                        Error::new("Error", "No previous Ask to reuse. Submit an Ask first.")
+                    })?,
+            ),
+        };
+        if text.ends_with(" [truncated]")
+            || text.contains("[redacted]")
+            || text.contains("[REDACTED:")
+            || text.contains("[REDACTED]")
+        {
+            return Err(Error::type_error(
+                "Cannot reuse a truncated or redacted Ask. Submit the complete, safe text instead.",
+            ));
+        }
+        let queued = if steer {
+            self.enqueue_steering(text)?
+        } else {
+            let ask = text.to_owned();
+            self.enqueue_ask(&ask)?
+        };
+        Ok(ShellAction::Continue(format!("Reused {source}.\n{queued}")))
+    }
+
+    pub(super) async fn command_ask(&mut self, raw_args: &str) -> Result<ShellAction, Error> {
+        if raw_args.is_empty() {
+            return Err(Error::type_error(ASK_USAGE));
+        }
+        if ask_command_starts_work(raw_args) {
+            return self.run_ask_text(raw_args).await.map(ShellAction::Continue);
+        }
+        let args = raw_args.split_whitespace().take(4).collect::<Vec<_>>();
+        let json = args.last() == Some(&"--json");
+        match args.as_slice() {
+            ["--last"] | ["--last", "--json"] => {
+                let last = self
+                    .last_ask_text
+                    .as_deref()
+                    .filter(|text| !text.trim().is_empty())
+                    .map(|text| self.redact_text(text))
+                    .transpose()?;
+                if json {
+                    let text = last.map_or(Value::Null, |text| Value::string(&text));
+                    return Ok(ShellAction::Continue(format!(
+                        "{}\n",
+                        Value::object(vec![("text", text)]).json()
+                    )));
+                }
+                Ok(ShellAction::Continue(match last {
+                    Some(text) => format!("Last Ask:\n{text}\n"),
+                    None => "No previous Ask in this session.\n".to_owned(),
+                }))
+            }
+            ["--turns"] | ["--turns", "--json"] => self.list_ask_turns(json),
+            ["--turn", number] | ["--turn", number, "--json"] => {
+                let (position, text) = self.ask_turn(number)?;
+                let text = self.redact_text(text)?;
+                if json {
+                    let turn = Value::object(vec![
+                        ("position", Value::Number(position as f64)),
+                        ("text", Value::string(&text)),
+                    ]);
+                    return Ok(ShellAction::Continue(format!("{}\n", turn.json())));
+                }
+                Ok(ShellAction::Continue(format!(
+                    "Ask from turn {position}:\n{text}\n"
+                )))
+            }
+            ["--reuse"] => self.reuse_ask(None, false),
+            ["--reuse", "--steer"] => self.reuse_ask(None, true),
+            ["--reuse", number] => self.reuse_ask(Some(number), false),
+            ["--reuse", number, "--steer"] => self.reuse_ask(Some(number), true),
+            _ => Err(Error::type_error(ASK_USAGE)),
+        }
     }
 
     pub(super) async fn command_plan(&mut self, raw_args: &str) -> Result<ShellAction, Error> {
@@ -464,6 +547,144 @@ mod tests {
         assert!(session.dispatch_line("/ask --reuse").await.is_err());
         assert_eq!(session.ask_queue.len(), 16);
         assert_eq!(session.last_ask_text.as_deref(), Some(max.as_str()));
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn resumed_ask_turns_keep_session_positions_and_reuse_only_literal_user_text()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (root, mut first) = fixture()?;
+        first.remember_turn("Oldest", "ask", "Old reply", None)?;
+        first.compact_conversation_history(true);
+        first.remember_turn("!echo test", "shell_escape (exit 0)", "test", None)?;
+        let earlier = "clear\nKeep the user’s wording.";
+        first.remember_turn(earlier, "ask", "Not part of the Ask", None)?;
+        first.remember_turn("Review private-example", "ask", "Hidden", None)?;
+        first.remember_turn("Latest", "ask", "Done", None)?;
+        first.note_session_ask("Latest");
+        first.session_persistence = true;
+        assert!(first.persist_session()?);
+
+        let mut session = ShellSession::new(&root, &root, &first.environment, false)?;
+        session
+            .dispatch_line(&format!("/session resume {}", first.session_id))
+            .await?;
+        let before = session.conversation_turns.clone();
+        let ShellAction::Continue(shown) = session.dispatch_line("/ask --turns").await? else {
+            return Err("Expected Ask previews".into());
+        };
+        assert!(shown.starts_with("3. clear Keep the user’s wording.\n"));
+        assert!(!shown.contains("private-example"));
+        assert!(!shown.contains("Not part of the Ask"));
+        assert!(!shown.contains("echo test"));
+        let ShellAction::Continue(json) = session.dispatch_line("/ask --turns --json").await?
+        else {
+            return Err("Expected retained Asks".into());
+        };
+        let list = crate::json::parse(&Text::from(json.trim()))?;
+        let turns = list
+            .get("turns")
+            .and_then(crate::domain::items)
+            .ok_or("No turns")?;
+        assert_eq!(turns.len(), 3);
+        assert!(!json.contains("private-example"));
+        assert!(json.contains("[redacted]"));
+        let ShellAction::Continue(json) = session.dispatch_line("/ask --turn 3 --json").await?
+        else {
+            return Err("Expected selected Ask".into());
+        };
+        let selected = crate::json::parse(&Text::from(json.trim()))?;
+        assert_eq!(turns.first(), Some(&selected));
+        assert_eq!(selected.get("position"), Some(&Value::Number(3.0)));
+        assert_eq!(selected.get("text"), Some(&Value::string(earlier)));
+        assert_eq!(
+            session.dispatch_line("/ask --turn 3").await?,
+            ShellAction::Continue(format!("Ask from turn 3:\n{earlier}\n"))
+        );
+        for line in [
+            "/ask --turn 1",
+            "/ask --reuse 2",
+            "/ask --reuse 4",
+            "/ask --reuse 4 --steer",
+        ] {
+            assert!(session.dispatch_line(line).await.is_err(), "{line}");
+        }
+        assert!(session.ask_queue.is_empty());
+        session.pending_clarification = Some("Keep waiting".to_owned());
+        session.queue_paused = true;
+        for line in [
+            "/ask --reuse 3",
+            "/ask --reuse 3 --steer",
+            "/ask --reuse --steer",
+        ] {
+            let (_, started) = crate::shell::repl::submit_line(&mut session, line, false).await?;
+            assert!(!started);
+        }
+        assert_eq!(session.ask_queue, [earlier]);
+        assert_eq!(
+            *session.steering_inbox.lock().map_err(|_| "lock")?,
+            [earlier, "Latest"]
+        );
+        assert_eq!(session.last_ask_text.as_deref(), Some("Latest"));
+        assert_eq!(session.conversation_turns, before);
+        assert_eq!(
+            session.pending_clarification.as_deref(),
+            Some("Keep waiting")
+        );
+        assert!(session.queue_paused);
+        assert!(session.queue_outcome()?.is_none());
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn ask_turns_refuse_partial_or_newly_sensitive_text_and_invalid_selections()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (root, mut session) = fixture()?;
+        session.remember_turn(&"x".repeat(4001), "ask", "", None)?;
+        session.remember_turn(&"é".repeat(2049), "ask", "", None)?;
+        session.remember_turn(&"é".repeat(1025), "ask", "", None)?;
+        session.remember_turn("New credential", "ask", "", None)?;
+        crate::domain::put(
+            &mut session.environment,
+            "API_KEY",
+            Value::string("New credential"),
+        )?;
+        let ShellAction::Continue(shown) = session.dispatch_line("/ask --turn 4").await? else {
+            return Err("Expected selected Ask".into());
+        };
+        assert!(shown.contains("[redacted]") && !shown.contains("New credential"));
+        for line in [
+            "/ask --turn",
+            "/ask --turn 0",
+            "/ask --turn 5",
+            "/ask --turn=3",
+            "/ask --turns extra",
+            "/ask --steer",
+            "/ask --reuse -1",
+            "/ask --reuse 1",
+            "/ask --reuse 2",
+            "/ask --reuse 3 --steer",
+            "/ask --reuse 4",
+            "/ask --reuse 4 --steer",
+            "/ask --reuse 3 --steer extra",
+            "/ask --turn 3 copy the repository from source to destination local only",
+        ] {
+            assert!(!session.parse_line(line)?.starts_work(&session), "{line}");
+            assert!(session.dispatch_line(line).await.is_err(), "{line}");
+        }
+        assert!(session.pending_permission.is_none());
+        assert!(session.ask_queue.is_empty());
+        assert!(
+            session
+                .steering_inbox
+                .lock()
+                .map_err(|_| "lock")?
+                .is_empty()
+        );
+        session.dispatch_line("/ask --reuse 3").await?;
+        assert_eq!(session.ask_queue, ["é".repeat(1025)]);
         fs::remove_dir_all(root)?;
         Ok(())
     }

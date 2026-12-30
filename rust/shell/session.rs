@@ -1,7 +1,9 @@
 use crate::json::Value;
 use crate::shell::ask::{AskMode, WorkspacePlan};
 use crate::shell::banner::current_branch;
+use crate::shell::commands::NotifyMode;
 use crate::shell::configuration::endpoint_host;
+use crate::shell::diagnosis::FailureRecord;
 use crate::shell::permissions::PendingPermission;
 use crate::shell::permissions::rules::RuleStore;
 use crate::shell::permissions::store::PermissionStore;
@@ -143,6 +145,17 @@ impl Verbosity {
     }
 }
 
+pub(super) struct AgentSnapshot<'a> {
+    pub(super) display: &'a Value,
+    pub(super) last_seat: Option<&'a Value>,
+    pub(super) last_worktree: Option<&'a Path>,
+    pub(super) queue_count: usize,
+    pub(super) queue_paused: bool,
+    pub(super) queue_readiness: &'a str,
+    pub(super) steering: usize,
+    pub(super) config: &'a redaction::Config,
+}
+
 pub struct ShellSession {
     pub cwd: PathBuf,
     pub installation: PathBuf,
@@ -150,6 +163,8 @@ pub struct ShellSession {
     pub config: Value,
     pub display: Value,
     pub statusbar: bool,
+    pub(super) notify: NotifyMode,
+    pub(super) last_line_work: bool,
     pub debug: crate::diagnostics::DebugLog,
     pub history: ShellHistory,
     pub ask_queue: Vec<String>,
@@ -199,6 +214,9 @@ pub struct ShellSession {
     pub(super) live_reader: Option<LiveRunInputGuard>,
     pub(super) blocked_tool: Option<Error>,
     pub queue_paused: bool,
+    pub(super) last_failure: Option<FailureRecord>,
+    pub(super) submitted_line: String,
+    pub(super) failure_hint_pending: bool,
 }
 
 impl ShellSession {
@@ -292,6 +310,8 @@ impl ShellSession {
             config: cfg.clone(),
             display,
             statusbar: true,
+            notify: NotifyMode::from_environment(environment),
+            last_line_work: false,
             debug,
             history,
             ask_queue: Vec::new(),
@@ -341,6 +361,9 @@ impl ShellSession {
             live_reader: None,
             blocked_tool: None,
             queue_paused: false,
+            last_failure: None,
+            submitted_line: String::new(),
+            failure_hint_pending: false,
         })
     }
 
@@ -608,6 +631,7 @@ impl ShellSession {
             self.cwd = record.cwd.clone();
         }
         self.session_id = record.id.clone();
+        self.passkey_verified = false;
         self.session_created_at = record.created_at;
         self.workspace_context = record.workspace.clone();
         self.last_ask_text = record.last_ask.clone();
@@ -696,6 +720,8 @@ impl ShellSession {
 
     pub(super) fn begin_phase(&mut self, phase: &str) -> Result<(), Error> {
         let now_ms = crate::clock::now_milliseconds()?;
+        domain::put(&mut self.display, "agentPhase", Value::Null)?;
+        domain::put(&mut self.display, "agentStep", Value::Null)?;
         domain::put(&mut self.display, "review", Value::Null)?;
         domain::put(&mut self.display, "state", Value::string(phase))?;
         domain::put(&mut self.display, "startedAt", Value::Number(now_ms as f64))?;
@@ -712,7 +738,12 @@ impl ShellSession {
     pub(super) fn save_session_secret(&mut self, name: &str, value: &str) -> Result<(), Error> {
         let vault = crate::vault::FileVault::from_environment(&self.environment)?;
         vault.set(name, value)?;
-        domain::put(&mut self.environment, name, Value::string(value))?;
+        if matches!(
+            name,
+            "APERTURE_API_KEY" | "ROSTER_API_KEY" | "OPENAI_API_KEY"
+        ) {
+            domain::put(&mut self.environment, name, Value::string(value))?;
+        }
         self.history.protect_credential(value)
     }
 
@@ -761,6 +792,7 @@ impl ShellSession {
     pub(super) fn redaction_config(&self) -> Result<redaction::Config, Error> {
         let mut cfg = redaction::Config {
             environment: self.environment.clone(),
+            credential_values: self.history.protected_credentials().to_vec(),
             ..redaction::Config::default()
         };
         if let Some(key) = self.api_key_env() {
@@ -794,36 +826,62 @@ impl ShellSession {
             .join(".roster")
     }
 
-    pub(super) fn llm_credentials(&self) -> crate::llm::openai::Credentials {
-        let mut vault_obj = Vec::new();
-        if let Ok(vault) = crate::vault::FileVault::from_environment(&self.environment) {
-            for key_name in ["APERTURE_API_KEY", "ROSTER_API_KEY", "OPENAI_API_KEY"] {
-                if let Ok(Some(val)) = vault.get(key_name) {
-                    if !val.is_empty() {
-                        vault_obj.push((Text::from(key_name), Value::string(val.as_str())));
-                    }
-                }
+    pub(super) fn llm_credentials(
+        &self,
+        llm: Option<&Value>,
+        chat: Option<&crate::llm::builtin::BuiltinChat<'_>>,
+    ) -> Result<crate::llm::openai::Credentials, Error> {
+        let binding = llm
+            .and_then(|value| value.get("api_key_env"))
+            .and_then(Value::as_string);
+        let names = match chat {
+            None if !llm.is_some_and(|value| value.get("base_url").is_some_and(domain::truthy)) => {
+                Vec::new()
             }
-            if let Some(custom_key) = self.api_key_env() {
-                if !vault_obj
-                    .iter()
-                    .any(|(k, _)| k.0 == Text::from(custom_key.as_str()).0)
+            Some(chat)
+                if !llm.is_some_and(|value| {
+                    value.get("fleet_profile").is_some_and(domain::truthy)
+                }) =>
+            {
+                chat.key_names()
+            }
+            _ => vec![
+                binding
+                    .cloned()
+                    .unwrap_or_else(|| Text::from("ROSTER_API_KEY")),
+            ],
+        };
+        let mut selected = Value::object(Vec::new());
+        let mut stored = Value::object(Vec::new());
+        for key in names {
+            let name = key.to_utf8()?;
+            let mut from_vault = false;
+            let value = crate::secrets::resolve_secret(&key, &self.environment, &mut |name| {
+                if binding != Some(&key)
+                    && !matches!(
+                        name,
+                        "APERTURE_API_KEY" | "ROSTER_API_KEY" | "OPENAI_API_KEY"
+                    )
                 {
-                    if let Ok(Some(val)) = vault.get(&custom_key) {
-                        if !val.is_empty() {
-                            vault_obj.push((
-                                Text::from(custom_key.as_str()),
-                                Value::string(val.as_str()),
-                            ));
-                        }
-                    }
+                    return Ok(None);
                 }
+                from_vault = true;
+                crate::secrets::model_vault_entry(&self.environment, name)
+            })?;
+            if let Some(value) = value {
+                let target = if from_vault {
+                    &mut stored
+                } else {
+                    &mut selected
+                };
+                domain::put(target, &name, Value::String(value))?;
+                break;
             }
         }
-        crate::llm::openai::Credentials {
-            environment: Some(self.environment.clone()),
-            vault_entries: Some(Value::Object(vault_obj)),
-        }
+        Ok(crate::llm::openai::Credentials {
+            environment: Some(selected),
+            vault_entries: Some(stored),
+        })
     }
 
     pub(super) fn has_configured_endpoint(&self) -> bool {

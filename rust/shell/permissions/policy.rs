@@ -144,6 +144,9 @@ impl Action {
         }
         match self.kind {
             Kind::Read => Risk::Low,
+            Kind::Tool if self.target.starts_with("identity:") || self.target == "vault:secure" => {
+                Risk::High
+            }
             Kind::Write | Kind::Network | Kind::Tool => Risk::Medium,
             Kind::Git => {
                 if safe_read_only_git(&self.target) {

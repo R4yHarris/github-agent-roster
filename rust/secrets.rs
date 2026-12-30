@@ -2,6 +2,14 @@ use crate::json::Value;
 use crate::text::Text;
 use crate::{Error, config, vault};
 
+pub(crate) fn model_vault_entry(environment: &Value, name: &str) -> Result<Option<Value>, Error> {
+    if config::machine_config_root(Some(environment))?.is_none() {
+        return Ok(None);
+    }
+    let vault = vault::FileVault::from_environment(environment)?;
+    Ok(vault.get(name)?.map(|value| Value::string(&value)))
+}
+
 pub fn resolve_secret(
     name: &Text,
     environment: &Value,

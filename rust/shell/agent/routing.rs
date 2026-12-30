@@ -5,6 +5,18 @@ use crate::shell::{ShellSession, clean_display, ensure_repo_git_exclude};
 use std::path::Path;
 
 impl ShellSession {
+    fn automatic_profile(&mut self, profile: &Value) -> Option<Value> {
+        match crate::fleet::check_profile_binding(&self.config, profile, &self.environment)
+            .and_then(|()| crate::fleet::with_profile(&self.config, profile))
+        {
+            Ok(config) => Some(config),
+            Err(error) => {
+                self.agent_progress(&format!("Skipped automatic profile: {}", error.message));
+                None
+            }
+        }
+    }
+
     pub fn format_route_status(&self) -> Result<String, Error> {
         let model = self
             .config
@@ -102,9 +114,7 @@ impl ShellSession {
                         })
                     });
                 if let Some(fast_prof) = fast_prof {
-                    if let Ok(routed_cfg) =
-                        crate::fleet::with_profile(&self.config, fast_prof.as_value())
-                    {
+                    if let Some(routed_cfg) = self.automatic_profile(fast_prof.as_value()) {
                         if let Some(routed_llm) = routed_cfg.get("llm").cloned() {
                             let pid = clean_display(fast_prof.as_value().get("id"), "auto");
                             let pmodel =
@@ -143,9 +153,7 @@ impl ShellSession {
                         if complexity == NlpComplexity::Deep
                             || !pmodel.to_lowercase().contains("deepseek-v4")
                         {
-                            if let Ok(routed_cfg) =
-                                crate::fleet::with_profile(&self.config, prof.as_value())
-                            {
+                            if let Some(routed_cfg) = self.automatic_profile(prof.as_value()) {
                                 if let Some(routed_llm) = routed_cfg.get("llm").cloned() {
                                     self.last_route_summary = Some(format!(
                                         "tier={tier_name} (difficulty {difficulty}, task_class={task_class}) -> profile={best_id} model={pmodel}"
@@ -167,7 +175,7 @@ impl ShellSession {
     }
 
     pub(in crate::shell) fn ensure_reachable_fleet_endpoint(&mut self, root: &Path) {
-        if !self.live_output {
+        if !self.live_output || self.auto_route_mode == "off" {
             return;
         }
         let _ = ensure_repo_git_exclude(root);
@@ -220,7 +228,7 @@ impl ShellSession {
                     && hw.starts_with("dgx-spark")
                     && is_url_reachable(&b)
                 {
-                    if let Ok(routed) = crate::fleet::with_profile(&self.config, pv) {
+                    if let Some(routed) = self.automatic_profile(pv) {
                         self.config = routed;
                         self.fleet_profile_id = Some(pid);
                         self.sync_model_display();
@@ -237,7 +245,7 @@ impl ShellSession {
             let b = clean_display(pv.get("base_url"), "");
             let pid = clean_display(pv.get("id"), "");
             if !b.is_empty() && !pid.is_empty() && is_url_reachable(&b) {
-                if let Ok(routed) = crate::fleet::with_profile(&self.config, pv) {
+                if let Some(routed) = self.automatic_profile(pv) {
                     self.config = routed;
                     self.fleet_profile_id = Some(pid);
                     self.sync_model_display();

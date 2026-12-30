@@ -1,7 +1,7 @@
 use crate::json::Value;
 use crate::shell::render::ansi_paint;
 use crate::shell::session::Verbosity;
-use crate::shell::terminal::terminal_columns;
+use crate::shell::terminal::{LiveDisplay, terminal_columns};
 use crate::shell::{
     EventSink, clean_display, format_step, render_tray_block, strip_vt_only, wrap_narration,
 };
@@ -10,7 +10,7 @@ use std::io::Write;
 
 pub(super) struct ShellLiveObserver<'a> {
     display: &'a mut Value,
-    pub(super) busy_display: Option<std::sync::Arc<std::sync::Mutex<Value>>>,
+    pub(super) busy_display: Option<std::sync::Arc<LiveDisplay>>,
     last_measured_seat: &'a mut Option<Value>,
     last_finish_reason: &'a mut Option<String>,
     ask_queue: &'a [String],
@@ -75,7 +75,7 @@ impl<'a> ShellLiveObserver<'a> {
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0.0, |d| d.as_secs_f64() * 1000.0);
-        let mut stdout = std::io::stdout();
+        let mut stdout = std::io::stdout().lock();
         let was_visible = *self.tray_visible;
         if was_visible {
             let _ = stdout.write_all(b"\r\x1b[2K");
@@ -84,7 +84,11 @@ impl<'a> ShellLiveObserver<'a> {
             }
             *self.tray_visible = false;
         }
-        if replace && was_visible && self.last_rows > 0 {
+        let interrupted = self
+            .busy_display
+            .as_ref()
+            .is_some_and(|display| display.take_interruption());
+        if replace && was_visible && !interrupted && self.last_rows > 0 {
             let _ = stdout.write_all(format!("\x1b[{}A\r\x1b[J", self.last_rows).as_bytes());
         }
         let _ = stdout.write_all(text.as_bytes());
@@ -103,19 +107,7 @@ impl<'a> ShellLiveObserver<'a> {
             .sum::<usize>()
             .max(1);
         self.last_key = key.map(str::to_owned);
-        let (tray_block, prompt, new_bar_lines) = render_tray_block(
-            self.display,
-            self.ask_queue,
-            self.statusbar,
-            self.debug,
-            cols,
-            self.color,
-            now_ms,
-        );
-        let _ = stdout.write_all(format!("{tray_block}{prompt}").as_bytes());
-        let _ = stdout.flush();
-        *self.bar_lines = new_bar_lines;
-        *self.tray_visible = true;
+        self.paint_tray(&mut stdout, cols, now_ms);
     }
 
     fn repaint_rail(&mut self) {
@@ -126,14 +118,18 @@ impl<'a> ShellLiveObserver<'a> {
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0.0, |d| d.as_secs_f64() * 1000.0);
-        let mut stdout = std::io::stdout();
+        let mut stdout = std::io::stdout().lock();
         if *self.tray_visible {
             let _ = stdout.write_all(b"\r\x1b[2K");
             if *self.bar_lines > 0 {
                 let _ = stdout.write_all(format!("\x1b[{}A\r\x1b[J", *self.bar_lines).as_bytes());
             }
         }
-        let (tray_block, prompt, new_bar_lines) = render_tray_block(
+        self.paint_tray(&mut stdout, cols, now_ms);
+    }
+
+    fn paint_tray(&mut self, stdout: &mut impl Write, cols: usize, now_ms: f64) {
+        let (mut tray_block, prompt, new_bar_lines) = render_tray_block(
             self.display,
             self.ask_queue,
             self.statusbar,
@@ -142,7 +138,13 @@ impl<'a> ShellLiveObserver<'a> {
             self.color,
             now_ms,
         );
-        let _ = stdout.write_all(format!("{tray_block}{prompt}").as_bytes());
+        if let Some(display) = &self.busy_display {
+            tray_block.push_str(&ansi_paint("steer> ", "label", self.color));
+            display.remember_frame(&tray_block, new_bar_lines);
+        } else {
+            tray_block.push_str(&prompt);
+        }
+        let _ = stdout.write_all(tray_block.as_bytes());
         let _ = stdout.flush();
         *self.bar_lines = new_bar_lines;
         *self.tray_visible = true;
@@ -159,31 +161,36 @@ impl crate::llm::control::Observer for ShellLiveObserver<'_> {
             .and_then(Value::as_string)
             .and_then(|t| t.to_utf8().ok())
             .unwrap_or_default();
+        let seat = clean_display(event.get("seat"), "");
+        if !seat.is_empty()
+            && (kind == "seat-start" || !domain::is_text(self.display.get("seat"), &seat))
+        {
+            let state = match seat.as_str() {
+                "planner" => "planning",
+                "coder" => "drafting",
+                "reviewer" => "reviewing",
+                _ => "running",
+            };
+            domain::put(self.display, "seat", Value::string(&seat))?;
+            domain::put(self.display, "state", Value::string(state))?;
+            domain::put(self.display, "agentPhase", Value::Null)?;
+            domain::put(self.display, "agentStep", Value::Null)?;
+            domain::put(self.display, "startedAt", Value::Number(now_ms))?;
+            domain::put(self.display, "contextUsed", Value::Null)?;
+            domain::put(self.display, "outputTokens", Value::Null)?;
+            domain::put(self.display, "toolCount", Value::Number(0.0))?;
+        }
+        if let Some(worktree) = event.get("worktree").and_then(Value::as_string) {
+            domain::put(self.display, "worktree", Value::String(worktree.clone()))?;
+        }
         match kind.as_str() {
-            "seat-start" => {
-                let seat = clean_display(event.get("seat"), "");
-                domain::put(self.display, "seat", Value::string(&seat))?;
-                let state = match seat.as_str() {
-                    "planner" => "planning",
-                    "coder" => "drafting",
-                    "reviewer" => "reviewing",
-                    _ => "planning",
-                };
-                let _ = domain::put(self.display, "state", Value::string(state));
-                let _ = domain::put(self.display, "startedAt", Value::Number(now_ms));
-                let _ = domain::put(self.display, "contextUsed", Value::Null);
-                let _ = domain::put(self.display, "outputTokens", Value::Null);
-                let _ = domain::put(self.display, "toolCount", Value::Number(0.0));
-            }
             "seat" => {
-                let seat = clean_display(event.get("seat"), "");
                 let status = clean_display(event.get("status"), "");
                 if (seat == "coder" && status == "finalizing") || seat == "reviewer" {
                     let _ = domain::put(self.display, "state", Value::string("reviewing"));
                 }
             }
             "tool" | "seat-tool" => {
-                let seat = clean_display(event.get("seat"), "");
                 if seat == "coder" {
                     let _ = domain::put(self.display, "state", Value::string("drafting"));
                 } else if seat == "reviewer" {
@@ -216,6 +223,7 @@ impl crate::llm::control::Observer for ShellLiveObserver<'_> {
             }
             "seat-measurement" => {
                 *self.last_measured_seat = Some(event.clone());
+                domain::put(self.display, "lastMeasuredSeat", Value::string(&seat))?;
                 if let Some(inp) = domain::safe_integer(event.get("input")) {
                     let _ = domain::put(self.display, "contextUsed", Value::Number(inp as f64));
                 }
@@ -258,7 +266,7 @@ impl crate::llm::control::Observer for ShellLiveObserver<'_> {
                     let _ = domain::put(self.display, "review", Value::string(&verdict));
                 }
             }
-            "seat-error" => {
+            "seat-error" | "seat-stopped" => {
                 let _ = domain::put(self.display, "state", Value::string("failed"));
             }
             _ => {}

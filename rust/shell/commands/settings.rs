@@ -1,20 +1,76 @@
+use super::NotifyMode;
+use super::model::{hardware_label, public_label};
 use crate::json::Value;
-use crate::shell::board::resolve_gh_token_for_owner;
-use crate::shell::configuration::{SettingKey, settings_explain_args};
+use crate::shell::configuration::{
+    ProposalSource, SettingKey, change_config_value, endpoint_host, save_reviewed_config_value,
+    settings_explain_args,
+};
 use crate::shell::environment::ensure_delivery_tool_env;
+use crate::shell::permissions::policy::{Action, Effect, Kind};
+use crate::shell::session::Verbosity;
 use crate::shell::{
-    ConfigSettingValue, ShellAction, ShellSession, clean_display, config_setting,
-    private_config_path, public_config, set_config_value,
+    ConfigSetting, ConfigSettingValue, ShellAction, ShellSession, clean_display, config_setting,
+    public_config,
 };
 use crate::text::Text;
 use crate::update::run_self_update;
 use crate::{Error, arguments, domain};
-use std::path::Path;
+use std::path::PathBuf;
+
+struct ConfigChange {
+    setting: ConfigSetting,
+    target: Option<(PathBuf, Option<Text>)>,
+}
+
+enum SettingChange {
+    Config(ConfigChange),
+    Profile(crate::fleet::Profile),
+    Hardware {
+        root: PathBuf,
+        previous: Text,
+        updated: Text,
+        message: String,
+    },
+    Model(String),
+    Verbosity(Verbosity),
+}
+
+const PROPOSAL_USAGE: &str = "Use /settings propose KEY VALUE for profile, hardware ID:SKU, model, effort, context.budget, execution limits, statusbar, debug, verbosity or openshell.enabled. One change per approval; no secrets, URLs or commands.";
+
+const SETTINGS_GUIDE: &str = "\
+Settings setup (offline; nothing changed)
+  Inspect       /settings explain KEY  |  /settings path  |  /config
+  Model source  /fleet list  |  /fleet use ID  |  /model ID --save
+  Hardware      /fleet hardware ID SKU  |  /help fleet  |  roster onboard --discover
+  Reasoning     /effort l|m|h|x|none  |  /settings set context.budget N
+  Limits        /settings propose KEY N: llm.max_requests, llm.request_timeout_ms,
+                planner.turn_budget, seat.turn_budget, seat.max_attempts, seat.task_timeout_ms
+  Display       /statusbar on|off  |  /verbosity quiet|normal|verbose  |  /debug status
+  Alerts        /notify status|attention|all|off|test  (one bell; text stays on the rail)
+  Work          /queue list  |  /steer list  |  /agents tree  |  /sessions
+  Access        /permissions status  |  /directory list  |  /doctor openshell
+  Credentials   /passkey status  |  /vault status  |  /identity status
+  Installation  /doctor  |  /update --check
+Use /settings assist REQUEST for one model proposal or /settings propose KEY VALUE directly.
+Only the nonsecret request goes to the configured model. Never enter passwords, tokens or key paths here.
+";
 
 impl ShellSession {
     pub(super) async fn command_settings(&mut self, raw_args: &str) -> Result<ShellAction, Error> {
+        if raw_args == "assist" {
+            return Ok(ShellAction::Continue(SETTINGS_GUIDE.to_owned()));
+        }
+        if let Some(request) = raw_args.strip_prefix("assist ") {
+            return self.assist_setting(request.trim()).await;
+        }
         if raw_args == "path" || raw_args.starts_with("set ") {
             return self.command_config(raw_args).await;
+        }
+        if raw_args.split_ascii_whitespace().next() == Some("propose") {
+            return self
+                .propose_setting(raw_args, ProposalSource::Operator)
+                .await
+                .map(ShellAction::Continue);
         }
         if raw_args.split_ascii_whitespace().next() == Some("explain") {
             let (key, json) = settings_explain_args(raw_args)
@@ -28,7 +84,7 @@ impl ShellSession {
         }
         if !matches!(raw_args, "" | "status" | "--json" | "status --json") {
             return Err(Error::type_error(
-                "Use /settings [status|path|explain KEY|set KEY VALUE] [--json].",
+                "Use /settings [status|path|explain KEY|set KEY VALUE|propose KEY VALUE|assist REQUEST] [--json].",
             ));
         }
         let effective = self.effective_settings()?;
@@ -41,6 +97,7 @@ impl ShellSession {
         let model = clean_display(effective.get("model"), "-");
         let profile = clean_display(effective.get("profile"), "(custom)");
         let host = clean_display(effective.get("host"), "-");
+        let hardware = clean_display(effective.get("hardware"), "-");
         let effort = clean_display(effective.get("effort"), "-");
         let context = effective
             .get("contextBudget")
@@ -49,6 +106,7 @@ impl ShellSession {
         let statusbar = effective.get("statusbar") == Some(&Value::Boolean(true));
         let debug = effective.get("debug") == Some(&Value::Boolean(true));
         let verbosity = clean_display(effective.get("verbosity"), "-");
+        let notify = clean_display(effective.get("notify"), "-");
         let permission_mode = clean_display(effective.get("permissionMode"), "-");
         let openshell = effective.get("openshell") == Some(&Value::Boolean(true));
         let queue = effective.get("queue");
@@ -62,13 +120,74 @@ impl ShellSession {
             .and_then(|value| domain::safe_integer(Some(value)))
             .unwrap_or(0);
         let out = format!(
-            "Settings (effective session values)\nModel: {model} | Profile: {profile} | Host: {host}\nEffort: {effort} | Context budget: {context} characters\nStatus bar: {} | Debug: {} | Verbosity: {verbosity}\nPermission mode: {permission_mode} | OpenShell: {} (readiness is separate)\nQueue: {count}/16 ({}) | Steering: {steering} pending\nUse /settings explain KEY [--json] or /settings set KEY VALUE for safe fields; /model --save, /fleet, /permissions, /identity and /vault are dedicated controls.\n",
+            "Settings (effective session values)\nModel: {model} | Profile: {profile} | Host: {host} | Hardware: {hardware} (declared)\nEffort: {effort} | Context budget: {context} characters\nStatus bar: {} | Debug: {} | Verbosity: {verbosity} | Notify: {notify}\nPermission mode: {permission_mode} | OpenShell: {} (readiness is separate)\nQueue: {count}/16 ({}) | Steering: {steering} pending\nUse /settings explain KEY [--json] or /settings set KEY VALUE for safe fields; /model --save, /fleet, /permissions, /identity and /vault are dedicated controls.\nUse /settings propose KEY VALUE for one-time approval, e.g. /settings propose profile ID from /fleet list.\n",
             if statusbar { "on" } else { "off" },
             if debug { "on" } else { "off" },
             if openshell { "enabled" } else { "disabled" },
             if paused { "paused" } else { "ready" },
         );
         Ok(ShellAction::Continue(self.redact_text(&out)?))
+    }
+
+    async fn assist_setting(&mut self, request: &str) -> Result<ShellAction, Error> {
+        use crate::shell::chat::{TextTask, text_request};
+        if request.is_empty()
+            || request.len() > 1024
+            || request.chars().any(char::is_control)
+            || self.redact_text(request)? != request
+            || !crate::shell::safe_history_line(request, Some(&self.environment), false)
+            || request.contains("://")
+        {
+            return Err(Error::type_error(
+                "Use a nonsecret, single-line settings request of at most 1024 bytes. Use /settings assist for dedicated setup commands.",
+            ));
+        }
+        if !self.has_configured_endpoint() {
+            return Err(Error::type_error(
+                "No model configured. Use /settings assist for offline guidance or roster onboard to set up a source.",
+            ));
+        }
+        let input = text_request(
+            "Translate the user's settings request into exactly one line: propose KEY VALUE. Keys: profile (existing ID supplied by the user), hardware (ID:SKU supplied by the user), model (public ID supplied by the user), effort (l/m/h/x/none), context.budget (positive integer characters), llm.max_requests, llm.request_timeout_ms, planner.turn_budget, seat.turn_budget, seat.max_attempts, seat.task_timeout_ms (positive integers), statusbar or debug (on/off), verbosity (quiet/normal/verbose), openshell.enabled (true/false). If unclear, unsupported, or asking about security, setup, hardware inventory or credentials, return only: help TOPIC. Topics: settings, fleet, model, auth, identity, vault, passkey, permissions, directory, doctor, update, queue, agents, steer, session. No prose, shell commands, secrets or extra fields.",
+            request,
+        );
+        self.agent_phase(
+            1,
+            "Preparing one settings proposal; no project files or history sent",
+        )?;
+        let response = self.complete_text(TextTask::Settings, &input).await?
+            .ok_or_else(|| Error::type_error("No complete settings response. Nothing changed; use /settings assist for offline guidance."))?;
+        if let Some(topic) = response.strip_prefix("help ") {
+            if matches!(
+                topic,
+                "settings"
+                    | "fleet"
+                    | "model"
+                    | "auth"
+                    | "identity"
+                    | "vault"
+                    | "passkey"
+                    | "permissions"
+                    | "directory"
+                    | "doctor"
+                    | "update"
+                    | "queue"
+                    | "agents"
+                    | "steer"
+                    | "session"
+            ) && let Some(help) = crate::shell::format_help(topic)
+            {
+                return Ok(ShellAction::Continue(format!(
+                    "Setup guidance only; nothing changed.\n{help}"
+                )));
+            }
+            return Err(Error::type_error(
+                "Unrecognized settings topic. Nothing changed.",
+            ));
+        }
+        self.propose_setting(&response, ProposalSource::Model)
+            .await
+            .map(ShellAction::Continue)
     }
 
     fn effective_settings(&self) -> Result<Value, Error> {
@@ -105,12 +224,17 @@ impl ShellSession {
             ("model", Value::string(&model)),
             ("profile", Value::string(&profile)),
             ("host", Value::string(&self.host_str())),
+            (
+                "hardware",
+                llm.map_or(Value::Null, |llm| Value::string(&hardware_label(llm))),
+            ),
             ("effort", Value::string(&effort)),
             (
                 "contextBudget",
                 context.map_or(Value::Null, |value| Value::Number(value as f64)),
             ),
             ("statusbar", Value::Boolean(self.statusbar)),
+            ("notify", Value::string(self.notify.label())),
             ("debug", Value::Boolean(self.debug.enabled())),
             ("verbosity", Value::string(self.verbosity.label())),
             ("permissionMode", Value::string(&self.permission_mode)),
@@ -133,6 +257,7 @@ impl ShellSession {
         json: bool,
     ) -> Result<ShellAction, Error> {
         let value = match setting {
+            SettingKey::Limit(field) => self.limit_value(field),
             SettingKey::QueueCount => self
                 .effective_settings()?
                 .get("queue")
@@ -239,11 +364,286 @@ impl ShellSession {
         Ok(Value::string(&self.redact_text(&safe)?))
     }
 
+    fn limit_value(&self, field: &str) -> Value {
+        field
+            .split_once('.')
+            .and_then(|(group, key)| self.config.get(group)?.get(key))
+            .cloned()
+            .unwrap_or(Value::Null)
+    }
+
+    pub(super) fn fleet_settings_root(&self) -> Result<PathBuf, Error> {
+        crate::config::resolve_fleet_root_with_env(
+            Some(&self.installation),
+            &self.current_root(),
+            Some(&self.environment),
+        )
+    }
+
+    pub(super) async fn propose_setting(
+        &mut self,
+        args: &str,
+        source: ProposalSource,
+    ) -> Result<String, Error> {
+        self.review_setting(args, source, Self::approve_once).await
+    }
+
+    async fn review_setting(
+        &mut self,
+        args: &str,
+        source: ProposalSource,
+        approve: impl FnOnce(&mut Self, Action, &str) -> Result<(), Error>,
+    ) -> Result<String, Error> {
+        let token = self.cancellation.token();
+        token.check()?;
+        if args.len() > 384 || !args.is_ascii() || args.bytes().any(|b| b.is_ascii_control()) {
+            return Err(Error::type_error(PROPOSAL_USAGE));
+        }
+        let mut words = args.split_ascii_whitespace();
+        let (Some("propose"), Some(key), Some(value), None) =
+            (words.next(), words.next(), words.next(), words.next())
+        else {
+            return Err(Error::type_error(PROPOSAL_USAGE));
+        };
+        if !public_label(value) || self.redact_text(value)? != value {
+            return Err(Error::type_error(PROPOSAL_USAGE));
+        }
+        let key = SettingKey::parse(key).ok_or_else(|| Error::type_error(PROPOSAL_USAGE))?;
+        let mut current = clean_display(self.effective_settings()?.get(key.canonical()), "-");
+        let (change, field, scope) = match key {
+            SettingKey::Limit(field) => {
+                let mut config = crate::config::defaults()?.as_value().clone();
+                change_config_value(&mut config, field, value)?;
+                crate::config::parse(&crate::config::format(&config)?)?;
+                current = clean_display(Some(&self.limit_value(field)), "default");
+                let (root, previous) = self.config_target()?;
+                let scope = format!(
+                    "Session and private config: {}. Applies to future work.",
+                    root.join(".roster").join("config.yml").display()
+                );
+                (
+                    SettingChange::Config(ConfigChange {
+                        setting: ConfigSetting {
+                            field,
+                            value: ConfigSettingValue::Text(value.to_owned()),
+                        },
+                        target: Some((root, previous)),
+                    }),
+                    field,
+                    scope,
+                )
+            }
+            SettingKey::Hardware => {
+                let (id, sku) = value
+                    .split_once(':')
+                    .ok_or_else(|| Error::type_error("Use /settings propose hardware ID:SKU."))?;
+                crate::fleet::validate_id(Some(&Value::string(id)))?;
+                let root = self.fleet_settings_root()?;
+                let previous =
+                    crate::settings::read_private_file(&root, crate::settings::Name::Fleet)?
+                        .ok_or_else(|| {
+                            Error::type_error("No private fleet. Use /fleet add first.")
+                        })?;
+                let fleet = crate::fleet::parse(&previous)?;
+                current = hardware_label(
+                    crate::fleet::get_profile(&fleet, &Value::string(id))?.as_value(),
+                );
+                let (updated, _, message) = crate::fleet::apply_fleet_hardware(&fleet, id, sku)?;
+                let scope = format!(
+                    "Declared hardware in {}. Endpoint unchanged; reselect the profile to refresh this session.",
+                    root.join(".roster").join("fleet.yml").display()
+                );
+                let updated = crate::fleet::format(&updated.as_value())?;
+                (
+                    SettingChange::Hardware {
+                        root,
+                        previous,
+                        updated,
+                        message,
+                    },
+                    "hardware",
+                    scope,
+                )
+            }
+            SettingKey::Profile => {
+                let profile = self.session_profile(value)?;
+                let selected = profile.as_value();
+                crate::fleet::check_profile_binding(&self.config, selected, &self.environment)?;
+                let model = self.public_model_id(&clean_display(selected.get("model"), ""))?;
+                let host = endpoint_host(&clean_display(selected.get("base_url"), ""))
+                    .ok_or_else(|| Error::type_error("Invalid fleet host."))?;
+                let hardware = hardware_label(selected);
+                let scope = format!(
+                    "Session only; pin model {model} on {host}, declared hardware {hardware}. Future requests use that source; auto-routing turns off."
+                );
+                (SettingChange::Profile(profile), "profile", scope)
+            }
+            SettingKey::Model if value != "clear" => {
+                if self.fleet_profile_id.is_some() {
+                    return Err(Error::type_error(
+                        "The active fleet model is pinned. Propose a named profile instead.",
+                    ));
+                }
+                let model = self.public_model_id(value)?;
+                (
+                    SettingChange::Model(model),
+                    "model",
+                    format!(
+                        "Session only; keep host {}, turn off auto-routing.",
+                        self.host_str()
+                    ),
+                )
+            }
+            SettingKey::Verbosity => {
+                let level = match value {
+                    "quiet" => Verbosity::Quiet,
+                    "normal" => Verbosity::Normal,
+                    "verbose" => Verbosity::Verbose,
+                    _ => return Err(Error::type_error("Use quiet, normal or verbose.")),
+                };
+                (
+                    SettingChange::Verbosity(level),
+                    "verbosity",
+                    "Session only.".to_owned(),
+                )
+            }
+            SettingKey::Statusbar
+            | SettingKey::Debug
+            | SettingKey::ContextBudget
+            | SettingKey::Effort
+            | SettingKey::OpenShell => {
+                let setter = if key == SettingKey::OpenShell {
+                    "openshell.enabled"
+                } else {
+                    key.canonical()
+                };
+                let change = self.prepare_config_change(setter, value)?;
+                let field = change.setting.field;
+                let scope = change.target.as_ref().map_or_else(
+                    || "Session only.".to_owned(),
+                    |(root, _)| {
+                        format!(
+                            "Session and private config: {}.",
+                            root.join(".roster").join("config.yml").display()
+                        )
+                    },
+                );
+                (SettingChange::Config(change), field, scope)
+            }
+            _ => return Err(Error::type_error(PROPOSAL_USAGE)),
+        };
+        let origin = match source {
+            ProposalSource::Operator => "Operator",
+            ProposalSource::Model => "Model",
+        };
+        if matches!(
+            key,
+            SettingKey::Profile | SettingKey::Hardware | SettingKey::OpenShell
+        ) {
+            self.require_passkey()?;
+        }
+        let description =
+            format!("{origin} proposal: change {field} from {current} to {value}. {scope}");
+        let action = Action::new(Kind::Tool, format!("settings:{field}"));
+        approve(self, action.clone(), &description)?;
+        token.check()?;
+        let decision = self.evaluate_actions(&[action])?;
+        if decision.effect == Effect::Deny {
+            return Err(Error::new(
+                "PermissionDenied",
+                format!("Denied: {} ({})", decision.reason, decision.source),
+            ));
+        }
+        let result = match change {
+            SettingChange::Hardware {
+                root,
+                previous,
+                updated,
+                message,
+            } => {
+                if root != self.fleet_settings_root()? {
+                    return Err(Error::type_error("Fleet target changed. Try again."));
+                }
+                if root.join(".git").exists() || root.join(".gitignore").exists() {
+                    crate::settings::ensure_private_files_ignored(
+                        &root,
+                        &[crate::settings::Name::Fleet],
+                        Some(&token),
+                    )
+                    .await?;
+                }
+                token.check()?;
+                crate::settings::write_private_documents(
+                    &root,
+                    &[crate::settings::Document {
+                        name: crate::settings::Name::Fleet,
+                        source: updated,
+                        expected_source: Some(Some(previous)),
+                    }],
+                )?;
+                ShellAction::Continue(message)
+            }
+            SettingChange::Profile(profile) => {
+                if self.session_profile(value)? != profile {
+                    return Err(Error::type_error(
+                        "The fleet profile changed during approval. Inspect /fleet list and propose it again.",
+                    ));
+                }
+                crate::fleet::check_profile_binding(
+                    &self.config,
+                    profile.as_value(),
+                    &self.environment,
+                )?;
+                self.use_session_profile(&profile)?
+            }
+            SettingChange::Model(model) => self.command_model(&model).await?,
+            SettingChange::Verbosity(level) => self.command_verbosity(level.label())?,
+            SettingChange::Config(change) => self.apply_config_change(change).await?,
+        };
+        token.check()?;
+        let ShellAction::Continue(output) = result else {
+            return Err(Error::new("Error", "Expected a settings result."));
+        };
+        Ok(format!("Approved once: {field} = {value}.\n{output}"))
+    }
+
+    pub(super) fn private_settings_root(&self) -> Result<PathBuf, Error> {
+        crate::config::resolve_config_root_with_env(
+            &self.installation,
+            &self.cwd,
+            Some(&self.environment),
+        )
+    }
+
+    fn config_target(&self) -> Result<(PathBuf, Option<Text>), Error> {
+        let root = self.private_settings_root()?;
+        let previous = crate::settings::read_private_file(&root, crate::settings::Name::Config)?;
+        Ok((root, previous))
+    }
+
+    fn prepare_config_change(&self, key: &str, value: &str) -> Result<ConfigChange, Error> {
+        let setting = config_setting(
+            key,
+            value,
+            Some(&self.environment),
+            self.api_key_env().as_deref(),
+        )?;
+        let target = match setting.field {
+            "statusbar" | "debug" | "notify" => None,
+            _ => Some(self.config_target()?),
+        };
+        Ok(ConfigChange { setting, target })
+    }
+
     pub(super) fn command_update(&mut self, raw_args: &str) -> Result<ShellAction, Error> {
         if !raw_args.is_empty() && raw_args != "--check" {
             return Err(Error::type_error("Use /update [--check]."));
         }
-        let out = run_self_update(&self.installation, &self.environment, raw_args == "--check")?;
+        let check = raw_args == "--check";
+        let mut out = run_self_update(&self.installation, &self.environment, check)?;
+        if !check {
+            out.push_str("Restart Roster to use the new binary; this session still runs the previous version.\n");
+        }
         Ok(ShellAction::Continue(self.redact_text(&out)?))
     }
 
@@ -260,7 +660,10 @@ impl ShellSession {
             return Ok(ShellAction::Continue(out));
         }
         if words.len() == 1 && words[0] == "path" {
-            let path = private_config_path(&self.installation, &self.cwd)?;
+            let path = self
+                .private_settings_root()?
+                .join(".roster")
+                .join("config.yml");
             return Ok(ShellAction::Continue(format!("{}\n", path.display())));
         }
         if words.len() != 3 || words[0] != "set" {
@@ -268,75 +671,63 @@ impl ShellSession {
                 "Use /config, /config path, or /config set KEY VALUE.",
             ));
         }
-        let api_key_env = self.api_key_env();
-        let setting = config_setting(
-            &words[1],
-            &words[2],
-            Some(&self.environment),
-            api_key_env.as_deref(),
-        )?;
-        if setting.field.starts_with("openshell.") {
+        let change = self.prepare_config_change(&words[1], &words[2])?;
+        if change.setting.field.starts_with("openshell.") {
+            self.require_passkey()?;
             self.approve_action(
-                crate::shell::permissions::policy::Action::new(
-                    crate::shell::permissions::policy::Kind::Tool,
-                    format!("settings:{}", setting.field),
-                ),
+                Action::new(Kind::Tool, format!("settings:{}", change.setting.field)),
                 &format!(
                     "Change OpenShell setting {} to {}.",
-                    setting.field, words[2]
+                    change.setting.field, words[2]
                 ),
             )?;
         }
-        match setting.field {
-            "statusbar" => {
-                self.statusbar = setting.value == ConfigSettingValue::Boolean(true);
+        self.apply_config_change(change).await
+    }
+
+    async fn apply_config_change(&mut self, change: ConfigChange) -> Result<ShellAction, Error> {
+        let ConfigChange { setting, target } = change;
+        let token = self.cancellation.token();
+        token.check()?;
+        let suffix = if let Some((root, previous)) = target {
+            if root != self.private_settings_root()? {
+                return Err(Error::type_error(
+                    "Private configuration target changed. Try again.",
+                ));
             }
-            "debug" => {
-                self.debug
-                    .set_enabled(setting.value == ConfigSettingValue::Boolean(true))?;
+            let value = match &setting.value {
+                ConfigSettingValue::Text(text) => text.as_str(),
+                ConfigSettingValue::Boolean(true) => "true",
+                ConfigSettingValue::Boolean(false) => "false",
+            };
+            let mut next = self.config.clone();
+            change_config_value(&mut next, setting.field, value)?;
+            save_reviewed_config_value(&root, setting.field, value, previous, Some(&token)).await?;
+            self.config = next;
+            if setting.field == "effort" {
+                self.refresh_model_selection()?;
             }
-            "effort"
-            | "context_budget"
-            | "openshell.runtime_path"
-            | "openshell.prover_path"
-            | "openshell.gateway_url"
-            | "openshell.sandbox_image" => {
-                let ConfigSettingValue::Text(val_str) = setting.value else {
-                    return Err(Error::type_error("Config setting must be text"));
-                };
-                let source = crate::cancel::CancellationSource::default();
-                let saved = set_config_value(
-                    &self.installation,
-                    &self.cwd,
-                    setting.field,
-                    &val_str,
-                    Some(&source.token()),
-                )
-                .await?;
-                self.config = saved;
-                self.sync_model_display();
-            }
-            "openshell.enabled" => {
-                let ConfigSettingValue::Boolean(flag_val) = setting.value else {
-                    return Err(Error::type_error("Config setting must be boolean"));
-                };
-                let source = crate::cancel::CancellationSource::default();
-                let saved = set_config_value(
-                    &self.installation,
-                    &self.cwd,
-                    setting.field,
-                    if flag_val { "true" } else { "false" },
-                    Some(&source.token()),
-                )
-                .await?;
-                self.config = saved;
-            }
-            _ => {}
-        }
-        let suffix = if matches!(setting.field, "statusbar" | "debug") {
-            " for this process"
-        } else {
             ""
+        } else {
+            if setting.field == "notify" {
+                let ConfigSettingValue::Text(label) = &setting.value else {
+                    return Err(Error::type_error("Notify setting must be text."));
+                };
+                self.notify = NotifyMode::parse(label)
+                    .ok_or_else(|| Error::type_error("Unsupported notify mode."))?;
+                return Ok(ShellAction::Continue(
+                    "Config notify set for this process.\n".to_owned(),
+                ));
+            }
+            let ConfigSettingValue::Boolean(enabled) = setting.value else {
+                return Err(Error::type_error("Session setting must be boolean."));
+            };
+            match setting.field {
+                "statusbar" => self.statusbar = enabled,
+                "debug" => self.debug.set_enabled(enabled)?,
+                _ => return Err(Error::type_error("Unsupported session setting.")),
+            }
+            " for this process"
         };
         Ok(ShellAction::Continue(format!(
             "Config {} set{suffix}.\n",
@@ -345,6 +736,14 @@ impl ShellSession {
     }
 
     pub(super) fn command_vault(&mut self, raw_args: &str) -> Result<ShellAction, Error> {
+        if raw_args.trim() == "status" {
+            let vault = crate::vault::FileVault::from_environment(&self.environment)?;
+            return Ok(ShellAction::Continue(format!(
+                "{}{}\n",
+                vault.storage_status()?,
+                self.passkey_status()?
+            )));
+        }
         if raw_args.trim() == "secure" {
             self.require_passkey()?;
             self.approve_action(
@@ -365,6 +764,7 @@ impl ShellSession {
         if let Some(name) = raw_args.strip_prefix("get ").map(str::trim) {
             if !name.is_empty() && !name.chars().any(char::is_whitespace) {
                 crate::vault::validate_secret_name(&Text::from(name))?;
+                self.require_passkey()?;
                 let vault = crate::vault::FileVault::from_environment(&self.environment)?;
                 if vault.get(name)?.is_none() {
                     return Err(Error::new("Error", format!("No secret stored for {name}.")));
@@ -377,6 +777,7 @@ impl ShellSession {
         if let Some(name) = raw_args.strip_prefix("set ").map(str::trim) {
             if !name.is_empty() && !name.chars().any(char::is_whitespace) {
                 crate::vault::validate_secret_name(&Text::from(name))?;
+                self.require_passkey()?;
                 self.pending_secret = Some(name.to_owned());
                 return Ok(ShellAction::PromptSecret(
                     "Secret (input hidden): ".to_owned(),
@@ -384,7 +785,7 @@ impl ShellSession {
             }
         }
         Err(Error::type_error(
-            "Use /vault [list], /vault get NAME, or /vault set NAME.",
+            "Use /vault [status|list|secure], /vault get NAME, or /vault set NAME at a hidden prompt.",
         ))
     }
 
@@ -468,55 +869,26 @@ impl ShellSession {
         let sub = words.first().copied().unwrap_or("status");
         match sub {
             "status" | "scopes" => {
-                let gh_tok = resolve_gh_token_for_owner(None);
-                let gh_status = if gh_tok.is_some() {
-                    "authenticated (token resolved)"
-                } else {
-                    "unauthenticated (run `gh auth login --scopes repo,project,read:project` or `/auth token GH_TOKEN`)"
-                };
-                let app_id = crate::config::environment_value(&self.environment, "GITHUB_APP_ID")
-                    .ok()
-                    .flatten()
-                    .and_then(|t| t.to_utf8().ok())
-                    .or_else(|| std::env::var("GITHUB_APP_ID").ok())
-                    .unwrap_or_default();
-                let key_path = crate::config::environment_value(
-                    &self.environment,
-                    "GITHUB_APP_PRIVATE_KEY_PATH",
-                )
-                .ok()
-                .flatten()
-                .and_then(|t| t.to_utf8().ok())
-                .or_else(|| std::env::var("GITHUB_APP_PRIVATE_KEY_PATH").ok())
-                .unwrap_or_default();
-                let app_status = if !app_id.is_empty() && Path::new(&key_path).is_file() {
-                    format!("configured (App ID {app_id}, key file present)")
-                } else if !app_id.is_empty() {
-                    format!("incomplete (App ID {app_id}, private key path missing)")
-                } else {
-                    "not configured in current environment".to_owned()
-                };
+                let app_status = crate::app_identity::readiness(&self.environment, &self.cwd)?;
                 let api_key_name = self
                     .api_key_env()
                     .unwrap_or_else(|| "ROSTER_API_KEY".to_owned());
-                let has_vault_key = crate::vault::FileVault::from_environment(&self.environment)
-                    .ok()
-                    .and_then(|v| v.get(&api_key_name).ok().flatten())
-                    .is_some();
+                let has_vault_key = crate::vault::FileVault::from_environment(&self.environment)?
+                    .list()?
+                    .contains(&api_key_name);
                 let has_env_key =
-                    crate::config::environment_value(&self.environment, &api_key_name)
-                        .ok()
-                        .flatten()
-                        .is_some();
-                let llm_key_status = if has_vault_key {
-                    format!("{api_key_name} (stored in encrypted vault)")
-                } else if has_env_key {
+                    crate::config::environment_value(&self.environment, &api_key_name)?
+                        .is_some_and(|key| !key.0.is_empty());
+                let llm_key_status = if has_env_key {
                     format!("{api_key_name} (present in environment)")
+                } else if has_vault_key {
+                    format!("{api_key_name} (stored in encrypted vault)")
                 } else {
                     format!("{api_key_name} (unset; use `/auth token {api_key_name}`)")
                 };
                 Ok(format!(
-                    "Authentication & Credential Status:\n- GitHub CLI (gh): {gh_status}\n- GitHub App Publisher: {app_status}\n- Active LLM Credential: {llm_key_status}\n"
+                    "Authentication & Credential Status: offline\n- GitHub App Publisher: {app_status}\n- Human CLI credentials never authorize publication.\n- Active LLM Credential: {llm_key_status}\n- {}\n",
+                    self.passkey_status()?
                 ))
             }
             "token" | "set" => {
@@ -530,6 +902,7 @@ impl ShellSession {
                         "Inline secrets are refused. Use /auth token <SECRET_NAME> and enter the value at the hidden prompt.",
                     ));
                 }
+                crate::vault::validate_secret_name(&Text::from(name))?;
                 self.require_passkey()?;
                 self.pending_secret = Some(name.to_owned());
                 Ok(format!(
@@ -553,9 +926,8 @@ mod tests {
     use std::path::PathBuf;
 
     fn fixture() -> Result<(PathBuf, ShellSession), Box<dyn std::error::Error>> {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("target")
-            .join(format!("settings-explain-{}", files::nonce()?));
+        let root =
+            std::env::temp_dir().join(format!("roster-settings-explain-{}", files::nonce()?));
         let project = root.join("project");
         let installation = root.join("installation");
         let home = root.join("home");
@@ -586,6 +958,426 @@ mod tests {
         Ok(crate::json::parse(&Text::from(output(action)?.trim()))?)
     }
 
+    const FLEET: &str = concat!(
+        "profiles:\n",
+        "  - id: local-gpu\n",
+        "    base_url: https://source.example.invalid:8443/private-path/v1\n",
+        "    model: team/deepseek-v4\n",
+        "    provider: vllm\n",
+        "    context_max: 32768\n",
+        "    concurrency: 2\n",
+        "    hardware: DGX Spark\n",
+        "    notes: private-example\n",
+        "    api_key_env: BOUND_CREDENTIAL\n",
+    );
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn settings_proposal_applies_one_typed_change_without_persisting_session_source()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (root, mut session) = fixture()?;
+        let private = root.join("home").join(".roster");
+        files::create_private_directories(&private)?;
+        files::atomic_write_file(&private.join("fleet.yml"), &Text::from(FLEET))?;
+        let list = output(session.dispatch_line("/fleet list").await?)?;
+        assert!(list.contains("hardware DGX Spark | concurrency 2"));
+        assert!(!list.contains("private-path"));
+        assert!(!list.contains("BOUND_CREDENTIAL"));
+        domain::put(&mut session.display, "outputTokens", Value::Number(123.0))?;
+        domain::put(
+            &mut session.display,
+            "lastFinishReason",
+            Value::string("stop"),
+        )?;
+        session
+            .review_setting(
+                "propose model team/first",
+                ProposalSource::Operator,
+                |_, action, card| {
+                    assert_eq!(action.target, "settings:model");
+                    assert!(card.contains("Operator proposal"));
+                    Ok(())
+                },
+            )
+            .await?;
+        assert_eq!(
+            session.display.get("model"),
+            Some(&Value::string("team/first"))
+        );
+        assert_eq!(session.display.get("outputTokens"), Some(&Value::Null));
+        assert_eq!(session.display.get("lastFinishReason"), Some(&Value::Null));
+        let delivery = session.load_delivery_config(&session.cwd, &session.environment)?;
+        assert!(domain::is_text(
+            delivery
+                .config
+                .as_value()
+                .get("llm")
+                .and_then(|llm| llm.get("model")),
+            "team/first"
+        ));
+        let mut changed = session.environment.clone();
+        domain::put(
+            &mut changed,
+            "ROSTER_LLM_BASE_URL",
+            Value::string("https://another.invalid/v1"),
+        )?;
+        assert!(
+            session
+                .load_delivery_config(&session.cwd, &changed)
+                .is_err_and(|error| error.message.contains("pinned model source changed"))
+        );
+        let measured = Value::object(vec![
+            ("model", Value::string("team/first")),
+            ("output", Value::Number(42.0)),
+        ]);
+        session.last_measured_seat = Some(measured.clone());
+        session.dispatch_line("/route on").await?;
+        let output = session
+            .review_setting(
+                "propose profile local-gpu",
+                ProposalSource::Model,
+                |session, action, card| {
+                    assert!(session.fleet_profile_id.is_none());
+                    assert_eq!(action, Action::new(Kind::Tool, "settings:profile"));
+                    for term in [
+                        "Model proposal",
+                        "local-gpu",
+                        "source.example.invalid:8443",
+                        "team/deepseek-v4",
+                        "DGX Spark",
+                        "Session only",
+                    ] {
+                        assert!(card.contains(term), "{term}");
+                    }
+                    for term in ["private-path", "BOUND_CREDENTIAL", "private-example"] {
+                        assert!(!card.contains(term));
+                    }
+                    Ok(())
+                },
+            )
+            .await?;
+        assert!(output.contains("Approved once: profile = local-gpu."));
+        assert_eq!(session.last_measured_seat, Some(measured));
+        assert!(!private.join("config.yml").exists());
+        for (command, field) in [
+            ("propose statusbar off", "statusbar"),
+            ("propose verbosity quiet", "verbosity"),
+            ("propose effort x", "effort"),
+            ("propose seat.context_chars 18432", "context_budget"),
+            ("propose openshell.enabled true", "openshell.enabled"),
+        ] {
+            session
+                .review_setting(command, ProposalSource::Model, |_, action, card| {
+                    assert_eq!(action.target, format!("settings:{field}"));
+                    assert_eq!(
+                        card.contains("config.yml"),
+                        !matches!(field, "statusbar" | "verbosity")
+                    );
+                    Ok(())
+                })
+                .await?;
+        }
+        let current = json(session.dispatch_line("/settings --json").await?)?;
+        assert_eq!(current.get("profile"), Some(&Value::string("local-gpu")));
+        assert_eq!(current.get("hardware"), Some(&Value::string("DGX Spark")));
+        assert_eq!(
+            current.get("host"),
+            Some(&Value::string("source.example.invalid:8443"))
+        );
+        assert_eq!(
+            current.get("model"),
+            Some(&Value::string("team/deepseek-v4"))
+        );
+        assert_eq!(current.get("statusbar"), Some(&Value::Boolean(false)));
+        assert_eq!(current.get("verbosity"), Some(&Value::string("quiet")));
+        assert_eq!(current.get("effort"), Some(&Value::string("x")));
+        assert_eq!(current.get("contextBudget"), Some(&Value::Number(18432.0)));
+        assert_eq!(current.get("openshell"), Some(&Value::Boolean(true)));
+        assert_eq!(session.auto_route_mode, "off");
+        assert!(!session.route_next);
+        let delivery = session.load_delivery_config(&session.cwd, &session.environment)?;
+        assert!(domain::is_text(
+            delivery
+                .config
+                .as_value()
+                .get("llm")
+                .and_then(|llm| llm.get("model")),
+            "team/deepseek-v4"
+        ));
+        let saved = crate::config::read(&private.join("config.yml"))?;
+        let saved = saved.as_value();
+        assert_eq!(
+            saved.get("seat").and_then(|s| s.get("context_chars")),
+            current.get("contextBudget")
+        );
+        assert_eq!(
+            saved.get("llm").and_then(|s| s.get("effort")),
+            current.get("effort")
+        );
+        assert!(!saved.json().contains("source.example.invalid"));
+        assert!(!saved.json().contains("team/deepseek-v4"));
+        assert!(
+            session
+                .dispatch_line("/settings propose model other")
+                .await
+                .is_err()
+        );
+        assert_eq!(session.effective_settings()?, current);
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn fleet_source_uses_only_its_bound_key_and_requires_fresh_consent()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (root, mut session) = fixture()?;
+        let private = root.join("home").join(".roster");
+        files::create_private_directories(&private)?;
+        let fleet = private.join("fleet.yml");
+        let unbound = FLEET.replace("    api_key_env: BOUND_CREDENTIAL\n", "");
+        files::atomic_write_file(&fleet, &Text::from(unbound.as_str()))?;
+        domain::put(
+            &mut session.environment,
+            "ROSTER_API_KEY",
+            Value::string("fixture-other-source"),
+        )?;
+        let error = session
+            .dispatch_line("/fleet use local-gpu")
+            .await
+            .err()
+            .ok_or("missing source binding accepted")?;
+        assert!(
+            error.message.contains("cannot inherit"),
+            "{}",
+            error.message
+        );
+        files::atomic_write_file(&fleet, &Text::from(FLEET))?;
+        session.handle_permissions_command("deny Tool(settings:profile) --scope session")?;
+        session.handle_permissions_command("deny Tool(fleet:probe) --scope session")?;
+        for command in [
+            "/fleet use local-gpu",
+            "/fleet probe local-gpu",
+            "/remediate tests/example.rs",
+        ] {
+            assert!(
+                session
+                    .dispatch_line(command)
+                    .await
+                    .is_err_and(|error| error.name == "PermissionDenied")
+            );
+        }
+        assert!(session.fleet_profile_id.is_none());
+        session.save_session_secret("BOUND_CREDENTIAL", "fixture-model-credential")?;
+        let profile = session.session_profile("local-gpu")?;
+        let next = crate::fleet::with_profile(&session.config, profile.as_value())?;
+        let mut unbound = profile.as_value().clone();
+        domain::remove(&mut unbound, "api_key_env")?;
+        assert!(
+            crate::fleet::check_profile_binding(&next, &unbound, &session.environment)
+                .is_err_and(|error| error.message.contains("cannot inherit"))
+        );
+        crate::fleet::check_profile_binding(&next, profile.as_value(), &session.environment)?;
+        let credentials = session.llm_credentials(next.get("llm"), None)?;
+        assert_eq!(credentials.environment, Some(Value::object(Vec::new())));
+        assert_eq!(
+            credentials.vault_entries,
+            Some(Value::object(vec![(
+                "BOUND_CREDENTIAL",
+                Value::string("fixture-model-credential")
+            )]))
+        );
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn assistance_keeps_private_requests_out_of_history_and_validates_limits_and_hardware()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (root, mut session) = fixture()?;
+        let private = root.join("home").join(".roster");
+        files::create_private_directories(&private)?;
+        files::atomic_write_file(&private.join("fleet.yml"), &Text::from(FLEET))?;
+        assert!(output(session.dispatch_line("/settings assist").await?)?.contains("offline"));
+        assert!(
+            session
+                .dispatch_line("/settings assist set private-example")
+                .await
+                .is_err()
+        );
+        assert!(
+            session
+                .history
+                .lines()
+                .iter()
+                .all(|line| !line.contains("private-example"))
+        );
+        for proposal in [
+            "propose seat.max_attempts 17",
+            "propose planner.turn_budget 0",
+            "propose llm.max_requests 10001",
+            "propose hardware local-gpu:unknown",
+        ] {
+            let mut prompted = false;
+            let result = session
+                .review_setting(proposal, ProposalSource::Model, |_, _, _| {
+                    prompted = true;
+                    Ok(())
+                })
+                .await;
+            assert!(result.is_err() && !prompted, "{proposal}");
+        }
+        session
+            .review_setting(
+                "propose seat.max_attempts 4",
+                ProposalSource::Model,
+                |_, _, card| {
+                    assert!(card.contains("seat.max_attempts") && card.contains("config.yml"));
+                    Ok(())
+                },
+            )
+            .await?;
+        let detail = json(
+            session
+                .dispatch_line("/settings explain seat.max_attempts --json")
+                .await?,
+        )?;
+        assert_eq!(detail.get("value"), Some(&Value::Number(4.0)));
+        session
+            .review_setting(
+                "propose hardware local-gpu:rtx-3090-24gb",
+                ProposalSource::Model,
+                |_, _, card| {
+                    assert!(card.contains("DGX Spark") && card.contains("fleet.yml"));
+                    Ok(())
+                },
+            )
+            .await?;
+        let list = output(session.dispatch_line("/fleet list").await?)?;
+        assert!(list.contains("rtx-3090-24gb") && list.contains("source.example.invalid"));
+        assert!(session.fleet_profile_id.is_none());
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn settings_proposal_refuses_unsafe_values_before_approval_and_does_not_bypass_denials()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (root, mut session) = fixture()?;
+        let before = session.effective_settings()?;
+        let mut requested = false;
+        for args in [
+            "propose model private-example",
+            "propose model team/key.pem",
+            "propose model https://example.invalid",
+            "propose profile absent",
+            "propose model x --save",
+            "propose statusbar on; /model x",
+            "propose effort x\n/quit",
+            "propose context.budget 9007199254740992",
+            "propose debug maybe",
+            "propose llm.api_key_env private-example",
+            "propose llm.base_url https://example.invalid",
+            "propose permissions.mode accept-edits",
+            "propose openshell.runtime_path tool.exe",
+            "propose openshell.gateway_url https://example.invalid",
+            "propose agent-policy.yml allow",
+        ] {
+            let error = session
+                .review_setting(args, ProposalSource::Model, |_, _, _| {
+                    requested = true;
+                    Ok(())
+                })
+                .await
+                .err()
+                .ok_or("unsafe proposal accepted")?;
+            assert!(!error.message.contains("private-example"));
+            assert!(!error.message.contains("key.pem"));
+        }
+        assert!(!requested);
+        session.handle_permissions_command("allow Tool(settings:statusbar) --scope session")?;
+        use std::io::IsTerminal;
+        if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+            let result = session
+                .propose_setting("propose statusbar off", ProposalSource::Model)
+                .await;
+            assert!(result.is_err_and(|error| error.message.contains("interactive terminal")));
+            assert_eq!(session.effective_settings()?, before);
+        }
+        session.handle_permissions_command("deny Tool(settings:statusbar) --scope session")?;
+        let error = session
+            .dispatch_line("/settings propose statusbar off")
+            .await
+            .err()
+            .ok_or("deny rule bypassed")?;
+        assert_eq!(error.name, "PermissionDenied");
+        assert_eq!(session.effective_settings()?, before);
+        assert!(
+            !root
+                .join("home")
+                .join(".roster")
+                .join("config.yml")
+                .exists()
+        );
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn settings_proposal_rechecks_profile_and_cancellation_after_approval()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (root, mut session) = fixture()?;
+        let private = root.join("home").join(".roster");
+        files::create_private_directories(&private)?;
+        let fleet = private.join("fleet.yml");
+        files::atomic_write_file(&fleet, &Text::from(FLEET))?;
+        let before = session.config.clone();
+        let changed = session
+            .review_setting(
+                "propose profile local-gpu",
+                ProposalSource::Model,
+                |_, _, _| {
+                    let updated = FLEET.replace("private-path", "different-path");
+                    files::atomic_write_file(&fleet, &Text::from(updated.as_str()))?;
+                    Ok(())
+                },
+            )
+            .await;
+        assert!(changed.is_err_and(|error| error.message.contains("changed during approval")));
+        let config = private.join("config.yml");
+        let concurrent = crate::config::format(crate::config::defaults()?.as_value())?;
+        let changed = session
+            .review_setting(
+                "propose seat.max_attempts 4",
+                ProposalSource::Model,
+                |_, _, _| {
+                    files::atomic_write_file(&config, &concurrent)?;
+                    Ok(())
+                },
+            )
+            .await;
+        assert!(changed.is_err_and(|error| error.message.contains("changed during setup")));
+        assert_eq!(fs::read_to_string(&config)?, concurrent.to_utf8()?);
+        assert_eq!(session.config, before);
+        fs::remove_file(config)?;
+        let cancelled = session
+            .review_setting(
+                "propose effort l",
+                ProposalSource::Model,
+                |session, _, _| {
+                    session
+                        .cancellation
+                        .cancel(crate::cancel::Reason::Cancelled)?;
+                    Ok(())
+                },
+            )
+            .await;
+        assert!(cancelled.is_err());
+        assert_eq!(session.config, before);
+        assert!(session.fleet_profile_id.is_none());
+        assert!(!private.join("config.yml").exists());
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn settings_explain_reports_effective_values_and_dedicated_scopes()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -614,6 +1406,7 @@ mod tests {
             "effort",
             "contextBudget",
             "statusbar",
+            "notify",
             "debug",
             "verbosity",
             "permissionMode",
@@ -632,7 +1425,10 @@ mod tests {
             assert!(detail.get("scope").is_some());
             assert_eq!(
                 detail.get("permissionRequired"),
-                Some(&Value::Boolean(key == "openshell"))
+                Some(&Value::Boolean(matches!(
+                    key,
+                    "openshell" | "profile" | "host"
+                )))
             );
         }
         assert_eq!(
@@ -763,6 +1559,7 @@ mod tests {
             "context_chars",
             "seat.context_chars",
             "statusbar",
+            "notify",
             "debug",
             "verbosity",
             "permissionMode",

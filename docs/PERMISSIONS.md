@@ -149,7 +149,11 @@ unique prefixes of at least eight hexadecimal characters.
 
 Permission state contains action patterns and paths, not passwords or key
 contents. For OS-backed vault master keys, passkey verification and GitHub App
-identity setup, see [IDENTITY.md](IDENTITY.md).
+identity setup, see [IDENTITY.md](IDENTITY.md). When passkey verification is
+required, `/passkey verify` unlocks permission edits and reusable decisions;
+`/passkey forget` clears verification without deleting existing grants.
+Settings proposals and verification itself always need fresh approval, even
+with a matching allow rule. An applicable deny still blocks them.
 
 `/permissions reset` clears session grants, rules and directory grants and
 returns to prompt mode. It preserves project and machine configuration.

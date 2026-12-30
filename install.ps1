@@ -221,6 +221,17 @@ foreach ($dest in @((Join-Path $BinDir 'roster.exe'), (Join-Path $DotnetTools 'r
   }
 }
 
+$Revision = Invoke-InstallStep git ($GitArgs + 'rev-parse','HEAD')
+$Marker = Join-Path $RosterHome 'installed-revision'
+$Stage = "$Marker.$([guid]::NewGuid()).new"
+try {
+  [System.IO.File]::WriteAllText($Stage, "$Revision`n")
+  Invoke-InstallStep icacls @($Stage, '/inheritance:r', '/grant:r', "*${Owner}:F") | Out-Null
+  [System.IO.File]::Move($Stage, $Marker, $true)
+} finally {
+  if (Test-Path -LiteralPath $Stage) { Remove-Item -LiteralPath $Stage -Force }
+}
+
 $SeedDir = if ($env:ROSTER_SEED_DIR -and (Test-Path $env:ROSTER_SEED_DIR)) {
   $env:ROSTER_SEED_DIR
 } elseif ($ScriptSourceDir -and (Test-Path (Join-Path $ScriptSourceDir '.roster'))) {

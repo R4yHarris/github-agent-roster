@@ -239,12 +239,31 @@ pub fn status(environment: &Value, cwd: &Path) -> Result<Value, Error> {
             "privateKeyPath",
             Value::string(&key.to_string_lossy()),
         )?;
-        match validate_key(&key, cwd, None) {
+        let installation = config::default_installation_root(environment)?;
+        match validate_key(&key, cwd, Some(&installation)) {
             Ok(()) => domain::put(&mut result, "keyFileExists", Value::Boolean(true))?,
             Err(error) => domain::put(&mut result, "keyWarning", Value::string(&error.message))?,
         }
     }
     Ok(result)
+}
+
+pub fn readiness(environment: &Value, cwd: &Path) -> Result<&'static str, Error> {
+    let status = status(environment, cwd)?;
+    if status.get("keyWarning").is_some() {
+        return Ok("blocked; check /identity status");
+    }
+    if status.get("configured") != Some(&Value::Boolean(true)) {
+        return Ok("not configured; use /identity setup --id ID --key PATH");
+    }
+    if crate::github::validate_app_configuration(environment).is_err() {
+        return Ok("configured; check the App adapter with /doctor (ROSTER_NODE20)");
+    }
+    Ok(if domain::is_text(status.get("source"), "machine") {
+        "configured (machine); authentication not verified"
+    } else {
+        "configured (environment); authentication not verified"
+    })
 }
 
 pub fn setup(
@@ -365,7 +384,11 @@ fn validate_key(path: &Path, cwd: &Path, installation: Option<&Path>) -> Result<
         ));
     }
     let project = paths::resolve_project_root(cwd)?;
-    if within(&project, path)?
+    if (project
+        .join(".git")
+        .try_exists()
+        .map_err(|error| secure::io_error("Inspect project", &project, error))?
+        && within(&project, path)?)
         || if let Some(root) = installation {
             within(root, path)?
         } else {
@@ -446,7 +469,14 @@ mod tests {
         )]);
         assert!(ensure(&environment)?.is_some());
         assert!(resolve(&environment)?.is_none());
+        assert!(readiness(&environment, &root)?.contains("not configured"));
         let path = setup(&environment, &project, &project, "42", &key, false)?;
+        assert!(readiness(&environment, &root)?.starts_with("configured"));
+        assert!(validate_key(&key, &root, Some(&external)).is_err());
+        fs::create_dir(project.join(".git"))?;
+        let internal = project.join("inside.pem");
+        fs::write(&internal, "fixture")?;
+        assert!(validate_key(&internal, &project, None).is_err());
         assert!(path.is_file());
         assert_eq!(
             resolve(&environment)?.map(|(identity, _)| identity.app_id),

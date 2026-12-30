@@ -1,5 +1,6 @@
 use crate::json::Value;
 use crate::shell::banner::run_banner_git;
+use crate::shell::configuration::ProposalSource;
 use crate::shell::{ShellAction, ShellSession, clean_display};
 use crate::text::Text;
 use crate::{Error, config, domain};
@@ -102,7 +103,7 @@ impl ShellSession {
         Ok(ShellAction::Continue(summary))
     }
 
-    pub(super) fn command_remediate(&mut self, raw_args: &str) -> Result<ShellAction, Error> {
+    pub(super) async fn command_remediate(&mut self, raw_args: &str) -> Result<ShellAction, Error> {
         let files = raw_args
             .split_whitespace()
             .map(str::to_owned)
@@ -120,9 +121,8 @@ impl ShellSession {
             crate::fleet::select_remediation_profile(&prof_vals, self.fleet_profile_id.as_deref());
         let prof_label = if let Some(ref p) = selected {
             let id = clean_display(p.get("id"), "current");
-            self.config = crate::fleet::with_profile(&self.config, p)?;
-            self.fleet_profile_id = Some(id.clone());
-            self.sync_model_display();
+            self.propose_setting(&format!("propose profile {id}"), ProposalSource::Operator)
+                .await?;
             id
         } else {
             self.fleet_profile_id

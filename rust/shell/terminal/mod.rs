@@ -11,9 +11,9 @@ use raw::RawTerminalGuard;
 use std::io::Write;
 use std::path::Path;
 
-pub(super) use busy::LiveRunInputGuard;
 #[cfg(test)]
 pub(super) use busy::route_busy;
+pub(super) use busy::{LiveDisplay, LiveQueue, LiveRunInputGuard};
 pub(super) use consent::{
     PermissionChoice, PermissionOptions, flush_permission_input, permission_hint, permission_menu,
 };

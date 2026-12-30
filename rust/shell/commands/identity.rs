@@ -13,9 +13,13 @@ impl ShellSession {
 
             local_cli::IdentityCommand::Setup { id, key, replace } => {
                 self.require_passkey()?;
+                let operation = if replace { "Replace" } else { "Configure" };
                 self.approve_action(
                     Action::new(Kind::Tool, "identity:setup"),
-                    "Configure the machine GitHub App identity (ID and external key path only).",
+                    &format!(
+                        "{operation} machine GitHub App ID {id} using the external key path {}. No key contents stored.",
+                        key.display()
+                    ),
                 )?;
                 let path = app_identity::setup(
                     &self.environment,
@@ -50,7 +54,7 @@ impl ShellSession {
             "" | "status" => {
                 let status = provider.status()?;
                 format!(
-                    "Credential store: {}. Passkey: {}. {}\n",
+                    "Credential store: {}. Passkey: {}. {}\n{}\n",
                     if status.store {
                         "available"
                     } else {
@@ -61,28 +65,56 @@ impl ShellSession {
                     } else {
                         "unavailable"
                     },
-                    status.detail
+                    status.detail,
+                    self.passkey_status()?
                 )
             }
             "verify" => {
-                self.approve_action(
+                self.passkey_verified = false;
+                use std::io::IsTerminal;
+                if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+                    return Err(Error::type_error(
+                        "Passkey verification requires an interactive terminal.",
+                    ));
+                }
+                self.approve_once(
                     Action::new(Kind::Tool, "passkey:verify"),
                     "Request native operator passkey or OS credential verification.",
                 )?;
                 provider.verify()?;
+                self.cancellation.token().check()?;
                 self.passkey_verified = true;
-                "Passkey verification succeeded.\n".to_owned()
+                "Passkey verification succeeded for this session. Use /passkey forget to revoke verification.\n".to_owned()
             }
-
-            _ => return Err(Error::type_error("Use /passkey status|verify.")),
+            "forget" => {
+                self.passkey_verified = false;
+                "Session verification cleared. Existing permissions and stored credentials are unchanged.\n".to_owned()
+            }
+            _ => return Err(Error::type_error("Use /passkey status|verify|forget.")),
         };
         Ok(ShellAction::Continue(output))
     }
-}
 
-impl ShellSession {
-    pub(super) fn require_passkey(&self) -> Result<(), Error> {
-        if credential::required(&self.environment)? && !self.passkey_verified {
+    pub(in crate::shell) fn passkey_status(&self) -> Result<String, Error> {
+        let policy = if credential::required(&self.environment)? {
+            "required"
+        } else {
+            "optional"
+        };
+        let state = if self.passkey_verified {
+            "verified"
+        } else {
+            "not verified"
+        };
+        Ok(format!("Passkey policy: {policy} | Session: {state}."))
+    }
+
+    pub(in crate::shell) fn passkey_pending(&self) -> Result<bool, Error> {
+        Ok(credential::required(&self.environment)? && !self.passkey_verified)
+    }
+
+    pub(in crate::shell) fn require_passkey(&self) -> Result<(), Error> {
+        if self.passkey_pending()? {
             return Err(Error::type_error(
                 "Passkey verification is required for this action; run /passkey verify first.",
             ));
@@ -177,6 +209,29 @@ mod tests {
             .err()
             .ok_or("missing passkey gate")?;
         assert!(error.message.contains("Passkey verification is required"));
+        for command in [
+            "/auth token SERVICE_PASSWORD",
+            "/vault set SERVICE_PASSWORD",
+            "/vault get SERVICE_PASSWORD",
+            "/vault secure",
+            "/permissions allow Tool(identity:setup) --scope machine",
+            "/permissions mode accept-edits",
+            "/directory add .",
+        ] {
+            let error = session
+                .dispatch_line(command)
+                .await
+                .err()
+                .ok_or("missing passkey gate")?;
+            assert!(
+                error.message.contains("/passkey verify"),
+                "{command}: {error}"
+            );
+            assert!(session.pending_secret.is_none());
+        }
+        assert!(
+            matches!(session.dispatch_line("/vault status").await?, ShellAction::Continue(text) if text.contains("required") && text.contains("not verified"))
+        );
         session.passkey_verified = true;
         session.handle_permissions_command("allow Tool(identity:setup) --scope session")?;
         assert!(
@@ -185,6 +240,25 @@ mod tests {
         assert!(
             matches!(session.dispatch_line("/passkey status").await?, ShellAction::Continue(ref out) if out.contains("Credential store:"))
         );
+        assert!(matches!(
+            session.dispatch_line("/vault set SERVICE_PASSWORD").await?,
+            ShellAction::PromptSecret(_)
+        ));
+        session.dispatch_line("fixture-protected-value").await?;
+        assert!(session.environment.get("SERVICE_PASSWORD").is_none());
+        assert_ne!(
+            session.redact_text("fixture-protected-value")?,
+            "fixture-protected-value"
+        );
+        let status = session.dispatch_line("/auth status").await?;
+        assert!(
+            matches!(status, ShellAction::Continue(text) if text.contains("configured") && !text.contains("app.pem") && !text.contains("fixture-protected-value"))
+        );
+        session.dispatch_line("/passkey forget").await?;
+        assert!(session.dispatch_line("/identity clear").await.is_err());
+        assert!(app_identity::resolve(&session.environment)?.is_some());
+        assert!(session.dispatch_line("/permissions list").await.is_ok());
+        assert!(session.dispatch_line("/permissions reset").await.is_err());
         fs::remove_dir_all(root)?;
         Ok(())
     }

@@ -176,7 +176,7 @@ impl ShellSession {
             let _ = self.compact_conversation_history(false);
         }
         let admission = crate::llm::admission::Admission::default();
-        let Some(mut chat) = shell_chat(llm, &admission, 16_384, true)? else {
+        let Some(mut chat) = shell_chat(llm.clone(), &admission, 16_384, true)? else {
             return Ok(None);
         };
         let mut transport =
@@ -189,7 +189,7 @@ impl ShellSession {
             ),
             ("tools", nlp_agent_tool_definitions()),
         ]);
-        let creds = self.llm_credentials();
+        let creds = self.llm_credentials(Some(&llm), Some(&chat))?;
         let mut total_completion_tokens = 0_u64;
         let mut activity = ToolActivity::default();
         let mut auto_gate_attempts = 0;

@@ -340,18 +340,65 @@ impl FileVault {
         Ok(names)
     }
 
+    fn provider_account(&self) -> Result<String, VaultError> {
+        let normalized = self.directory.to_string_lossy().replace('\\', "/");
+        let normalized = if cfg!(windows) {
+            normalized.to_ascii_lowercase()
+        } else {
+            normalized
+        };
+        let hash = crate::identity::sha256_hex(normalized.as_bytes());
+        Ok(format!(
+            "vault-{}",
+            hash.get(..16).ok_or(VaultError::Directory)?
+        ))
+    }
+
+    fn provider_marker(
+        &self,
+        directory: &platform::Directory,
+    ) -> Result<Option<String>, VaultError> {
+        let Some(marker) = directory.read(".provider", 64)? else {
+            return Ok(None);
+        };
+        let account = self.provider_account()?;
+        if marker.as_slice() != format!("os-credential:{account}\n").as_bytes() {
+            return Err(VaultError::InvalidEntry);
+        }
+        Ok(Some(account))
+    }
+
+    pub fn storage_status(&self) -> Result<String, VaultError> {
+        let Some(directory) = platform::Directory::prepare(&self.directory, false)? else {
+            return Ok("Vault: empty; no key configured.\n".to_owned());
+        };
+        let count = Self::names(&directory)?.len();
+        let provider = self.provider_marker(&directory)?.is_some();
+        let key = directory.inspect(".key")?;
+        if let Some(file) = &key
+            && file.metadata().map_err(|_| VaultError::Io)?.len() != 32
+        {
+            return Err(VaultError::KeySize);
+        }
+        let storage = match (provider, key.is_some()) {
+            (true, true) => "migration incomplete; both keys present. Retry vault secure",
+            (true, false) => "OS credential store configured; availability not checked",
+            (false, true) => "private file key; use vault secure for OS storage",
+            (false, false) if count == 0 => "no key configured",
+            (false, false) => return Err(VaultError::MissingKey),
+        };
+        directory.current()?;
+        Ok(format!("Vault: {count} entries; {storage}.\n"))
+    }
+
     fn key(
+        &self,
         directory: &platform::Directory,
         create: bool,
     ) -> Result<Zeroizing<Vec<u8>>, VaultError> {
-        if let Some(marker) = directory.read(".provider", 64)? {
-            let marker = std::str::from_utf8(marker.as_slice()).map_err(|_| VaultError::KeySize)?;
-            let account = marker
-                .strip_prefix("os-credential:")
-                .and_then(|value| value.strip_suffix('\n'))
-                .ok_or(VaultError::KeySize)?;
+        if let Some(account) = self.provider_marker(directory)? {
             let provider = crate::credential::Provider::native();
-            let value = provider.get(account).map_err(|_| VaultError::MissingKey)?;
+            let value = provider.get(&account).map_err(|_| VaultError::MissingKey)?;
             let value = value.ok_or(VaultError::MissingKey)?;
             return Self::decode_provider_key(&value);
         }
@@ -404,19 +451,7 @@ impl FileVault {
         crate::state::secure::private_directory(&self.directory, false)?;
         let marker = self.directory.join(".provider");
         let key_path = self.directory.join(".key");
-        let normalized = crate::paths::absolute(&self.directory)?
-            .to_string_lossy()
-            .replace('\\', "/");
-        let normalized = if cfg!(windows) {
-            normalized.to_ascii_lowercase()
-        } else {
-            normalized
-        };
-        let hash = crate::identity::sha256_hex(normalized.as_bytes());
-        let prefix = hash.get(..16).ok_or_else(|| {
-            Error::type_error("Cannot derive a bounded vault credential account.")
-        })?;
-        let account = format!("vault-{prefix}");
+        let account = self.provider_account()?;
         if marker.exists() {
             let saved = crate::state::secure::read(&marker, 64)?
                 .ok_or_else(|| Error::type_error("Vault credential marker disappeared."))?;
@@ -521,7 +556,7 @@ impl FileVault {
         let Some(stored) = directory.read(&entry_name(name), MAX_ENVELOPE_BYTES)? else {
             return Ok(None);
         };
-        let key = Self::key(&directory, false)?;
+        let key = self.key(&directory, false)?;
         let value = decrypt(name, &stored, &key)?;
         directory.current()?;
         Ok(Some(value))
@@ -542,7 +577,7 @@ impl FileVault {
         validate_value(value)?;
         let directory =
             platform::Directory::prepare(&self.directory, true)?.ok_or(VaultError::Directory)?;
-        let key = Self::key(&directory, true)?;
+        let key = self.key(&directory, true)?;
         let stored = encrypt(name, value, &key, &random::<12>()?)?;
         directory.atomic(&entry_name(name), &stored, false)?;
         Ok(())

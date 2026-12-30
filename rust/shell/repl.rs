@@ -2,10 +2,11 @@ use crate::json::Value;
 use crate::shell::banner::banner_for_branch;
 use crate::shell::dispatch::{ParsedLine, is_queue_run};
 use crate::shell::permissions::settle_permission;
+use crate::shell::render::ansi_paint;
 use crate::shell::session::Verbosity;
 use crate::shell::terminal::{
-    InteractiveLineOptions, LiveRunInputGuard, PermissionChoice, ScreenGuard, permission_menu,
-    read_interactive_line, read_interactive_line_with_options, terminal_columns,
+    InteractiveLineOptions, LiveQueue, LiveRunInputGuard, PermissionChoice, ScreenGuard,
+    permission_menu, read_interactive_line, read_interactive_line_with_options, terminal_columns,
 };
 use crate::shell::{
     ShellAction, ShellSession, clean_display, format_banner, format_operator_badges, local_copy,
@@ -20,27 +21,55 @@ pub(super) async fn submit_line(
     raw: &str,
     interactive: bool,
 ) -> Result<(ShellAction, bool), Error> {
+    session.last_line_work = false;
+    let text = session.input_text(raw);
+    let tracked = session.track_submission(&text);
+    let result = submit_parsed_line(session, raw, interactive).await;
+    if tracked {
+        session.observe_submission(&result);
+    }
+    result
+}
+
+async fn submit_parsed_line(
+    session: &mut ShellSession,
+    raw: &str,
+    interactive: bool,
+) -> Result<(ShellAction, bool), Error> {
     let text = session.input_text(raw);
     if is_queue_run(&text) {
         session.check_queue_run()?;
     }
     let line = session.parse_line(&text)?;
+    let assistance = line.settings_assistance();
     let work = line.starts_work(session);
+    session.last_line_work = work && !assistance;
+    let previous =
+        assistance.then(|| (session.display.clone(), session.config.get("llm").cloned()));
     let action = if work {
-        dispatch_work(session, line, interactive).await
+        let taking_head =
+            line.is_queue_run() || (text.trim().is_empty() && !session.pending_confirm);
+        dispatch_work(session, line, interactive, taking_head).await
     } else {
         session.dispatch_parsed(line).await
     };
+    if let Some((display, llm)) = previous {
+        session.display = display;
+        if llm.as_ref() != session.config.get("llm") {
+            session.refresh_model_selection()?;
+        }
+    }
     session.persist_session_warning();
-    Ok((action?, work))
+    Ok((action?, work && !assistance))
 }
 
 async fn dispatch_work(
     session: &mut ShellSession,
     line: ParsedLine<'_>,
     interactive: bool,
+    taking_head: bool,
 ) -> Result<ShellAction, Error> {
-    let queue_run = line.is_queue_run()
+    let queue_run = taking_head
         || session
             .queue_outcome()?
             .as_ref()
@@ -48,10 +77,13 @@ async fn dispatch_work(
             .is_some_and(|outcome| domain::is_text(Some(outcome), "started"));
     session.cancellation = crate::cancel::CancellationSource::default();
     let source = session.cancellation.clone();
-    domain::put(&mut session.display, "state", Value::string("running"))?;
+    session.begin_phase("running")?;
     domain::put(&mut session.display, "seat", Value::Null)?;
-    let live_queue = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    session.live_reader = if interactive {
+    domain::put(&mut session.display, "worktree", Value::Null)?;
+    domain::put(&mut session.display, "lastMeasuredSeat", Value::Null)?;
+    let live_queue = interactive
+        .then(|| std::sync::Arc::new(std::sync::Mutex::new(LiveQueue::new(session, taking_head))));
+    session.live_reader = if let Some(live_queue) = &live_queue {
         LiveRunInputGuard::enter(session, live_queue.clone())?
     } else {
         None
@@ -73,9 +105,12 @@ async fn dispatch_work(
     };
     drop(session.live_reader.take());
     session.cancellation = crate::cancel::CancellationSource::default();
-    session
-        .ask_queue
-        .append(&mut live_queue.lock().unwrap_or_else(|e| e.into_inner()));
+    if let Some(live_queue) = live_queue {
+        live_queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .finish(session);
+    }
     let reason = source.token().reason()?;
     if result.is_err() || reason.is_some() {
         let state = if let Some(reason) = reason.filter(|_| queue_run) {
@@ -112,6 +147,17 @@ async fn dispatch_work(
     }
     source.token().check()?;
     result
+}
+
+fn emit_failure_hint(session: &mut ShellSession) {
+    let Some(hint) = session.take_failure_hint() else {
+        return;
+    };
+    let interactive = std::io::IsTerminal::is_terminal(&std::io::stdin())
+        && std::io::IsTerminal::is_terminal(&std::io::stdout());
+    if interactive {
+        eprintln!("{}", ansi_paint(hint, "dim", session.color));
+    }
 }
 
 async fn settle_repl_permission(session: &mut ShellSession) -> Result<bool, Error> {
@@ -175,12 +221,7 @@ pub async fn run_prompt(
             println!("Using {} permission.", decision.source);
             PermissionChoice::Once
         } else {
-            let options = session
-                .pending_permission
-                .as_ref()
-                .map(crate::shell::permissions::PendingPermission::options)
-                .unwrap_or_default();
-            permission_menu(options)?
+            permission_menu(session.pending_options()?)?
         };
         if !choice.allows() {
             return Err(Error::type_error("Denied. No action taken."));
@@ -244,7 +285,7 @@ pub async fn start_repl_with_prompt(
             "Describe a task or use /help.  /question read-only  /plan preview  /status progress"
         );
         println!(
-            "During work: /steer NOTE  /queue ASK  /stop   |   /verbosity quiet|normal|verbose"
+            "During work: /steer NOTE  /queue ASK  /agents tree  /stop   |   /settings assist"
         );
     }
     let mut initial = initial.map(|text| format!("/ask {text}"));
@@ -276,6 +317,11 @@ pub async fn start_repl_with_prompt(
                 session.queue_paused,
                 color,
             );
+            let prompt = if session.pending_secret.is_some() {
+                "Secret (input hidden, /cancel to abort): ".to_owned()
+            } else {
+                prompt
+            };
             current_prompt = prompt.clone();
             session.bar_lines = bar_lines + usize::from(badge_line.is_some());
             session.tray_visible = true;
@@ -330,6 +376,8 @@ pub async fn start_repl_with_prompt(
             let _ = stdout.flush();
         }
         let mut completed_work = false;
+        let mut cancelled = false;
+        let started = std::time::Instant::now();
         match submit_line(&mut session, &trimmed_line, true).await {
             Ok((ShellAction::Continue(out), work)) => {
                 completed_work = work;
@@ -413,11 +461,15 @@ pub async fn start_repl_with_prompt(
                         .and_then(|()| stdout.flush())
                         .map_err(|e| Error::new("Error", e.to_string()))?,
                     Ok(_) => return Err(Error::type_error("Expected a secret response.")),
-                    Err(error) => eprintln!("{}", session.redact_text(&error.message)?),
+                    Err(error) => {
+                        eprintln!("{}", session.redact_text(&error.message)?);
+                        session.note_failure(&error);
+                    }
                 }
             }
             Ok((ShellAction::Exit, _)) => break,
             Err(err) => {
+                cancelled = err.code == Some("ROSTER_CANCELLED");
                 if session.tray_visible {
                     let _ = stdout.write_all(b"\r\x1b[2K");
                     if session.bar_lines > 0 {
@@ -431,7 +483,10 @@ pub async fn start_repl_with_prompt(
                 let _ = stderr.flush();
             }
         }
-        if !settle_repl_permission(&mut session).await? {
+        session.ring_if_attention(&mut stdout, started.elapsed(), cancelled);
+        let settled = settle_repl_permission(&mut session).await?;
+        emit_failure_hint(&mut session);
+        if !settled {
             continue;
         }
         while completed_work && session.can_drain_queue() && !session.ask_queue.is_empty() {
@@ -445,6 +500,7 @@ pub async fn start_repl_with_prompt(
             );
             let _ = stdout.write_all(banner.as_bytes());
             let _ = stdout.flush();
+            let started = std::time::Instant::now();
             let q_res = submit_line(&mut session, &format!("/ask {next_ask}"), true).await;
             match &q_res {
                 Ok(_) => session.finish_queue_attempt(Ok(()))?,
@@ -456,7 +512,10 @@ pub async fn start_repl_with_prompt(
                         let _ = stdout.write_all(out.as_bytes());
                         let _ = stdout.flush();
                     }
-                    if !settle_repl_permission(&mut session).await? {
+                    session.ring_if_attention(&mut stdout, started.elapsed(), false);
+                    let settled = settle_repl_permission(&mut session).await?;
+                    emit_failure_hint(&mut session);
+                    if !settled {
                         break;
                     }
                 }
@@ -470,6 +529,12 @@ pub async fn start_repl_with_prompt(
                     let _ = stderr
                         .write_all(format!("{}\n", session.redact_text(&err.message)?).as_bytes());
                     let _ = stderr.flush();
+                    session.ring_if_attention(
+                        &mut stdout,
+                        started.elapsed(),
+                        err.code == Some("ROSTER_CANCELLED"),
+                    );
+                    emit_failure_hint(&mut session);
                     break;
                 }
             }

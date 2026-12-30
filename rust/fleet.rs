@@ -215,16 +215,7 @@ pub fn validate_profile(profile: &Value) -> Result<Profile, Error> {
     }
     if let Some(value) = profile.get("api_key_env") {
         let value = domain::string(value)?;
-        if !(1..=64).contains(&value.0.len())
-            || !value
-                .0
-                .first()
-                .is_some_and(|unit| matches!(unit, 65..=90 | 95 | 97..=122))
-            || !value
-                .0
-                .iter()
-                .all(|unit| matches!(unit, 48..=57 | 65..=90 | 95 | 97..=122))
-        {
+        if crate::vault::validate_secret_name(&value).is_err() {
             return Err(Error::type_error(
                 "Fleet api_key_env must be a vault secret name",
             ));
@@ -1403,6 +1394,36 @@ pub fn apply_fleet_hardware(
     Ok((updated, selected, msg))
 }
 
+pub(crate) fn check_profile_binding(
+    config: &Value,
+    profile: &Value,
+    environment: &Value,
+) -> Result<(), Error> {
+    if profile.get("api_key_env").is_some() {
+        return Ok(());
+    }
+    if let Some(key) = configured_key(config, "api_key_env")?.and_then(Value::as_string) {
+        if config.get("llm").is_some_and(|llm| {
+            profile.get("base_url") == llm.get("base_url")
+                && llm.get("api_key_env").and_then(Value::as_string) == Some(key)
+        }) {
+            return Ok(());
+        }
+        let name = key.to_utf8()?;
+        if config::environment_value(environment, &name)?.is_some_and(|value| !value.0.is_empty())
+            || (config::machine_config_root(Some(environment))?.is_some()
+                && crate::vault::FileVault::from_environment(environment)?
+                    .list()?
+                    .contains(&name))
+        {
+            return Err(Error::type_error(
+                "This profile cannot inherit a different source's credential. Configure an explicit fleet api_key_env first.",
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub fn apply_fleet_default(
     config_val: &Value,
     fleet: &Fleet,
@@ -1569,29 +1590,25 @@ pub async fn probe_model_details<T: crate::llm::http::Transport>(
     let mut auth_source = "missing";
     let mut resolved_key = None;
     if authenticate {
-        let key_names = if hostname.contains("aperture") {
+        let key_names = if api_key_env.is_none() && hostname.contains("aperture") {
             vec!["APERTURE_API_KEY".to_owned(), "ROSTER_API_KEY".to_owned()]
         } else {
             vec![api_key_env.unwrap_or("ROSTER_API_KEY").to_owned()]
         };
         for name in key_names {
-            if let Ok(Some(val)) = config::environment_value(&env_value, &name) {
-                if let Ok(s) = val.to_utf8() {
-                    if !s.is_empty() {
-                        auth_source = "env";
-                        resolved_key = Some(s);
-                        break;
-                    }
-                }
-            }
-            if let Ok(vault) = crate::vault::FileVault::from_environment(&env_value) {
-                if let Ok(Some(s)) = vault.get(&name) {
-                    if !s.is_empty() {
-                        auth_source = "vault";
-                        resolved_key = Some(s);
-                        break;
-                    }
-                }
+            let mut source = "env";
+            let value = crate::secrets::resolve_secret(
+                &Text::from(name.as_str()),
+                &env_value,
+                &mut |name| {
+                    source = "vault";
+                    crate::secrets::model_vault_entry(&env_value, name)
+                },
+            )?;
+            if let Some(value) = value {
+                auth_source = source;
+                resolved_key = Some(value.to_utf8()?);
+                break;
             }
         }
     }
@@ -1671,6 +1688,22 @@ pub async fn probe_models<T: crate::llm::http::Transport>(
         .collect()
 }
 
+fn inventory_binding(
+    config: &Value,
+    base_url: &str,
+    profile: Option<&Value>,
+) -> Result<Option<String>, Error> {
+    let configured = config
+        .get("llm")
+        .filter(|llm| domain::is_text(llm.get("base_url"), base_url));
+    profile
+        .and_then(|value| value.get("api_key_env"))
+        .or_else(|| configured.and_then(|llm| llm.get("api_key_env")))
+        .and_then(Value::as_string)
+        .map(Text::to_utf8)
+        .transpose()
+}
+
 pub async fn run_fleet_cli<T: crate::llm::http::Transport>(
     cmd: &FleetCliCommand,
     cwd: &Path,
@@ -1744,6 +1777,8 @@ pub async fn run_fleet_cli<T: crate::llm::http::Transport>(
         }
         FleetCliCommand::Default { id } => {
             let (prev_cfg, cfg_val) = current_cfg()?;
+            let profile = get_profile(&fleet_val, &Value::string(id))?;
+            check_profile_binding(&cfg_val, profile.as_value(), environment)?;
             let (_, formatted_cfg, msg) = apply_fleet_default(&cfg_val, &fleet_val, id)?;
             if cfg_root.join(".git").exists() || cfg_root.join(".gitignore").exists() {
                 settings::ensure_private_files_ignored(&cfg_root, &[settings::Name::Config], token)
@@ -1872,17 +1907,13 @@ pub async fn run_fleet_cli<T: crate::llm::http::Transport>(
                 return Err(Error::new("Error", "Fleet profile ID already exists"));
             }
             let (_, cfg_val) = current_cfg()?;
-            let api_key_env = cfg_val
-                .get("llm")
-                .and_then(|l| l.get("api_key_env"))
-                .and_then(Value::as_string)
-                .and_then(|t| t.to_utf8().ok());
+            let api_key_env = inventory_binding(&cfg_val, base_url, None)?;
             let models = probe_model_details(
                 base_url,
                 transport,
                 Some(environment),
                 api_key_env.as_deref(),
-                true,
+                api_key_env.is_some(),
                 None,
             )
             .await?;
@@ -2007,17 +2038,13 @@ pub async fn run_fleet_cli<T: crate::llm::http::Transport>(
                 .ok_or_else(|| Error::type_error("Fleet profile missing model"))?
                 .to_utf8()?;
             let (prev_cfg, cfg_val) = current_cfg()?;
-            let api_key_env = cfg_val
-                .get("llm")
-                .and_then(|l| l.get("api_key_env"))
-                .and_then(Value::as_string)
-                .and_then(|t| t.to_utf8().ok());
+            let api_key_env = inventory_binding(&cfg_val, &base_url, Some(profile.as_value()))?;
             let models = probe_model_details(
                 &base_url,
                 transport,
                 Some(environment),
                 api_key_env.as_deref(),
-                true,
+                api_key_env.is_some(),
                 None,
             )
             .await?;
@@ -2089,6 +2116,7 @@ pub async fn run_fleet_cli<T: crate::llm::http::Transport>(
             }];
             let mut names = vec![settings::Name::Fleet];
             if matches_default(&cfg_val, profile.as_value()) {
+                check_profile_binding(&cfg_val, &updated_prof, environment)?;
                 let next_cfg = with_profile(&cfg_val, &updated_prof)?;
                 docs.push(settings::Document {
                     name: settings::Name::Config,
@@ -2186,6 +2214,30 @@ mod tests {
     }
 
     #[test]
+    fn inventory_does_not_reuse_a_different_endpoints_credentials() -> Result<(), Error> {
+        let first = "https://first.invalid/v1";
+        let other = "https://other.invalid/v1";
+        let cfg = Value::object(vec![(
+            "llm",
+            Value::object(vec![
+                ("base_url", Value::string(first)),
+                ("api_key_env", Value::string("FIRST_KEY")),
+            ]),
+        )]);
+        assert_eq!(
+            inventory_binding(&cfg, first, None)?.as_deref(),
+            Some("FIRST_KEY")
+        );
+        assert_eq!(inventory_binding(&cfg, other, None)?, None);
+        let profile = Value::object(vec![("api_key_env", Value::string("OTHER_KEY"))]);
+        assert_eq!(
+            inventory_binding(&cfg, other, Some(&profile))?.as_deref(),
+            Some("OTHER_KEY")
+        );
+        Ok(())
+    }
+
+    #[test]
     fn full_request_urls_and_unknown_models_are_not_fleet_profiles() -> Result<(), Error> {
         for url in [
             "http://example.invalid/v1/models/",
@@ -2198,6 +2250,9 @@ mod tests {
             .profiles()
             .first()
             .ok_or_else(|| Error::type_error("Fixture profile missing"))?;
+        let mut invalid = profile.as_value().clone();
+        put(&mut invalid, "api_key_env", Value::string("GITHUB_APP_ID"))?;
+        assert!(validate_profile(&invalid).is_err());
         let mut invalid = profile.as_value().clone();
         put(&mut invalid, "model", Value::string("unknown"))?;
         assert!(validate_profile(&invalid).is_err());

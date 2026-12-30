@@ -124,17 +124,21 @@ impl Provider {
                     .to_owned()
             };
             let store = field("store=") == "available";
-            let passkey = field("passkey=") == "Available" || self.verifier_available();
+            let hello = field("passkey=") == "Available";
+            let passkey = if self.verifier.is_some() {
+                self.verifier_available()
+            } else {
+                hello
+            };
             return Ok(Status {
                 store,
                 passkey,
-                detail: if passkey {
-                    "Windows PasswordVault and Windows Hello are available.".to_owned()
-                } else if store {
-                    "Windows PasswordVault is available; Windows Hello verification is unavailable."
-                        .to_owned()
+                detail: if self.verifier.is_some() {
+                    "An operator verifier is selected instead of Windows Hello.".to_owned()
+                } else if hello {
+                    "Windows Hello is available; availability is not verification.".to_owned()
                 } else {
-                    "Windows PasswordVault is unavailable.".to_owned()
+                    "Windows Hello verification is unavailable.".to_owned()
                 },
             });
         }
