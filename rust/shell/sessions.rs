@@ -410,7 +410,7 @@ impl SessionStore {
             || !selector.bytes().all(|byte| byte.is_ascii_hexdigit())
         {
             return Err(Error::type_error(
-                "Use /session resume ID with at least 8 hexadecimal characters, or latest.",
+                "Use a number from /sessions, an ID with at least 8 hexadecimal characters, or latest.",
             ));
         }
         let mut matches = self
@@ -434,35 +434,48 @@ impl SessionStore {
     }
 }
 
-pub(super) fn format_sessions(records: &[SessionRecord], current: &str) -> String {
-    if records.is_empty() {
-        return "No saved sessions. Start with an Ask or /help.\n".to_owned();
+impl crate::shell::ShellSession {
+    pub(super) fn format_sessions(&self, records: &[SessionRecord]) -> Result<String, Error> {
+        if records.is_empty() {
+            return Ok("No saved sessions. Start with an Ask or /help.\n".to_owned());
+        }
+        let mut output = String::from("Saved sessions (newest first):\n");
+        for (index, record) in records.iter().enumerate() {
+            let updated = i64::try_from(record.updated_at)
+                .ok()
+                .and_then(|value| clock::iso_timestamp(value).ok())
+                .unwrap_or_else(|| "-".to_owned());
+            let updated = updated.get(..16).unwrap_or(&updated).replace('T', " ");
+            let workspace = record
+                .workspace
+                .as_ref()
+                .map(WorkspaceContext::target)
+                .unwrap_or(&record.cwd);
+            let workspace = self.redact_text(&workspace.display().to_string())?;
+            let workspace = Path::new(&workspace);
+            let name = workspace
+                .file_name()
+                .unwrap_or(workspace.as_os_str())
+                .to_string_lossy();
+            let current = if record.id == self.session_id {
+                "[current] "
+            } else {
+                ""
+            };
+            output.push_str(&format!(
+                "  {}. {current}{}\n     {} | {updated} UTC | {} | turns: {} | children: {} | {}\n",
+                index + 1,
+                crate::shell::diagnosis::single_line(&self.redact_text(&record.title)?, 72),
+                record.id.get(..8).unwrap_or(&record.id),
+                record.state,
+                record.turns.len(),
+                record.children.len(),
+                name
+            ));
+        }
+        output.push_str("Resume: /session resume 1   Inspect: /session show 1   List: /sessions\nUse a listed number, ID (8+ hex), or latest. /agents tree shows observed children.\n");
+        Ok(output)
     }
-    let mut output = String::from("Saved sessions (newest first):\n");
-    for record in records {
-        let updated = i64::try_from(record.updated_at)
-            .ok()
-            .and_then(|value| clock::iso_timestamp(value).ok())
-            .unwrap_or_else(|| "-".to_owned());
-        let updated = updated.get(..16).unwrap_or(&updated).replace('T', " ");
-        let workspace = record
-            .workspace
-            .as_ref()
-            .map(|workspace| workspace.target().display().to_string())
-            .unwrap_or_else(|| record.cwd.display().to_string());
-        let current = if record.id == current { " current" } else { "" };
-        output.push_str(&format!(
-            "  {}{current} | {updated} | {} | {} turn(s) | {} child/seat observation(s) | {} | {}\n",
-            record.id.get(..8).unwrap_or(&record.id),
-            record.state,
-            record.turns.len(),
-            record.children.len(),
-            workspace,
-            record.title
-        ));
-    }
-    output.push_str("Use /session resume ID (8+ hex characters) or /sessions --json. /agents tree shows observed child waves.\n");
-    output
 }
 
 pub(super) fn children(display: &Value) -> Vec<SessionChild> {

@@ -64,30 +64,36 @@ fn refuses_native_action(ask: &str, response: &str) -> bool {
 }
 
 fn step_phase(activity: &ToolActivity, planning_only: bool) -> &'static str {
-    if planning_only {
-        return match activity
-            .trace
-            .last()
-            .and_then(|trace| trace.split_whitespace().next())
-        {
-            None => {
-                "Planning only: inspecting repository evidence and choosing a bounded first slice (model decision)"
-            }
-            Some("list_dir" | "read_file" | "search_text" | "git_inspect") => {
-                "Planning only: reviewing repository evidence and shaping the next bounded slice"
-            }
-            _ => "Planning only: reviewing evidence and identifying dependencies or blockers",
-        };
-    }
-    match activity
+    let last = activity
         .trace
         .last()
-        .and_then(|trace| trace.split_whitespace().next())
-    {
+        .and_then(|trace| trace.split_whitespace().next());
+    if planning_only {
+        return match last {
+            None => {
+                "Planning only: choosing a first change to propose (no implementation or tests)"
+            }
+            Some("list_dir") => {
+                "Planning only: reviewing the directory listing to choose files to inspect"
+            }
+            Some("read_file") => {
+                "Planning only: checking the file against the Ask to propose changes and tests"
+            }
+            Some("search_text") => {
+                "Planning only: reviewing search results for affected code and dependencies"
+            }
+            Some("git_inspect" | "run_check") => {
+                "Planning only: reviewing Git information for changes that may affect the plan"
+            }
+            _ => "Planning only: checking dependencies and blockers before proposing a change",
+        };
+    }
+    match last {
         None => "Choosing a plan of action from the Ask and repository evidence (model decision)",
-        Some("list_dir" | "read_file" | "search_text" | "git_inspect") => {
-            "Reviewing repository evidence and choosing the next inspection or change"
-        }
+        Some("list_dir") => "Reviewing the directory listing to choose what to inspect next",
+        Some("read_file") => "Checking the file against the Ask before choosing the next action",
+        Some("search_text") => "Reviewing search results to locate relevant code",
+        Some("git_inspect") => "Reviewing the Git inspection before deciding how to proceed",
         Some("run_check") => {
             "Reviewing check output and deciding whether repair or verification is next"
         }
@@ -195,11 +201,16 @@ impl ShellSession {
         let mut auto_gate_attempts = 0;
         let mut final_text = None;
         let max_turns = input.turn_limit();
+        let mut follow_up = None;
+        let mut step = 0;
         let token = self.cancellation.token();
-        for turn_index in 0..max_turns {
+        while step < max_turns {
             token.check()?;
-            let phase = step_phase(&activity, planning_only);
-            self.agent_phase(turn_index + 1, phase)?;
+            step += 1;
+            let phase = follow_up
+                .take()
+                .unwrap_or_else(|| step_phase(&activity, planning_only));
+            self.agent_phase(step, phase)?;
             self.apply_agent_steering(request_messages(&mut request)?)?;
             compact_nlp_messages(request_messages(&mut request)?, context_max);
             let mut obs = crate::llm::control::NoObserver;
@@ -219,12 +230,8 @@ impl ShellSession {
                             },
                         ),
                     ),
-                    turn_index + 1,
-                    if planning_only {
-                        "Planning"
-                    } else {
-                        "Model decision"
-                    },
+                    step,
+                    phase,
                 )
                 .await
             {
@@ -267,19 +274,27 @@ impl ShellSession {
                 .and_then(domain::items)
                 .filter(|items| !items.is_empty())
             {
+                let before = activity.trace.len();
                 self.run_agent_tools(
                     &input,
                     &mut activity,
                     messages,
                     &res_message,
                     calls,
-                    turn_index,
+                    step - 1,
                 )
                 .await?;
                 if self.pending_permission.is_some() {
                     return Ok(Some(activity.outputs.join("\n")));
                 }
-                if activity.repeats >= 6 || turn_index + 1 == max_turns {
+                if activity.trace.len() == before {
+                    follow_up = Some(if planning_only {
+                        "Planning only: no action ran. Choosing another source or finishing the plan"
+                    } else {
+                        "No action ran. Reviewing the skipped request and choosing another approach"
+                    });
+                }
+                if activity.repeats >= 6 || step == max_turns {
                     if let Some(feedback) = self.completion_feedback(&input, &mut activity).await? {
                         return Err(Error::new("Incomplete", feedback));
                     }
@@ -289,7 +304,7 @@ impl ShellSession {
             }
             let content_opt = message_text(&res_message);
             if domain::is_text(res_finish_reason.as_ref(), "length")
-                && turn_index + 1 < max_turns
+                && step < max_turns
                 && !(input.deliverables.is_empty()
                     && content_opt
                         .as_ref()
@@ -305,15 +320,22 @@ impl ShellSession {
                     ("role", Value::string("user")),
                     (
                         "content",
-                        Value::string(
-                            "Your previous response hit the output token limit (finish_reason=length) because it attempted to generate too many large files in one turn. Emit ONLY ONE write_file tool call per turn and continue with the next remaining file.",
-                        ),
+                        Value::string(if planning_only {
+                            "Your response hit the output token limit. Return a shorter plan with the first change, allowed files and checks. Do not start implementation."
+                        } else {
+                            "Your previous response hit the output token limit (finish_reason=length) because it attempted to generate too many large files in one turn. Emit ONLY ONE write_file tool call per turn and continue with the next remaining file."
+                        }),
                     ),
                 ]));
+                follow_up = Some(if planning_only {
+                    "Planning only: continuing after the model reached its response limit"
+                } else {
+                    "Continuing after the model reached its response limit"
+                });
                 continue;
             }
             if let Some(feedback) = self.completion_feedback(&input, &mut activity).await? {
-                if auto_gate_attempts >= 8 || turn_index + 1 >= max_turns {
+                if auto_gate_attempts >= 8 || step >= max_turns {
                     return Err(Error::new("Incomplete", feedback));
                 }
                 auto_gate_attempts += 1;
@@ -328,6 +350,9 @@ impl ShellSession {
                     ("role", Value::string("user")),
                     ("content", Value::string(&feedback)),
                 ]));
+                follow_up = Some(
+                    "Reviewing a missing deliverable or failed check to decide what to repair",
+                );
                 continue;
             }
             if let Some(ref content) = content_opt
@@ -347,11 +372,12 @@ impl ShellSession {
                 || !activity.files.is_empty()
                 || !input.evidence.is_empty())
         {
-            self.agent_progress(if planning_only {
-                "Preparing a bounded plan from repository evidence and read-only tool results."
+            let phase = if planning_only {
+                "Planning only: preparing the proposed first change from the available evidence"
             } else {
-                "Preparing a final summary from the repository evidence and tool results."
-            });
+                "Preparing the final summary from repository evidence and tool results"
+            };
+            self.report_activity(None, phase)?;
             let grace_req = synthesis_request(&input, request_messages(&mut request)?);
             let mut obs = crate::llm::control::NoObserver;
             let grace_out = match self
@@ -370,12 +396,8 @@ impl ShellSession {
                             },
                         ),
                     ),
-                    max_turns,
-                    if planning_only {
-                        "Preparing the bounded plan"
-                    } else {
-                        "Preparing the final summary"
-                    },
+                    step,
+                    phase,
                 )
                 .await
             {
@@ -410,6 +432,17 @@ fn shell_model_steps_explain_the_actual_phase_and_consume_operator_steering()
     let mut activity = ToolActivity::default();
     assert!(step_phase(&activity, false).contains("plan of action"));
     assert!(step_phase(&activity, true).contains("Planning only"));
+    activity.trace.push("list_dir src".to_owned());
+    assert!(step_phase(&activity, true).contains("directory listing"));
+    activity.trace.push("read_file src/main.rs".to_owned());
+    assert!(step_phase(&activity, true).contains("propose changes and tests"));
+    session.agent_phase(3, step_phase(&activity, true))?;
+    session.report_activity(None, "Action: Reading file src/main.rs\r\nfor review")?;
+    assert_eq!(session.display.get("agentStep"), Some(&Value::Number(3.0)));
+    assert!(domain::is_text(
+        session.display.get("agentPhase"),
+        "Action: Reading file src/main.rs for review"
+    ));
     activity.trace.push("run_check cargo_test".to_owned());
     assert!(step_phase(&activity, false).contains("check output"));
     session

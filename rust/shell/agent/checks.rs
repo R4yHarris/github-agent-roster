@@ -23,6 +23,17 @@ pub(super) struct CheckResult {
     pub(super) output: String,
 }
 
+pub(super) fn check_label(name: &str) -> &str {
+    match name {
+        "cargo" | "cargo_test" => "Cargo tests",
+        "node_build" | "build" => "Node build",
+        "node_test" => "Node tests",
+        "pytest" | "python_test" => "Python tests",
+        "git_status" | "status" => "Git status",
+        _ => name,
+    }
+}
+
 pub(super) fn test_files(
     root: &Path,
     directories: &[&str],
@@ -195,6 +206,11 @@ impl ShellSession {
             timeout: Some(Duration::from_millis(FULL_TEST_TIMEOUT_MS)),
             ..process::Limits::default()
         };
+        let label = check_label(name);
+        self.report_activity(
+            None,
+            &format!("Action: Running {label} in {}", root.display()),
+        )?;
         let result = process::execute(&mut command, limits, Some(&token)).await;
         let (exit_code, captured) = match result {
             Ok(out) => (0, out.captured),
@@ -232,6 +248,11 @@ impl ShellSession {
             },
         };
         token.check()?;
+        let outcome = if exit_code == 0 { "passed" } else { "failed" };
+        self.report_activity(
+            None,
+            &format!("Result: {label} {outcome} (exit {exit_code})."),
+        )?;
         let combined = format!(
             "{}{}{}",
             if warnings.is_empty() {
@@ -272,6 +293,10 @@ async fn project_checks_preserve_exit_status_and_respect_run_test_permissions()
         .await?;
     assert_ne!(status.exit_code, 0);
     assert!(!status.output.is_empty());
+    assert!(crate::domain::is_text(
+        session.display.get("agentPhase"),
+        &format!("Result: Git status failed (exit {}).", status.exit_code),
+    ));
     assert!(
         std::process::Command::new("git")
             .current_dir(&root)
@@ -284,6 +309,10 @@ async fn project_checks_preserve_exit_status_and_respect_run_test_permissions()
         .run_project_check(&root, &ProjectCheck::GitStatus)
         .await?;
     assert_eq!(status.exit_code, 0);
+    assert!(crate::domain::is_text(
+        session.display.get("agentPhase"),
+        "Result: Git status passed (exit 0).",
+    ));
     assert!(status.output.contains(".txt"));
     assert!(!status.output.contains("private-example"));
     crate::domain::put(

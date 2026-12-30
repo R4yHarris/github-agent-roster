@@ -2,7 +2,7 @@ use super::catalog::format_help;
 use crate::Error;
 use crate::json::Value;
 use crate::shell::session::{Verbosity, safe_session_text};
-use crate::shell::sessions::{SessionRecord, child_values, format_sessions};
+use crate::shell::sessions::{SessionRecord, child_values};
 use crate::shell::{ShellAction, ShellSession};
 
 impl ShellSession {
@@ -124,16 +124,16 @@ impl ShellSession {
                     Some("--json") if parts.next().is_none() => true,
                     _ => return Err(Error::type_error("Use /session show ID [--json].")),
                 };
-                let record = self.session_store.resolve(id)?;
+                let record = self.saved_session(id)?;
                 return self.session_detail(&record, json);
             }
             Some("resume") => {
                 let id = parts.next().ok_or_else(|| {
-                    Error::type_error("Use /session resume ID (8+ hex characters or latest).")
+                    Error::type_error("Use /session resume NUMBER|ID|latest. See /sessions.")
                 })?;
                 if parts.next().is_some() {
                     return Err(Error::type_error(
-                        "Use /session resume ID (8+ hex characters or latest).",
+                        "Use /session resume NUMBER|ID|latest. See /sessions.",
                     ));
                 }
                 return self.command_session_resume(id);
@@ -372,11 +372,7 @@ impl ShellSession {
                 )?
             )));
         }
-        let mut output = format_sessions(&list.records, &self.session_id);
-        for warning in list.warnings {
-            output.push_str(&format!("Session history warning: {warning}\n"));
-        }
-        Ok(ShellAction::Continue(self.redact_text(&output)?))
+        Ok(ShellAction::Continue(self.display_sessions(list)?))
     }
 
     fn session_detail(&self, record: &SessionRecord, json: bool) -> Result<ShellAction, Error> {
@@ -470,20 +466,25 @@ impl ShellSession {
                 ));
             }
         }
-        output.push_str(
-            "Use /session resume ID to restore context; no process or seat is restarted.\n",
-        );
+        output.push_str(&format!(
+            "Use /session resume {} to restore context; no process or seat is restarted.\n",
+            record.id
+        ));
         Ok(ShellAction::Continue(self.redact_text(&output)?))
     }
 
     pub(super) fn command_session_resume(&mut self, id: &str) -> Result<ShellAction, Error> {
         let (record, cwd_ready) = self.resume_saved_session(id)?;
         let mut output = format!(
-            "Resumed session {} | {} turn(s) | {} child/seat observation(s).\nNo process or seat was restarted; submit a new Ask to continue.\n",
+            "Resumed session {} | {} turn(s) | {} child/seat observation(s).\n{}\nNo process or seat was restarted; submit a new Ask to continue.\n",
             record.id,
             record.turns.len(),
-            record.children.len()
+            record.children.len(),
+            record.title
         );
+        if !record.children.is_empty() {
+            output.push_str("Use /agents tree to inspect the saved child observations.\n");
+        }
         if !cwd_ready {
             output.push_str("Original cwd is unavailable; the current cwd was preserved.\n");
         }

@@ -97,10 +97,10 @@ pub fn commands() -> &'static [CommandPage] {
             group: "Session",
             usage: "/session [status|list|show ID|resume ID] [--json]",
             description: "Inspect this session, list saved sessions, show one, or restore its conversation/workspace context. Resume never restarts a seat or process; /history remains separate persisted command history.",
-            example: "/session status --json",
+            example: "/session resume 1",
             flags: &[
                 "--json: machine-readable current or saved session snapshot",
-                "resume ID: 8+ hexadecimal characters or latest; no process restart",
+                "show/resume ID: number from the last displayed list, 8+ hexadecimal characters or latest; no process restart",
             ],
             aliases: &["sessions"],
         },

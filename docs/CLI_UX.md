@@ -18,23 +18,27 @@ drafts and plans are not verified code changes.
   Recognized local copies bypass issue intake. For private paths prefer the
   explicit `/copyrepo` command rather than relying on prose recognition.
 
-Interactive startup lists up to eight saved shell sessions, newest first,
-with a short ID, last state, workspace, turn count and observed child count.
+Interactive startup lists up to eight saved shell sessions, newest first.
+Each numbered row starts with the Ask, then shows a short ID, UTC time,
+last state, turn count, observed child count and workspace name.
 An empty list is valid: `No saved sessions. Start with an Ask or /help.`
-Use `/sessions [--json]` for up to 20, `/session show ID [--json]` for one,
-and `/session resume ID` (or `/resume session ID`) to restore its conversation
-and workspace. IDs accept a unique prefix of at least eight hexadecimal
-characters; `latest` is also accepted. Resume never restarts a seat or process,
-restores permissions, or replays queued Asks. Previous process-only sessions
-from before this feature are not backfilled.
+Use `/session show 1` to check the first entry's full paths, last Ask, result
+and observed child seats. `/session resume 1` restores its conversation and
+workspace. Numbers stay tied to the displayed list until `/sessions` refreshes
+it (up to 20 entries). A unique ID prefix of at least eight hexadecimal
+characters or `latest` also works. Resume never restarts a seat or process,
+restores permissions, or replays queued Asks. Older process-only sessions
+are not backfilled.
 
 During a model run, `/status` and `/usage` inspect progress. Say
 `/steer Keep the API unchanged` for the next model decision or coder turn, or
 `/queue Add a usage example` for a separate task. Plain text while busy is
 steering. `/stop` requests cancellation; wait for cleanup before retrying.
-Normal progress names the actual step and tool action, such as choosing a plan
-of action, reading repository evidence, checking permission for Cargo tests,
-or reviewing check output. A model decision is not a claim that `PLAN.md` was
+In a shell Ask, `Step` explains a model decision, `Action` names the tool
+operation or permission check, and `Result` reports how a project check
+ended. For `cargo_test`, choose **4. Allow permanently** to reuse that exact
+check in that repository. See [permissions](PERMISSIONS.md) for passkey
+requirements and revocation. A model decision is not a claim that `PLAN.md` was
 written; file actions name the actual artifact. Fresh unscoped Asks in a Git
 checkout select that checkout and enter read-only planning: Roster inspects
 evidence and proposes a bounded first slice, allowed files and checks; it does

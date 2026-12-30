@@ -1,7 +1,7 @@
 mod delivery;
 mod files;
 
-use super::checks::ProjectCheck;
+use super::checks::{ProjectCheck, check_label};
 use super::context::canonical_tool_call_signature;
 use super::input::TurnInput;
 use super::translation::model_read_only_command;
@@ -122,14 +122,7 @@ fn tool_progress(
         }
         "run_check" => {
             let command = str_arg(args, "command");
-            let label = match command.as_str() {
-                "cargo" | "cargo_test" => "Cargo tests",
-                "node_build" | "build" => "the Node build",
-                "node_test" => "Node tests",
-                "pytest" | "python_test" => "Python tests",
-                "git_status" | "status" => "Git status",
-                _ => command.as_str(),
-            };
+            let label = check_label(&command);
             format!(
                 "Checking permission and preparing {label} in {}",
                 target(&repo)
@@ -141,7 +134,7 @@ fn tool_progress(
                 .next()
                 .is_some_and(|name| name.eq_ignore_ascii_case("PLAN.md")) =>
         {
-            format!("Writing plan file {}", target(&raw))
+            format!("Preparing to write plan file {}", target(&raw))
         }
         "write_file"
             if raw
@@ -149,12 +142,12 @@ fn tool_progress(
                 .next()
                 .is_some_and(|name| name.eq_ignore_ascii_case("TASK.md")) =>
         {
-            format!("Writing task file {}", target(&raw))
+            format!("Preparing to write task file {}", target(&raw))
         }
-        "write_file" => format!("Writing file {}", target(&raw)),
-        "edit_file" => format!("Editing file {}", target(&raw)),
-        "write_report" if raw.is_empty() => "Writing the requested report".to_owned(),
-        "write_report" => format!("Writing report {}", target(&raw)),
+        "write_file" => format!("Preparing to write file {}", target(&raw)),
+        "edit_file" => format!("Preparing to edit file {}", target(&raw)),
+        "write_report" if raw.is_empty() => "Preparing to write the requested report".to_owned(),
+        "write_report" => format!("Preparing to write report {}", target(&raw)),
         "workspace_action" => {
             let operation = str_arg(args, "operation");
             let source = str_arg(args, "source");
@@ -292,9 +285,12 @@ impl ShellSession {
             } else {
                 format!("{call_name} {label_arg}")
             };
-            self.agent_phase(
-                turn_index + 1,
-                &tool_progress(self, call_name, &args_val, input),
+            self.report_activity(
+                None,
+                &format!(
+                    "Action: {}",
+                    tool_progress(self, call_name, &args_val, input)
+                ),
             )?;
             domain::put(
                 &mut self.display,
@@ -567,13 +563,25 @@ impl ShellSession {
                 ("output", Value::string(&result.output)),
             ])
             .json(),
-            Err(error) if error.name == "CheckError" => Value::object(vec![
-                ("status", Value::string("error")),
-                ("recoverable", Value::Boolean(true)),
-                ("repo", Value::string(&target_dir.display().to_string())),
-                ("error", Value::string(&error.message)),
-            ])
-            .json(),
+            Err(error) if error.name == "CheckError" => {
+                if let Err(display_error) = self.report_activity(
+                    None,
+                    &format!(
+                        "Result: {} could not finish. {}",
+                        check_label(check.name()),
+                        error.message
+                    ),
+                ) {
+                    return self.block_tool(display_error);
+                }
+                Value::object(vec![
+                    ("status", Value::string("error")),
+                    ("recoverable", Value::Boolean(true)),
+                    ("repo", Value::string(&target_dir.display().to_string())),
+                    ("error", Value::string(&error.message)),
+                ])
+                .json()
+            }
             Err(error) => self.block_tool(error),
         }
     }
@@ -711,6 +719,10 @@ mod tests {
         assert!(session.blocked_tool.is_none());
         assert!(output.contains("\"recoverable\":true"));
         assert!(output.contains("Cannot run cargo_test"));
+        assert!(
+            crate::shell::clean_display(session.display.get("agentPhase"), "")
+                .starts_with("Result: Cargo tests could not finish.")
+        );
         fs::remove_dir_all(root)?;
         Ok(())
     }
