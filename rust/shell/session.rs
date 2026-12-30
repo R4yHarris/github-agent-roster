@@ -643,6 +643,10 @@ impl ShellSession {
         self.last_ask_file = None;
         self.last_measured_seat = None;
         self.last_finish_reason = None;
+        self.last_failure = None;
+        self.failure_hint_pending = false;
+        self.submitted_line.clear();
+        crate::shell::commands::clear_todos(&mut self.display)?;
         self.issue_cache.clear();
         self.loaded_context_hint_dirs.clear();
         self.pending_permission_ask = None;

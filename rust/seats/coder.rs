@@ -1616,6 +1616,18 @@ impl<T: Transport, O: Observer> Driver<'_, T, O> {
         let mut last_failure_sig: Option<(i32, String)> = None;
         let mut repeat_failure_streak: usize = 0;
         let mut repair_requested = false;
+        let checklist = attempt.workspace().checklist_snapshot()?;
+        if checklist != Value::Null {
+            self.emit(
+                boundary,
+                Value::object(vec![
+                    ("type", Value::string("seat-start")),
+                    ("seat", Value::string("coder")),
+                    ("acceptance", checklist),
+                ]),
+            )
+            .await?;
+        }
         boundary.require_git().await?;
         let validation = boundary.git_validation()?.clone();
         progress.validation = Some(validation.clone());
@@ -1993,6 +2005,10 @@ impl<T: Transport, O: Observer> Driver<'_, T, O> {
                                             Value::object(vec![
                                                 ("type", Value::string("seat-tool")),
                                                 ("seat", Value::string("coder")),
+                                                (
+                                                    "acceptance",
+                                                    attempt.workspace().checklist_snapshot()?,
+                                                ),
                                                 ("name", Value::string("write_file")),
                                                 ("path", Value::string(&target_file)),
                                                 ("id", Value::string(&write_call.id)),
@@ -2453,6 +2469,7 @@ impl<T: Transport, O: Observer> Driver<'_, T, O> {
                         Value::object(vec![
                             ("type", Value::string("seat-tool")),
                             ("seat", Value::string("coder")),
+                            ("acceptance", attempt.workspace().checklist_snapshot()?),
                             ("name", Value::string(&call.name)),
                             (
                                 "path",
@@ -2592,6 +2609,8 @@ impl<T: Transport, O: Observer> Driver<'_, T, O> {
                 }
                 continue;
             }
+            let summary_updates_checks =
+                synth_summary.is_some() || attempt.workspace().source().is_none();
             let summary = synth_summary
                 .or_else(|| {
                     completion
@@ -2608,6 +2627,21 @@ impl<T: Transport, O: Observer> Driver<'_, T, O> {
             }
             if attempt.workspace().source().is_none() {
                 attempt.workspace_close(&summary)?;
+            }
+            if summary_updates_checks {
+                let checklist = attempt.workspace().checklist_snapshot()?;
+                if checklist != Value::Null {
+                    self.emit(
+                        boundary,
+                        Value::object(vec![
+                            ("type", Value::string("seat")),
+                            ("seat", Value::string("coder")),
+                            ("acceptance", checklist),
+                            ("status", Value::string("checking")),
+                        ]),
+                    )
+                    .await?;
+                }
             }
             if let Err(error) = attempt.workspace().require_closed() {
                 progress.correction("checklist", 4)?;
@@ -2728,6 +2762,7 @@ impl<T: Transport, O: Observer> Driver<'_, T, O> {
                 Value::object(vec![
                     ("type", Value::string("seat")),
                     ("seat", Value::string("coder")),
+                    ("acceptance", attempt.workspace().checklist_snapshot()?),
                     ("status", Value::string("finalizing")),
                 ]),
             )

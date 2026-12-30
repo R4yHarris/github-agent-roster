@@ -1137,9 +1137,22 @@ async fn saved_sessions_list_empty_and_resume_context_without_restarting_seats()
             .map(|items| items.len()),
         Some(1)
     );
+    domain::put(
+        &mut second.display,
+        "acceptance",
+        Value::string("prior session"),
+    )?;
+    domain::put(&mut second.display, "checklist", Value::string("1/2"))?;
+    second.note_failure(&crate::Error::new("Error", "prior session failure"));
     let resumed = second
         .dispatch_line(&format!("/session resume {}", &id[..8]))
         .await?;
+    assert_eq!(
+        second.dispatch_line("/todos --json").await?,
+        ShellAction::Continue("{\"checklist\":null}\n".to_owned())
+    );
+    assert_eq!(second.display.get("checklist"), Some(&Value::Null));
+    assert!(second.last_failure.is_none() && !second.failure_hint_pending);
     assert!(
         matches!(resumed, ShellAction::Continue(text) if text.contains("No process or seat was restarted"))
     );

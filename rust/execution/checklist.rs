@@ -5,7 +5,8 @@ use crate::identity::sha256_hex;
 use crate::planning::task;
 use crate::state::redaction;
 
-const STATUSES: &[&str] = &["pending", "in_progress", "done", "blocked"];
+pub(crate) const STATUSES: &[&str] = &["pending", "in_progress", "done", "blocked"];
+const LABEL_LIMIT: usize = 240;
 const TOOLS: &[&str] = &[
     "read_file",
     "write_file",
@@ -27,6 +28,19 @@ fn entries(checklist: &Value) -> Result<&[Value], Error> {
 
 fn terminal(status: &str) -> bool {
     matches!(status, "done" | "blocked")
+}
+
+pub(crate) fn display_label(check: &Text, config: &redaction::Config) -> Result<Text, Error> {
+    let safe = redaction::diagnostic(check, config).to_utf8()?;
+    let clean = crate::ask::strip_vt_and_controls(&safe);
+    let line = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = line.chars().filter(|ch| !ch.is_control());
+    let mut label: String = chars.by_ref().take(LABEL_LIMIT).collect();
+    if chars.next().is_some() {
+        label = label.chars().take(LABEL_LIMIT - 3).collect();
+        label.push_str("...");
+    }
+    Ok(Text::from(label.as_str()))
 }
 
 fn status(item: &Value) -> Result<String, Error> {

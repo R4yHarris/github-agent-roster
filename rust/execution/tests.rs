@@ -1150,6 +1150,26 @@ async fn selected_skills_and_rust_guidance_cannot_be_silently_missing() -> Resul
 }
 
 #[test]
+fn checklist_display_redacts_before_bounding_without_changing_the_obligation() -> Result<(), Error>
+{
+    let config = redaction::Config {
+        environment: Value::object(vec![("API_KEY", Value::string("fixture-secret-value"))]),
+        ..Default::default()
+    };
+    let full = format!(
+        "\x1b[32mCheck\x1b[0m\n{} fixture-secret-value",
+        "\u{1f680}".repeat(226)
+    );
+    let check = Text::from(full.as_str());
+    let label = checklist::display_label(&check, &config)?.to_utf8()?;
+    assert_eq!(label.chars().count(), 240);
+    assert!(label.starts_with("Check ") && label.ends_with("..."));
+    assert!(!label.contains("fixt") && !label.chars().any(char::is_control));
+    assert_eq!(check.to_utf8()?, full);
+    Ok(())
+}
+
+#[test]
 fn continuation_keeps_exact_obligations_and_invalidates_unverified_done() -> Result<(), Error> {
     let fixture = Fixture::new(&["README.md"], false)?;
     let task = Text::from(

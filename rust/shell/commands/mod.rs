@@ -12,6 +12,7 @@ mod recovery;
 mod session;
 mod settings;
 mod status;
+mod todos;
 mod tools;
 mod why;
 mod workspace;
@@ -21,6 +22,7 @@ use crate::shell::{ShellAction, ShellSession};
 use recovery::Checkpoint;
 
 pub(super) use notify::NotifyMode;
+pub(super) use todos::{clear_todos, format_todos, observe_todos};
 
 pub use catalog::{
     COMMAND_GROUPS, CommandPage, canonical_command, commands, complete_command, format_help,
@@ -53,6 +55,7 @@ enum Verb {
     Context,
     Usage,
     Status,
+    Todos,
     Agents,
     Model,
     Effort,
@@ -138,6 +141,7 @@ impl<'a> Command<'a> {
             "context" => Verb::Context,
             "usage" => Verb::Usage,
             "status" => Verb::Status,
+            "todos" => Verb::Todos,
             "agents" => Verb::Agents,
             "model" => Verb::Model,
             "effort" => Verb::Effort,
@@ -255,6 +259,11 @@ impl ShellSession {
             Verb::Context => self.command_context(args),
             Verb::Usage => self.command_usage(args),
             Verb::Status => self.command_status(args).await,
+            Verb::Todos => Ok(ShellAction::Continue(format_todos(
+                &self.display,
+                args,
+                &self.redaction_config()?,
+            )?)),
             Verb::Agents => self.command_agents(args),
             Verb::Model => self.command_model(args).await,
             Verb::Effort => self.command_effort(args),

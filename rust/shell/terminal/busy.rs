@@ -260,6 +260,9 @@ impl LiveInput<'_> {
         if matches!(name, "/agents" | "/processes") {
             return self.snapshot().live_agents(args);
         }
+        if name == "/todos" {
+            return crate::shell::commands::format_todos(self.display, args, self.config);
+        }
         if trimmed == "/status" {
             let phase = clean_display(self.display.get("agentPhase"), "");
             let step = clean_display(self.display.get("agentStep"), "-");
@@ -331,7 +334,7 @@ impl LiveInput<'_> {
             || note.is_empty()
             || note.len() > 2048
         {
-            return Ok("[Busy] Use /steer TEXT (max 2048 bytes), /queue TEXT, /agents tree, /status or /stop.\n".to_owned());
+            return Ok("[Busy] Use /steer TEXT (max 2048 bytes), /queue TEXT, /todos, /agents tree, /status or /stop.\n".to_owned());
         }
         let mut guard = self
             .steering_inbox
@@ -678,14 +681,58 @@ mod tests {
             .route(line)
             .ok_or_else(|| "missing live response".into())
         };
+        assert_eq!(inspect("/todos --json")?, "{\"checklist\":null}\n");
+        let checks = Value::object(vec![
+            ("done", Value::Number(1.0)),
+            ("total", Value::Number(4.0)),
+            (
+                "items",
+                Value::Array(
+                    ["done", "in_progress", "blocked", "pending"]
+                        .iter()
+                        .enumerate()
+                        .map(|(i, status)| {
+                            Value::object(vec![
+                                ("id", Value::Number((i + 1) as f64)),
+                                ("status", Value::string(status)),
+                                (
+                                    "check",
+                                    Value::string("Review \x1b[31mprivate-example\x1b[0m\nhere"),
+                                ),
+                                ("evidence", Value::string("internal only")),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
+        ]);
         observer
             .emit(Value::object(vec![
                 ("type", Value::string("seat-tool")),
                 ("seat", Value::string("coder")),
+                ("acceptance", checks),
                 ("name", Value::string("run_test")),
                 ("worktree", Value::string(r"D:\private-example\issue-42")),
             ]))
             .await?;
+        let todos = inspect("/todos")?;
+        assert!(todos.contains("Coder checks: 1/4 done") && todos.contains("not a review verdict"));
+        for expected in [
+            "1. [done]",
+            "2. [in progress]",
+            "3. [blocked]",
+            "4. [pending]",
+        ] {
+            assert!(
+                todos.contains(&format!("{expected} Review [redacted] here")),
+                "{todos}"
+            );
+        }
+        assert_eq!(inspect("/todos clear")?, "Use /todos [--json].\n");
+        assert_eq!(
+            shared.lock().map_err(|_| "lock")?.get("checklist"),
+            Some(&Value::string("1/4"))
+        );
         let tree = inspect("/agents tree")?;
         for expected in [
             "Active: coder | testing",
@@ -707,6 +754,22 @@ mod tests {
                 ("seat", Value::string("reviewer")),
             ]))
             .await?;
+        let report = inspect("/todos --json")?;
+        for sensitive in ["private-example", "internal only", "evidence", "\\u001b"] {
+            assert!(!report.contains(sensitive) && !todos.contains(sensitive));
+        }
+        let report = crate::json::parse(&Text::from(report.trim()))?;
+        let checks = report.get("checklist").ok_or("missing checks")?;
+        assert_eq!(domain::safe_integer(checks.get("done")), Some(1));
+        let rows = checks
+            .get("items")
+            .and_then(domain::items)
+            .ok_or("missing items")?;
+        assert_eq!(rows.len(), 4);
+        assert!(domain::is_text(
+            rows.get(1).and_then(|row| row.get("status")),
+            "in_progress"
+        ));
         let json = inspect("/processes --json")?;
         assert!(!json.contains("private-example") && !json.contains("\"pid\""));
         let parsed = crate::json::parse(&Text::from(json.trim()))?;

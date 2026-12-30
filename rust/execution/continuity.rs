@@ -18,6 +18,7 @@ pub struct Workspace {
     source: Option<String>,
     snapshot: evidence::Snapshot,
     checklist: Value,
+    checklist_labels: Vec<Text>,
     observations: Vec<Value>,
     notices: Vec<Value>,
     next_id: u64,
@@ -70,6 +71,15 @@ impl Workspace {
         } else {
             boundary.document().acceptance_checks.clone()
         };
+        let checklist_enabled = enabled || boundary.document().files_allowed.len() != 1;
+        let checklist_labels = if checklist_enabled {
+            checks
+                .iter()
+                .map(|check| checklist::display_label(check, boundary.redaction()))
+                .collect::<Result<_, _>>()?
+        } else {
+            Vec::new()
+        };
         let mut workspace = Self {
             task: boundary.task().clone(),
             authority: boundary.authority_digest(),
@@ -78,11 +88,12 @@ impl Workspace {
             source,
             snapshot,
             checklist: checklist::create(&checks, enabled),
+            checklist_labels,
             observations: Vec::new(),
             notices: Vec::new(),
             next_id: 1,
             enabled,
-            checklist_enabled: enabled || boundary.document().files_allowed.len() != 1,
+            checklist_enabled,
             version,
         };
         if let Some(capsule) = capsule {
@@ -218,6 +229,28 @@ impl Workspace {
     pub fn checklist(&self) -> &Value {
         &self.checklist
     }
+
+    pub(crate) fn checklist_snapshot(&self) -> Result<Value, Error> {
+        let entries = items(required(&self.checklist, "items")?)?;
+        if !self.checklist_enabled || entries.is_empty() {
+            return Ok(Value::Null);
+        }
+        if entries.len() != self.checklist_labels.len() {
+            return Err(denied("Acceptance checklist no longer matches the task"));
+        }
+        let mut snapshot = checklist::progress(&self.checklist)?;
+        let mut rows = Vec::with_capacity(entries.len());
+        for (entry, label) in entries.iter().zip(&self.checklist_labels) {
+            rows.push(Value::object(vec![
+                ("id", required(entry, "id")?.clone()),
+                ("status", required(entry, "status")?.clone()),
+                ("check", Value::String(label.clone())),
+            ]));
+        }
+        domain::put(&mut snapshot, "items", Value::Array(rows))?;
+        Ok(snapshot)
+    }
+
     pub fn observations(&self) -> &[Value] {
         &self.observations
     }

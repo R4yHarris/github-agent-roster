@@ -186,6 +186,11 @@ async fn shell_session_dispatcher_banner_and_tray_block_work_end_to_end() -> Res
 
     let help_act = session.dispatch_line("/help").await?;
     assert!(matches!(help_act, ShellAction::Continue(ref s) if s.contains("Commands:\n")));
+    assert!(format_help("todos").is_some_and(|help| help.starts_with("Usage: /todos [--json]")));
+    assert!(
+        matches!(session.dispatch_line("/todos").await?, ShellAction::Continue(s) if s.contains("No coder checklist observed"))
+    );
+    assert!(session.dispatch_line("/todos --clear").await.is_err());
 
     let status_act = session.dispatch_line("/status").await?;
     assert!(matches!(status_act, ShellAction::Continue(ref s) if s.contains("State: idle\n")));
@@ -312,7 +317,39 @@ async fn shell_session_dispatcher_banner_and_tray_block_work_end_to_end() -> Res
         ShellAction::Continue("#42 | Add status | coder | idle | issue-42\n".to_owned())
     );
     assert!(session.dispatch_line("/resume 42 --green").await.is_err());
+    let snapshot = Value::object(vec![
+        ("done", Value::Number(0.0)),
+        ("total", Value::Number(1.0)),
+        (
+            "items",
+            Value::Array(vec![Value::object(vec![
+                ("id", Value::Number(1.0)),
+                ("status", Value::string("pending")),
+                ("check", Value::string("Previous run")),
+            ])]),
+        ),
+    ]);
+    super::commands::observe_todos(&mut session.display, &snapshot)?;
+    let (shown, work) = super::repl::submit_line(&mut session, "/todos", false).await?;
+    assert!(
+        !work
+            && matches!(shown, ShellAction::Continue(text) if text.contains("1. [pending] Previous run"))
+    );
+    assert!(
+        super::repl::submit_line(&mut session, "/question", false)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        session.dispatch_line("/todos --json").await?,
+        ShellAction::Continue("{\"checklist\":null}\n".to_owned())
+    );
+    super::commands::observe_todos(&mut session.display, &snapshot)?;
     let resume_act = session.dispatch_line("/resume 42").await?;
+    assert_eq!(
+        session.dispatch_line("/todos --json").await?,
+        ShellAction::Continue("{\"checklist\":null}\n".to_owned())
+    );
     assert_eq!(
         resume_act,
         ShellAction::Continue("Resumed local issue #42 (idle).\n".to_owned())

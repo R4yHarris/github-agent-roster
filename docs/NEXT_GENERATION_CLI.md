@@ -58,7 +58,7 @@ documents its CLI as no longer actively maintained.
 | Pattern | Harnesses documenting it | Roster decision and status |
 | --- | --- | --- |
 | Headless JSON output | 11 or more | **Working:** `--json` on the read-only inspection commands that list it in the catalog; `/tools` and `/why` add it. **Rejected:** Cline's one-shot default auto-approval and OpenHands' always-approving headless mode; Roster fails closed without a terminal. **Deferred:** streamed JSONL run events until there is a stable event schema. |
-| MCP server management | 9 or more | **Deferred:** FEATURE_SPEC section 7 forbids network tool execution from the shell and policy is human-owned. `/tools` states the exact native tool set so absence is visible, not implied. |
+| MCP server management | 9 or more | **Deferred:** FEATURE_SPEC 5.4 makes Internet access opt-in. External tools need a native execution and permission boundary. `/tools` lists only the available native tools. |
 | File-change rewind | 8 or more | **Deferred:** `/checkpoints` inspects records; `/rewind` and `/undo` stay unavailable until restore runs behind the native tool boundary. Restoring files from the shell without that boundary would bypass containment. |
 | Plan mode before approval | 8 or more | **Working:** `/plan` previews without executing and `/question` is read-only. **Deferred:** editing or commenting on the plan before approval. |
 | Lifecycle hooks | 7 or more | **Rejected for now:** user hooks run arbitrary commands outside the permission gate and policy is human-owned. |
@@ -67,9 +67,37 @@ documents its CLI as no longer actively maintained.
 | Instruction bootstrap (`/init`) | 5 or more | **Partial:** `roster init` exclusively creates `roster.config.example.yml` and `ROSTER-POLICY-NOTE.md`; it does not generate repository instructions with a model. |
 | Inspect edits in-terminal (`/diff`) | 4 or more | **Working:** filename-only Git diff in the issue worktree; no file bodies. These are post-edit views, not pre-apply review. |
 | Completion and attention alerts | 2 or more | **Added:** `/notify` rings one terminal bell when a run needs a human. Silence while healthy, per FEATURE_SPEC 5.7. |
-| Visible task checklist | 2 | **Deferred:** `TASK.md` and `/plan` are the durable record; a second checklist would duplicate it. |
+| Visible task checklist | 2 | **Working:** `/todos` and the rail project the coder's existing acceptance checks. No second editable list or scheduler. |
 | Spend limits | 2 | **Partial:** `llm.max_requests` and the turn budgets cap work; there is no currency limit because endpoint prices are often unknown. |
 | Accessible pre-apply diff | 1 | **Partial:** every write is gated and named before it happens; a screen-reader diff view is not claimed. |
+
+### Acceptance progress
+
+At `steer>` during a run or `roster>` afterwards, type `/todos` and press
+Enter. The response stays in scrollback. The live prompt remains available
+for steering; the command never becomes a note or queued Ask.
+
+```text
+Coder checks: 1/3 done (last observed, not a review verdict)
+1. [done] Preserve the existing response format.
+2. [in progress] Return an empty list on first use.
+3. [pending] Cover a saved session with the same name.
+```
+
+- The rail shows the done/total count. `blocked` is not done. A source edit
+  can reopen checks backed by older evidence. A fresh coder context starts
+  with its actual restored obligations. Use `/status` for review, even at 3/3.
+- `/todos --json` returns `checklist` with `done`, `total` and `items`.
+  Each item contains only `id`, `status` (`pending`, `in_progress`, `done`
+  or `blocked`) and `check` (redacted, single line, at most 240 characters).
+  The full task and private evidence are not changed or printed.
+- Without an observed checklist the response is `No coder checklist observed
+  for this run. Use /status for the current phase.` or `{"checklist":null}`.
+  Single-file runs with evidence tracking off do not track a checklist.
+  Other arguments print `Use /todos [--json].`
+- The projection is process-only. New work, a new delivery, `/resume N` or
+  saved-session resume clears it. Inspecting progress does not call a model,
+  execute a tool, change a task or authorize any action.
 
 ### Tool visibility
 
@@ -158,8 +186,9 @@ Next:
 - After a failed line in an interactive terminal the shell prints one dim line,
   `Run /why for the cause and next steps.`, plain under `NO_COLOR`. It is not
   printed for usage errors, non-TTY runs or one-shot prompts.
-- The record is process-only and never saved with the session. While a run is
-  active, `/why` gives the same busy message as other idle-only commands.
+- The record is process-only, never saved with the session and cleared on
+  saved-session resume. While a run is active, `/why` gives the same busy
+  message as other idle-only commands.
 - Classification is by error code, typed error name, then message text, so a
   reworded error can fall into the generic Internal category; the Evidence line
   always shows the real message.
@@ -454,6 +483,10 @@ Next:
 - Real Windows ConPTY: queue recall, Ctrl+J multiline input, last-Ask
   inspection/reuse, FIFO queue blockers and outcomes, registered child worktree
   inspection, settings explain JSON/text, and sensitive OpenShell setting denial.
+- Windows ConPTY with a loopback model and disposable Git repository:
+  `/todos` text and JSON while the native coder moves from pending to active
+  to done, reopens a check after an edit, and completes it again. Verify the
+  count, review handoff, applied file, idle view and reset on the next Ask.
 - Real Windows ConPTY for the 2026-12-29 increment: `/tools` text, JSON and
   usage error; `/notify` bell counts (zero for healthy and read-only lines,
   exactly one for failure, permission wait and model error, none when off or

@@ -230,6 +230,7 @@ impl ShellSession {
         self.last_worktree = Some(wt);
         self.last_issue = Some(number);
         self.last_task = Some(format!("issue-{number}"));
+        super::clear_todos(&mut self.display)?;
         let state = clean_display(info.get("state"), "idle");
         let _ = domain::put(&mut self.display, "issue", Value::Number(number as f64));
         let _ = domain::put(&mut self.display, "state", Value::string(&state));
