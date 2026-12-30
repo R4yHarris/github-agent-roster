@@ -275,6 +275,12 @@ pub async fn start_repl_with_prompt(
         .map_err(|e| Error::new("Error", e.to_string()))?;
 
     if std::io::stdout().is_terminal() {
+        match session.startup_access() {
+            Ok(access) => println!("{access}"),
+            Err(_) => {
+                eprintln!("Access status unavailable. Check /auth status and /passkey status.")
+            }
+        }
         match session.startup_sessions() {
             Ok(output) => print!("{output}"),
             Err(error) => eprintln!(

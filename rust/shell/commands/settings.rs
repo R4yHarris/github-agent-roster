@@ -17,6 +17,8 @@ use crate::update::run_self_update;
 use crate::{Error, arguments, domain};
 use std::path::PathBuf;
 
+mod catalog;
+
 struct ConfigChange {
     setting: ConfigSetting,
     target: Option<(PathBuf, Option<Text>)>,
@@ -25,7 +27,7 @@ struct ConfigChange {
 enum SettingChange {
     Config(ConfigChange),
     Profile(crate::fleet::Profile),
-    Hardware {
+    Fleet {
         root: PathBuf,
         previous: Text,
         updated: Text,
@@ -35,16 +37,18 @@ enum SettingChange {
     Verbosity(Verbosity),
 }
 
-const PROPOSAL_USAGE: &str = "Use /settings propose KEY VALUE for profile, hardware ID:SKU, model, effort, context.budget, execution limits, statusbar, debug, verbosity or openshell.enabled. One change per approval; no secrets, URLs or commands.";
+const PROPOSAL_USAGE: &str = "Use /settings propose KEY VALUE. See /settings list for supported values. One change per approval; no secrets, URLs or commands.";
 
 const SETTINGS_GUIDE: &str = "\
 Settings setup (offline; nothing changed)
-  Inspect       /settings explain KEY  |  /settings path  |  /config
+  Inspect       /settings list [GROUP|KEY]  |  /settings explain KEY  |  /settings path
   Model source  /fleet list  |  /fleet use ID  |  /model ID --save
   Hardware      /fleet hardware ID SKU  |  /help fleet  |  roster onboard --discover
+  Capacity      /settings propose fleet.context_max ID:N  |  /settings list fleet
   Reasoning     /effort l|m|h|x|none  |  /settings set context.budget N
   Limits        /settings propose KEY N: llm.max_requests, llm.request_timeout_ms,
                 planner.turn_budget, seat.turn_budget, seat.max_attempts, seat.task_timeout_ms
+  Execution     /settings list seat  |  /settings list start
   Display       /statusbar on|off  |  /verbosity quiet|normal|verbose  |  /debug status
   Alerts        /notify status|attention|all|off|test  (one bell; text stays on the rail)
   Work          /queue list  |  /steer list  |  /agents tree  |  /sessions
@@ -62,6 +66,9 @@ impl ShellSession {
         }
         if let Some(request) = raw_args.strip_prefix("assist ") {
             return self.assist_setting(request.trim()).await;
+        }
+        if raw_args.split_ascii_whitespace().next() == Some("list") {
+            return catalog::list(raw_args);
         }
         if raw_args == "path" || raw_args.starts_with("set ") {
             return self.command_config(raw_args).await;
@@ -84,7 +91,7 @@ impl ShellSession {
         }
         if !matches!(raw_args, "" | "status" | "--json" | "status --json") {
             return Err(Error::type_error(
-                "Use /settings [status|path|explain KEY|set KEY VALUE|propose KEY VALUE|assist REQUEST] [--json].",
+                "Use /settings [status|list [GROUP|KEY]|path|explain KEY|set KEY VALUE|propose KEY VALUE|assist REQUEST] [--json].",
             ));
         }
         let effective = self.effective_settings()?;
@@ -137,6 +144,14 @@ impl ShellSession {
             || self.redact_text(request)? != request
             || !crate::shell::safe_history_line(request, Some(&self.environment), false)
             || request.contains("://")
+            || request.contains('\\')
+            || request.split_whitespace().any(|word| {
+                let lower = word.to_ascii_lowercase();
+                lower.starts_with('/')
+                    || [".pfx", ".key", ".env", "api_key=", "secret="]
+                        .iter()
+                        .any(|marker| lower.contains(marker))
+            })
         {
             return Err(Error::type_error(
                 "Use a nonsecret, single-line settings request of at most 1024 bytes. Use /settings assist for dedicated setup commands.",
@@ -147,16 +162,16 @@ impl ShellSession {
                 "No model configured. Use /settings assist for offline guidance or roster onboard to set up a source.",
             ));
         }
-        let input = text_request(
-            "Translate the user's settings request into exactly one line: propose KEY VALUE. Keys: profile (existing ID supplied by the user), hardware (ID:SKU supplied by the user), model (public ID supplied by the user), effort (l/m/h/x/none), context.budget (positive integer characters), llm.max_requests, llm.request_timeout_ms, planner.turn_budget, seat.turn_budget, seat.max_attempts, seat.task_timeout_ms (positive integers), statusbar or debug (on/off), verbosity (quiet/normal/verbose), openshell.enabled (true/false). If unclear, unsupported, or asking about security, setup, hardware inventory or credentials, return only: help TOPIC. Topics: settings, fleet, model, auth, identity, vault, passkey, permissions, directory, doctor, update, queue, agents, steer, session. No prose, shell commands, secrets or extra fields.",
-            request,
-        );
+        let input = text_request(&catalog::instructions(), request);
         self.agent_phase(
             1,
             "Preparing one settings proposal; no project files or history sent",
         )?;
         let response = self.complete_text(TextTask::Settings, &input).await?
             .ok_or_else(|| Error::type_error("No complete settings response. Nothing changed; use /settings assist for offline guidance."))?;
+        if let Some(key) = response.strip_prefix("guide ") {
+            return catalog::guide(key);
+        }
         if let Some(topic) = response.strip_prefix("help ") {
             if matches!(
                 topic,
@@ -257,7 +272,16 @@ impl ShellSession {
         json: bool,
     ) -> Result<ShellAction, Error> {
         let value = match setting {
-            SettingKey::Limit(field) => self.limit_value(field),
+            SettingKey::Limit(_)
+            | SettingKey::StartBase
+            | SettingKey::StartSync
+            | SettingKey::EvidenceWorkspace => self.private_setting_value(setting),
+            SettingKey::FleetLimit(field) => self
+                .fleet_profile_id
+                .as_ref()
+                .and_then(|_| self.config.get("llm")?.get(field.strip_prefix("fleet.")?))
+                .cloned()
+                .unwrap_or(Value::Null),
             SettingKey::QueueCount => self
                 .effective_settings()?
                 .get("queue")
@@ -364,12 +388,44 @@ impl ShellSession {
         Ok(Value::string(&self.redact_text(&safe)?))
     }
 
-    fn limit_value(&self, field: &str) -> Value {
-        field
+    fn private_setting_value(&self, key: SettingKey) -> Value {
+        let value = key
+            .canonical()
             .split_once('.')
-            .and_then(|(group, key)| self.config.get(group)?.get(key))
-            .cloned()
-            .unwrap_or(Value::Null)
+            .and_then(|(group, name)| self.config.get(group)?.get(name));
+        match (key, value) {
+            (SettingKey::StartBase, None) => Value::string("trunk"),
+            (SettingKey::StartBase, Some(_))
+                if !domain::is_text(value, "current") && !domain::is_text(value, "trunk") =>
+            {
+                Value::string("(custom ref)")
+            }
+            (SettingKey::StartSync, None) => Value::string("fetch"),
+            _ => value.cloned().unwrap_or(Value::Null),
+        }
+    }
+
+    fn check_setting_source(&self, field: &str) -> Result<(), Error> {
+        if self.fleet_profile_id.is_some()
+            && matches!(field, "llm.context_max" | "llm.request_timeout_ms")
+        {
+            return Err(Error::type_error(
+                "A fleet source is selected. Use /settings list fleet for per-profile limits.",
+            ));
+        }
+        let variable = match field {
+            "start.base" => "ROSTER_START_BASE",
+            "start.sync" => "ROSTER_START_SYNC",
+            "llm.request_timeout_ms" => "ROSTER_LLM_REQUEST_TIMEOUT_MS",
+            "seat.task_timeout_ms" => "ROSTER_TASK_TIMEOUT_MS",
+            _ => return Ok(()),
+        };
+        if crate::config::environment_value(&self.environment, variable)?.is_some() {
+            return Err(Error::type_error(format!(
+                "{variable} overrides {field}. Remove the override and restart before changing this setting."
+            )));
+        }
+        Ok(())
     }
 
     pub(super) fn fleet_settings_root(&self) -> Result<PathBuf, Error> {
@@ -411,15 +467,26 @@ impl ShellSession {
         let key = SettingKey::parse(key).ok_or_else(|| Error::type_error(PROPOSAL_USAGE))?;
         let mut current = clean_display(self.effective_settings()?.get(key.canonical()), "-");
         let (change, field, scope) = match key {
-            SettingKey::Limit(field) => {
-                let mut config = crate::config::defaults()?.as_value().clone();
-                change_config_value(&mut config, field, value)?;
-                crate::config::parse(&crate::config::format(&config)?)?;
-                current = clean_display(Some(&self.limit_value(field)), "default");
+            SettingKey::Limit(_)
+            | SettingKey::EvidenceWorkspace
+            | SettingKey::StartBase
+            | SettingKey::StartSync => {
+                let field = key.canonical();
+                self.check_setting_source(field)?;
                 let (root, previous) = self.config_target()?;
+                let mut config = match previous.as_ref() {
+                    Some(source) => crate::config::parse(source)?,
+                    None => crate::config::defaults()?,
+                }
+                .as_value()
+                .clone();
+                change_config_value(&mut config, field, value)?;
+                crate::config::format(&config)?;
+                current = clean_display(Some(&self.private_setting_value(key)), "default");
                 let scope = format!(
-                    "Session and private config: {}. Applies to future work.",
-                    root.join(".roster").join("config.yml").display()
+                    "Session and private config: {}. Applies to future work. {}",
+                    root.join(".roster").join("config.yml").display(),
+                    key.note().unwrap_or("")
                 );
                 (
                     SettingChange::Config(ConfigChange {
@@ -433,10 +500,10 @@ impl ShellSession {
                     scope,
                 )
             }
-            SettingKey::Hardware => {
-                let (id, sku) = value
-                    .split_once(':')
-                    .ok_or_else(|| Error::type_error("Use /settings propose hardware ID:SKU."))?;
+            SettingKey::Hardware | SettingKey::FleetLimit(_) => {
+                let (id, proposed) = value.split_once(':').ok_or_else(|| {
+                    Error::type_error("Use ID:SKU for hardware or ID:N for fleet limits.")
+                })?;
                 crate::fleet::validate_id(Some(&Value::string(id)))?;
                 let root = self.fleet_settings_root()?;
                 let previous =
@@ -445,23 +512,38 @@ impl ShellSession {
                             Error::type_error("No private fleet. Use /fleet add first.")
                         })?;
                 let fleet = crate::fleet::parse(&previous)?;
-                current = hardware_label(
-                    crate::fleet::get_profile(&fleet, &Value::string(id))?.as_value(),
-                );
-                let (updated, _, message) = crate::fleet::apply_fleet_hardware(&fleet, id, sku)?;
+                let profile = crate::fleet::get_profile(&fleet, &Value::string(id))?.as_value();
+                let (updated, message) = if let SettingKey::FleetLimit(field) = key {
+                    let name = field
+                        .strip_prefix("fleet.")
+                        .ok_or_else(|| Error::type_error("Invalid fleet limit."))?;
+                    current = format!("{id}:{}", clean_display(profile.get(name), "default"));
+                    let updated = crate::fleet::apply_fleet_limit(&fleet, id, name, proposed)?;
+                    (
+                        updated,
+                        format!(
+                            "Declared {name} for {id}: {proposed}. Endpoint unchanged. Reselect the profile to refresh this session.\n"
+                        ),
+                    )
+                } else {
+                    current = hardware_label(profile);
+                    let (updated, _, message) =
+                        crate::fleet::apply_fleet_hardware(&fleet, id, proposed)?;
+                    (updated, message)
+                };
                 let scope = format!(
-                    "Declared hardware in {}. Endpoint unchanged; reselect the profile to refresh this session.",
+                    "Declared fleet metadata in {}. Endpoint unchanged; reselect the profile to refresh this session.",
                     root.join(".roster").join("fleet.yml").display()
                 );
                 let updated = crate::fleet::format(&updated.as_value())?;
                 (
-                    SettingChange::Hardware {
+                    SettingChange::Fleet {
                         root,
                         previous,
                         updated,
                         message,
                     },
-                    "hardware",
+                    key.canonical(),
                     scope,
                 )
             }
@@ -508,6 +590,7 @@ impl ShellSession {
                 )
             }
             SettingKey::Statusbar
+            | SettingKey::Notify
             | SettingKey::Debug
             | SettingKey::ContextBudget
             | SettingKey::Effort
@@ -538,7 +621,14 @@ impl ShellSession {
         };
         if matches!(
             key,
-            SettingKey::Profile | SettingKey::Hardware | SettingKey::OpenShell
+            SettingKey::Profile
+                | SettingKey::Hardware
+                | SettingKey::OpenShell
+                | SettingKey::FleetLimit(_)
+                | SettingKey::Limit("seat.scope_expansion" | "llm.context_max")
+                | SettingKey::StartBase
+                | SettingKey::StartSync
+                | SettingKey::EvidenceWorkspace
         ) {
             self.require_passkey()?;
         }
@@ -555,7 +645,7 @@ impl ShellSession {
             ));
         }
         let result = match change {
-            SettingChange::Hardware {
+            SettingChange::Fleet {
                 root,
                 previous,
                 updated,
@@ -704,7 +794,7 @@ impl ShellSession {
             change_config_value(&mut next, setting.field, value)?;
             save_reviewed_config_value(&root, setting.field, value, previous, Some(&token)).await?;
             self.config = next;
-            if setting.field == "effort" {
+            if matches!(setting.field, "effort" | "llm.context_max") {
                 self.refresh_model_selection()?;
             }
             ""
@@ -873,9 +963,8 @@ impl ShellSession {
                 let api_key_name = self
                     .api_key_env()
                     .unwrap_or_else(|| "ROSTER_API_KEY".to_owned());
-                let has_vault_key = crate::vault::FileVault::from_environment(&self.environment)?
-                    .list()?
-                    .contains(&api_key_name);
+                let vault = crate::vault::FileVault::from_environment(&self.environment)?;
+                let has_vault_key = vault.list()?.contains(&api_key_name);
                 let has_env_key =
                     crate::config::environment_value(&self.environment, &api_key_name)?
                         .is_some_and(|key| !key.0.is_empty());
@@ -887,8 +976,9 @@ impl ShellSession {
                     format!("{api_key_name} (unset; use `/auth token {api_key_name}`)")
                 };
                 Ok(format!(
-                    "Authentication & Credential Status: offline\n- GitHub App Publisher: {app_status}\n- Human CLI credentials never authorize publication.\n- Active LLM Credential: {llm_key_status}\n- {}\n",
-                    self.passkey_status()?
+                    "Authentication & Credential Status: offline\n- GitHub App Publisher: {app_status}\n- Human CLI credentials never authorize publication.\n- Active LLM Credential: {llm_key_status}\n- {}\n- {}",
+                    self.passkey_status()?,
+                    vault.storage_status()?
                 ))
             }
             "token" | "set" => {
@@ -970,6 +1060,237 @@ mod tests {
         "    notes: private-example\n",
         "    api_key_env: BOUND_CREDENTIAL\n",
     );
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn settings_catalog_guides_protected_fields_without_reading_or_writing_values()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (root, mut session) = fixture()?;
+        let before = session.config.clone();
+        let all = json(session.dispatch_line("/settings list --json").await?)?;
+        let entries = all
+            .get("settings")
+            .and_then(domain::items)
+            .ok_or("missing settings")?;
+        for (key, route) in [
+            ("profiles.ollama.api_key_env", "dedicated"),
+            ("seat.principal", "fixed"),
+            ("fleet.context_max", "approval"),
+            ("review.required", "operator"),
+            ("queue.count", "read-only"),
+        ] {
+            let row = entries
+                .iter()
+                .find(|row| domain::is_text(row.get("key"), key))
+                .ok_or("missing entry")?;
+            assert!(domain::is_text(row.get("access"), route));
+            assert!(row.get("value").is_none());
+        }
+        let guide = output(catalog::guide("llm.api_key_env")?)?;
+        assert!(guide.contains("hidden input") && !guide.contains("ROSTER_API_KEY"));
+        assert!(!all.json().contains("private-example"));
+        let filtered = output(session.dispatch_line("/settings list fleet").await?)?;
+        assert!(filtered.contains("fleet.concurrency ID:N") && !filtered.contains("seat."));
+        assert!(catalog::guide("vault\npropose debug on").is_err());
+        assert!(model_read_only_command("/settings list --json"));
+        assert!(!model_read_only_command("/settings list --json extra"));
+        for input in [
+            "/settings list private-example",
+            "/settings list --json --json",
+            "/settings list fleet extra",
+            "/settings assist load C:\\keys\\test.pfx",
+        ] {
+            let error = session
+                .dispatch_line(input)
+                .await
+                .err()
+                .ok_or("invalid request accepted")?;
+            assert!(
+                !error.message.contains("private-example") && !error.message.contains("test.pfx")
+            );
+        }
+        assert_eq!(session.config, before);
+        assert!(
+            !root
+                .join("home")
+                .join(".roster")
+                .join("config.yml")
+                .exists()
+        );
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn reviewed_limits_preserve_named_sources_and_respect_startup_overrides()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (root, mut session) = fixture()?;
+        let private = root.join("home").join(".roster");
+        files::create_private_directories(&private)?;
+        let source = include_str!("../../../roster.config.example.yml")
+            .replace("profile: \"\"", "profile: ollama")
+            .replace("model: \"\"", "model: fixture-model");
+        let file = private.join("config.yml");
+        files::atomic_write_file(&file, &Text::from(source.as_str()))?;
+        session.config = crate::config::read(&file)?.as_value().clone();
+        let url = session
+            .config
+            .get("llm")
+            .and_then(|llm| llm.get("base_url"))
+            .cloned();
+        for args in [
+            "propose start.sync offline",
+            "propose start.base current",
+            "propose seat.scope_expansion 0",
+            "propose seat.evidence_workspace true",
+            "propose llm.context_max 65536",
+            "propose notify all",
+        ] {
+            session
+                .review_setting(args, ProposalSource::Model, |_, _, card| {
+                    assert!(card.contains("Model proposal"));
+                    assert_eq!(card.contains("config.yml"), !args.contains("notify"));
+                    Ok(())
+                })
+                .await?;
+        }
+        let loaded = session.load_delivery_config(&session.cwd, &session.environment)?;
+        let saved = loaded.config.as_value();
+        let llm = saved.get("llm").ok_or("missing model")?;
+        assert_eq!(llm.get("base_url"), url.as_ref());
+        assert!(domain::is_text(llm.get("profile"), "ollama"));
+        assert_eq!(llm.get("context_max"), Some(&Value::Number(65536.0)));
+        assert_eq!(session.display.get("contextMax"), llm.get("context_max"));
+        assert_eq!(
+            saved.get("seat").and_then(|s| s.get("scope_expansion")),
+            Some(&Value::Number(0.0))
+        );
+        assert_eq!(
+            saved.get("seat").and_then(|s| s.get("evidence_workspace")),
+            Some(&Value::Boolean(true))
+        );
+        assert!(domain::is_text(
+            saved.get("start").and_then(|s| s.get("sync")),
+            "offline"
+        ));
+        assert!(domain::is_text(
+            saved.get("start").and_then(|s| s.get("base")),
+            "current"
+        ));
+        assert_eq!(session.notify.label(), "all");
+        let previous = fs::read(&file)?;
+        domain::put(
+            &mut session.environment,
+            "ROSTER_START_SYNC",
+            Value::string("fetch"),
+        )?;
+        for args in [
+            "propose start.sync offline",
+            "propose start.base other",
+            "propose seat.scope_expansion 17",
+            "propose seat.evidence_workspace yes",
+            "propose llm.context_max -1",
+            "propose notify test",
+            "propose reviewer.required false",
+            "propose publish.enabled true",
+        ] {
+            let mut prompted = false;
+            let result = session
+                .review_setting(args, ProposalSource::Model, |_, _, _| {
+                    prompted = true;
+                    Ok(())
+                })
+                .await;
+            assert!(result.is_err() && !prompted, "{args}");
+        }
+        assert_eq!(fs::read(&file)?, previous);
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn fleet_limits_require_verification_and_preserve_binding_and_concurrent_changes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (root, mut session) = fixture()?;
+        let private = root.join("home").join(".roster");
+        files::create_private_directories(&private)?;
+        let file = private.join("fleet.yml");
+        files::atomic_write_file(&file, &Text::from(FLEET))?;
+        domain::put(
+            &mut session.environment,
+            "ROSTER_REQUIRE_PASSKEY",
+            Value::string("true"),
+        )?;
+        let change = "propose fleet.concurrency local-gpu:4";
+        let blocked = session.propose_setting(change, ProposalSource::Model).await;
+        assert!(blocked.is_err_and(|error| error.message.contains("/passkey verify")));
+        session.passkey_verified = true;
+        for args in [
+            "propose fleet.concurrency local-gpu:0",
+            "propose fleet.request_timeout_ms local-gpu:2147483648",
+            "propose fleet.context_max absent:123",
+            "propose fleet.api_key_env local-gpu:OTHER",
+        ] {
+            let mut prompted = false;
+            let result = session
+                .review_setting(args, ProposalSource::Model, |_, _, _| {
+                    prompted = true;
+                    Ok(())
+                })
+                .await;
+            assert!(result.is_err() && !prompted, "{args}");
+        }
+        let newer = FLEET.replace("concurrency: 2", "concurrency: 3");
+        let stale = session
+            .review_setting(change, ProposalSource::Operator, |_, _, card| {
+                assert!(card.contains("from local-gpu:2 to local-gpu:4"));
+                files::atomic_write_file(&file, &Text::from(newer.as_str()))?;
+                Ok(())
+            })
+            .await;
+        assert!(stale.is_err());
+        assert_eq!(fs::read_to_string(&file)?, newer);
+        for args in [
+            change,
+            "propose fleet.context_max local-gpu:65536",
+            "propose fleet.request_timeout_ms local-gpu:90000",
+        ] {
+            session
+                .review_setting(args, ProposalSource::Model, |_, _, card| {
+                    assert!(card.contains("fleet.yml") && !card.contains("BOUND_CREDENTIAL"));
+                    Ok(())
+                })
+                .await?;
+        }
+        assert!(session.fleet_profile_id.is_none());
+        let profile = session.session_profile("local-gpu")?;
+        assert!(domain::is_text(
+            profile.as_value().get("api_key_env"),
+            "BOUND_CREDENTIAL"
+        ));
+        assert!(domain::is_text(
+            profile.as_value().get("base_url"),
+            "https://source.example.invalid:8443/private-path/v1"
+        ));
+        session.use_session_profile(&profile)?;
+        for (field, value) in [
+            ("concurrency", 4.0),
+            ("context_max", 65536.0),
+            ("request_timeout_ms", 90000.0),
+        ] {
+            let detail = json(
+                session
+                    .dispatch_line(&format!("/settings explain fleet.{field} --json"))
+                    .await?,
+            )?;
+            assert_eq!(detail.get("value"), Some(&Value::Number(value)));
+            assert_eq!(
+                detail.get("permissionRequired"),
+                Some(&Value::Boolean(true))
+            );
+        }
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn settings_proposal_applies_one_typed_change_without_persisting_session_source()

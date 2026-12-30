@@ -10,6 +10,7 @@ use crate::text::{Text, ascii, is_space, parse_json_string, trim, trim_end};
 use crate::{Error, MAX_SAFE_INTEGER, cancel, request, settings};
 
 const PROFILE_NAMES: &[&str] = &["vllm-local", "ollama", "lmstudio", "openai"];
+const PROFILE_FIELDS: &[&str] = &["base_url", "api_key_env", "api_key_optional"];
 const TOOLS: &[&str] = &[
     "read_file",
     "write_file",
@@ -98,6 +99,17 @@ pub fn invalid(message: impl AsRef<str>) -> Error {
         "Error",
         format!("Invalid roster config: {}", message.as_ref()),
     )
+}
+
+pub(crate) fn setting_names() -> impl Iterator<Item = String> {
+    SECTIONS
+        .iter()
+        .flat_map(|(group, fields)| fields.iter().map(move |field| format!("{group}.{field}")))
+        .chain(PROFILE_NAMES.iter().flat_map(|name| {
+            PROFILE_FIELDS
+                .iter()
+                .map(move |field| format!("profiles.{name}.{field}"))
+        }))
 }
 
 fn section_fields(section: &str) -> Option<&'static [&'static str]> {
@@ -225,7 +237,7 @@ fn parse_sections(source: &Text) -> Result<(Value, HashSet<String>), Error> {
                 .as_deref()
                 .filter(|_| section.as_deref() == Some("profiles"))
                 .ok_or_else(failure)?;
-            if !["base_url", "api_key_env", "api_key_optional"].contains(&name.as_str()) {
+            if !PROFILE_FIELDS.contains(&name.as_str()) {
                 return Err(failure());
             }
             let mut profiles = raw_section(&config, "profiles")?;
@@ -978,6 +990,21 @@ pub fn format(config: &Value) -> Result<Text, Error> {
     {
         persisted = domain::spread(config);
         let mut llm = domain::spread(llm);
+        if let Some(profile) = llm
+            .get("profile")
+            .and_then(Value::as_string)
+            .map(Text::to_utf8)
+            .transpose()?
+            && !profile.is_empty()
+            && profile != "vllm-local"
+            && config
+                .get("profiles")
+                .and_then(|profiles| profiles.get(&profile))
+                .and_then(|selected| selected.get("base_url"))
+                == llm.get("base_url")
+        {
+            put(&mut llm, "base_url", Value::string(""))?;
+        }
         for name in ["fleet_profile", "concurrency", "hardware"] {
             domain::remove(&mut llm, name)?;
         }

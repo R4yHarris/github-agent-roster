@@ -43,6 +43,7 @@ pub(in crate::shell) fn route_busy(
 ) -> Option<String> {
     LiveInput {
         display: &Value::Null,
+        active_ask: None,
         last_seat: None,
         last_worktree: None,
         steering_inbox,
@@ -55,6 +56,7 @@ pub(in crate::shell) fn route_busy(
 }
 
 pub(in crate::shell) struct LiveQueue {
+    pub(in crate::shell) active_ask: Option<String>,
     entries: Vec<String>,
     initial_len: usize,
     paused: bool,
@@ -69,6 +71,7 @@ impl LiveQueue {
             .cloned()
             .collect::<Vec<_>>();
         Self {
+            active_ask: None,
             initial_len: entries.len(),
             entries,
             paused: session.queue_paused,
@@ -87,6 +90,7 @@ impl LiveQueue {
 
 struct LiveInput<'a> {
     display: &'a Value,
+    active_ask: Option<&'a str>,
     last_seat: Option<&'a Value>,
     last_worktree: Option<&'a Path>,
     steering_inbox: &'a SteeringInbox,
@@ -103,6 +107,15 @@ impl LiveInput<'_> {
     }
 
     fn snapshot(&self) -> AgentSnapshot<'_> {
+        let steering = self
+            .steering_inbox
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len();
+        self.snapshot_with_steering(steering)
+    }
+
+    fn snapshot_with_steering(&self, steering: usize) -> AgentSnapshot<'_> {
         let paused = self.paused.as_deref().copied().unwrap_or(false);
         AgentSnapshot {
             display: self.display,
@@ -115,17 +128,12 @@ impl LiveInput<'_> {
             queue_count: self.offset + self.queue.len(),
             queue_paused: paused,
             queue_readiness: if paused { "paused; running" } else { "running" },
-            steering: self
-                .steering_inbox
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .len(),
+            steering,
             config: self.config,
         }
     }
 
-    fn counts(&self) -> String {
-        let snapshot = self.snapshot();
+    fn counts(snapshot: &AgentSnapshot<'_>) -> String {
         format!(
             "[Running] Queue: {}/16 ({}) | Steering: {} pending | /steer TEXT, /queue TEXT, /agents tree, /stop",
             snapshot.queue_count, snapshot.queue_readiness, snapshot.steering,
@@ -162,7 +170,7 @@ impl LiveInput<'_> {
                 .json()
             ));
         }
-        let mut out = format!("{}\n", self.counts());
+        let mut out = format!("{}\n", Self::counts(&self.snapshot()));
         if self.queue.is_empty() && self.offset == 0 {
             out.push_str("No Asks queued.\n");
         }
@@ -182,6 +190,26 @@ impl LiveInput<'_> {
         match (words.next(), words.next(), words.next()) {
             (None | Some("list"), None, _) => self.queue_list(false),
             (Some("list"), Some("--json"), None) => self.queue_list(true),
+            (Some("list"), Some("--brief"), None) => {
+                let snapshot = self.snapshot();
+                let next = self
+                    .queue
+                    .first()
+                    .filter(|_| self.offset == 0)
+                    .map(|ask| self.safe(ask))
+                    .transpose()?;
+                let outcome = self
+                    .display
+                    .get("lastQueueOutcome")
+                    .map(|value| redaction::record(value, self.config))
+                    .transpose()?;
+                Ok(ShellSession::brief_queue(
+                    snapshot.queue_count,
+                    snapshot.queue_readiness,
+                    next.as_deref(),
+                    outcome.as_ref(),
+                ))
+            }
             (Some("show"), Some(number), None) => {
                 let Some(position) = number
                     .parse::<usize>()
@@ -253,6 +281,19 @@ impl LiveInput<'_> {
             .unwrap_or((trimmed, ""));
         let args = args.trim();
         if name == "/ask" && args.starts_with("--") {
+            if let Some(ask) = self.active_ask
+                && matches!(args, "--last" | "--last --json")
+            {
+                let safe = self.safe(ask)?;
+                return Ok(if args == "--last --json" {
+                    format!(
+                        "{}\n",
+                        Value::object(vec![("text", Value::string(&safe))]).json()
+                    )
+                } else {
+                    format!("Last Ask:\n{safe}\n")
+                });
+            }
             return Ok(
                 "Ask controls are available when idle; use /status while running.\n".to_owned(),
             );
@@ -275,7 +316,7 @@ impl LiveInput<'_> {
                 "{} | {}{phase} | {} | {}\n",
                 clean_display(self.display.get("seat"), "shell orchestrator"),
                 clean_display(self.display.get("state"), "running"),
-                self.counts(),
+                Self::counts(&self.snapshot()),
                 live_queue_outcome(self.display, self.config),
             ));
         }
@@ -300,7 +341,16 @@ impl LiveInput<'_> {
         let note = if name == "/steer" {
             let mut words = args.split_whitespace();
             match (words.next(), words.next(), words.next()) {
-                (Some("list"), None, _) => return Ok(format!("{}\n", self.counts())),
+                (Some("list"), flag @ (None | Some("--json")), None) => {
+                    let json = flag.is_some();
+                    let (count, out) =
+                        ShellSession::format_steering_list(self.steering_inbox, self.config, json)?;
+                    if json {
+                        return Ok(out);
+                    }
+                    let counts = Self::counts(&self.snapshot_with_steering(count));
+                    return Ok(format!("{counts}\n{out}"));
+                }
                 (Some("clear"), None, _) => {
                     self.steering_inbox
                         .lock()
@@ -322,7 +372,7 @@ impl LiveInput<'_> {
                     };
                 }
                 (Some("edit" | "drop" | "queue" | "list" | "clear" | "show"), _, _) => {
-                    return Ok("Use /steer list, /steer show N or /steer clear; other steering controls are available when idle.\n".to_owned());
+                    return Ok("Use /steer list [--json], /steer show N or /steer clear; other steering controls are available when idle.\n".to_owned());
                 }
                 _ => args,
             }
@@ -524,10 +574,14 @@ impl LiveRunInputGuard {
                                         let mut pending =
                                             queue.lock().unwrap_or_else(|e| e.into_inner());
                                         let LiveQueue {
-                                            entries, paused, ..
+                                            entries,
+                                            paused,
+                                            active_ask,
+                                            ..
                                         } = &mut *pending;
                                         LiveInput {
                                             display: &state,
+                                            active_ask: active_ask.as_deref(),
                                             last_seat: last_seat.as_ref(),
                                             last_worktree: last_worktree.as_deref(),
                                             steering_inbox: &steering_inbox,
@@ -670,6 +724,7 @@ mod tests {
             let state = shared.lock().map_err(|_| "lock")?;
             LiveInput {
                 display: &state,
+                active_ask: Some("Implement A\nprivate-example"),
                 last_seat: Some(&Value::string("planner")),
                 last_worktree: None,
                 steering_inbox: &inbox,
@@ -682,6 +737,15 @@ mod tests {
             .ok_or_else(|| "missing live response".into())
         };
         assert!(inspect("/status")?.contains("shell orchestrator | running"));
+        assert_eq!(
+            inspect("/ask --last")?,
+            "Last Ask:\nImplement A\n[redacted]\n"
+        );
+        assert_eq!(
+            inspect("/ask --last --json")?,
+            "{\"text\":\"Implement A\\n[redacted]\"}\n"
+        );
+        assert!(inspect("/ask --reuse")?.contains("when idle"));
         assert!(inspect("/agents tree")?.contains("Active: shell orchestrator | running"));
         assert_eq!(inspect("/todos --json")?, "{\"checklist\":null}\n");
         let checks = Value::object(vec![
@@ -793,6 +857,32 @@ mod tests {
     }
 
     #[test]
+    fn live_steering_lists_accept_full_notes_but_refuse_oversized_snapshots()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let inbox = crate::seats::coder::new_steering_inbox();
+        let queue = Arc::new(Mutex::new(Vec::new()));
+        let send = |line| route_live_run_line(line, &inbox, &queue).ok_or("missing live response");
+        let note = "é".repeat(1024);
+        inbox.lock().map_err(|_| "lock")?.resize(16, note.clone());
+        let list = send("/steer list")?;
+        assert!(list.contains("Steering: 16 pending"));
+        assert!(list.ends_with(&format!("\n16. {note}\n")));
+        inbox
+            .lock()
+            .map_err(|_| "lock")?
+            .push_back("extra".to_owned());
+        assert!(send("/steer list --json")?.starts_with("Cannot list"));
+        assert!(send("/steer clear")?.contains("cleared"));
+        inbox
+            .lock()
+            .map_err(|_| "lock")?
+            .push_back(format!("{note}!"));
+        assert!(send("/steer list")?.starts_with("Cannot list"));
+        assert_eq!(inbox.lock().map_err(|_| "lock")?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
     fn live_queue_omits_active_head_preserves_order_and_applies_pause_after_join()
     -> Result<(), Box<dyn std::error::Error>> {
         let root = crate::paths::absolute(
@@ -820,6 +910,7 @@ mod tests {
         let mut send = |line: &str| {
             LiveInput {
                 display: &session.display,
+                active_ask: pending.active_ask.as_deref(),
                 last_seat: None,
                 last_worktree: None,
                 steering_inbox: &session.steering_inbox,
@@ -833,6 +924,12 @@ mod tests {
         };
         assert!(send("/qs Second")?.contains("#2"));
         assert!(send("/queue pause")?.contains("paused"));
+        let brief = send("/queue list --brief")?;
+        assert!(
+            brief.contains("Queue: 2/16 (paused; running)")
+                && brief.contains("Next Ask: First [redacted]")
+        );
+        assert!(!brief.contains("Second") && !brief.contains("private-example"));
         let list = send("/queue list")?;
         assert!(list.contains("1. First\n[redacted]\n2. Second"));
         assert!(list.contains("Last queue outcome: started: running ask"));
@@ -860,6 +957,11 @@ mod tests {
             "/queue run",
             "/queue clear",
             "/steer list extra",
+            "/steer list --json extra",
+            "/steer list --unknown",
+            "/steer edit 1 changed",
+            "/steer drop 1",
+            "/steer show 1 extra",
             "/steer clear extra",
             "/queue pause extra",
         ] {
@@ -880,6 +982,7 @@ mod tests {
         session.pending_secret = Some("API_KEY".to_owned());
         let mut input = LiveInput {
             display: &session.display,
+            active_ask: pending.active_ask.as_deref(),
             last_seat: None,
             last_worktree: None,
             steering_inbox: &session.steering_inbox,

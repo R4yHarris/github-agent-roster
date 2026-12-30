@@ -3,6 +3,16 @@ use crate::shell::{ShellAction, ShellSession};
 use crate::{Error, app_identity, credential, local_cli};
 
 impl ShellSession {
+    pub(in crate::shell) fn startup_access(&self) -> Result<String, Error> {
+        let app = app_identity::readiness(&self.environment, &self.cwd)?;
+        let access = if self.passkey_pending()? {
+            "Passkey required for sensitive actions: /passkey verify"
+        } else {
+            "Access: /auth status"
+        };
+        Ok(format!("GitHub App: {app} | {access}"))
+    }
+
     pub(super) fn command_identity(&mut self, raw: &str) -> Result<ShellAction, Error> {
         let args = split_args(raw)?;
         let action = local_cli::parse_identity_args(&args)?;
@@ -193,6 +203,15 @@ mod tests {
         assert!(
             matches!(session.dispatch_line("/identity status").await?, ShellAction::Continue(ref out) if out.contains("not configured"))
         );
+        assert!(session.startup_access()?.contains("/identity setup"));
+        crate::domain::put(
+            &mut session.environment,
+            "GITHUB_APP_PRIVATE_KEY_PATH",
+            Value::string(&key.to_string_lossy()),
+        )?;
+        let warning = session.startup_access()?;
+        assert!(warning.contains("blocked; check /identity status"));
+        assert!(!warning.contains("app.pem"));
         session.environment = Value::object(vec![
             (
                 "ROSTER_MACHINE_HOME",
@@ -200,6 +219,7 @@ mod tests {
             ),
             ("ROSTER_REQUIRE_PASSKEY", Value::string("true")),
         ]);
+        assert!(session.startup_access()?.contains("/passkey verify"));
         let error = session
             .dispatch_line(&format!(
                 "/identity setup --id 42 --key \"{}\"",
@@ -252,7 +272,7 @@ mod tests {
         );
         let status = session.dispatch_line("/auth status").await?;
         assert!(
-            matches!(status, ShellAction::Continue(text) if text.contains("configured") && !text.contains("app.pem") && !text.contains("fixture-protected-value"))
+            matches!(status, ShellAction::Continue(text) if text.contains("configured") && text.contains("private file key") && !text.contains("app.pem") && !text.contains("fixture-protected-value"))
         );
         session.dispatch_line("/passkey forget").await?;
         assert!(session.dispatch_line("/identity clear").await.is_err());

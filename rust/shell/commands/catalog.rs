@@ -61,11 +61,12 @@ pub fn commands() -> &'static [CommandPage] {
         CommandPage {
             name: "agents",
             group: "Session",
-            usage: "/agents [status|tree|show N] [--json]",
+            usage: "/agents [status|tree|list|show N] [--json]",
             description: "Inspect active phase, elapsed time, queue, steering and observed child waves, even while running. show N inspects a registered issue worktree when idle. /processes is an alias; /stop cancels only the current run.",
             example: "/agents tree",
             flags: &[
                 "--json: machine-readable read-only snapshot",
+                "list: up to 32 registered issue worktrees by issue number when idle; Git registration does not mean running",
                 "show N: registered ordinary issue worktree only; no mutation or resume",
             ],
             aliases: &["processes"],
@@ -401,7 +402,7 @@ pub fn commands() -> &'static [CommandPage] {
             description: "Run a local Ask, inspect retained turns, or reuse one as a queued Ask or steering note without starting work.",
             example: "/ask Add a Status section to README.md.",
             flags: &[
-                "--last [--json]: read-only inspection of the last Ask; secrets are redacted",
+                "--last [--json]: read-only, redacted; while running shows only an Ask recorded for this run (up to 16384 bytes)",
                 "--turns: list retained Ask positions, including resumed turns; --turn N shows one",
                 "--reuse [N]: append the last or selected Ask to the queue without executing it; --steer adds a steering note instead",
             ],
@@ -463,16 +464,21 @@ pub fn commands() -> &'static [CommandPage] {
             usage: "/steer [TEXT|list [--json]|show N|edit N TEXT|queue N|drop N|clear]",
             description: "Add or inspect live steering without widening Allowed Files or editing TASK.md. Edit, drop or move to the queue when idle; list, show and clear remain available while running.",
             example: "/steer Keep the public API unchanged.",
-            flags: &["--json: machine-readable note list"],
+            flags: &[
+                "--json: machine-readable pending notes while idle or running; inspection never consumes them",
+            ],
             aliases: &[],
         },
         CommandPage {
             name: "queue",
             group: "Ask",
-            usage: "/queue [TEXT|list [--json]|show N|edit N TEXT|duplicate N|recall N|steer N|next N|move FROM TO|drop N|pause|resume|run|clear]",
+            usage: "/queue [TEXT|list [--brief|--json]|show N|edit N TEXT|duplicate N|recall N|steer N|next N|move FROM TO|drop N|pause|resume|run|clear]",
             description: "Queue up to 16 Asks FIFO. Inspect, pause or resume during work. Edit, recall or move to steering when idle. /queue run starts only the head and preserves it on blockers; failures are not requeued. /q remains quit.",
             example: "/queue Add a Status section to README.md.",
-            flags: &["--json: machine-readable queue, readiness and last outcome"],
+            flags: &[
+                "--brief: readiness, next Ask preview and last outcome",
+                "--json: machine-readable queue, readiness and last outcome",
+            ],
             aliases: &["qs"],
         },
         CommandPage {
@@ -684,14 +690,15 @@ pub fn commands() -> &'static [CommandPage] {
         CommandPage {
             name: "settings",
             group: "Settings",
-            usage: "/settings [status|path|explain KEY|set KEY VALUE|propose KEY VALUE|assist REQUEST] [--json]",
+            usage: "/settings [status|list [GROUP|KEY]|path|explain KEY|set KEY VALUE|propose KEY VALUE|assist REQUEST] [--json]",
             description: "Show effective settings or ask the current model for one reviewed change. Use assist without a request for offline setup guidance. Proposals need a fresh approval, even with saved rules.",
             example: "/settings status",
             flags: &[
+                "list [GROUP|KEY]: offline setup routes without values, e.g. /settings list fleet",
                 "explain KEY: safe grouped keys and aliases such as llm.model, seat.context_chars and openshell.enabled",
-                "propose KEY VALUE: profile, hardware ID:SKU, model, effort, context.budget, execution limits, statusbar, debug, verbosity or openshell.enabled",
+                "propose KEY VALUE: profile, hardware ID:SKU, fleet limits ID:N, model, effort, context.budget, execution limits, start, display or openshell.enabled",
                 "assist REQUEST: send a nonsecret settings request, not the project or conversation; never paste credentials",
-                "--json: machine-readable status or explain output; protected keys are refused",
+                "--json: machine-readable status, list or explain output; protected keys are refused by explain",
             ],
             aliases: &[],
         },

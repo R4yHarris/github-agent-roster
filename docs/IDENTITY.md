@@ -19,6 +19,11 @@ stores PEM contents, tokens, installation tokens or passwords. Environment
 `GITHUB_APP_ID` plus `GITHUB_APP_PRIVATE_KEY_PATH` takes precedence as a pair;
 Roster never mixes one environment field with a different machine field.
 
+Interactive startup shows offline GitHub App readiness without the key path.
+An incomplete pair points to `/identity status`. Missing configuration does
+not prevent local work. If passkey verification is required, startup points to
+`/passkey verify`; startup itself neither prompts nor authenticates.
+
 ## Commands
 
 ```text
@@ -86,8 +91,9 @@ With verification required, standalone transfers need a terminal on the
 nonsecret side (stdout for set, stdin for get) and verify each transfer.
 `roster vault status` and `/vault status` report an entry count, key storage
 and interrupted migration state without reading secret bodies or testing
-provider availability. `/auth status` reports configured sources, not an
-authenticated GitHub session.
+provider availability. `/auth status` combines that vault summary with the
+active model credential source, App readiness and passkey state. It does not
+establish an authenticated GitHub session.
 
 The existing vault encrypts values with AES-256-GCM and authenticates secret
 names. `roster vault secure` or `/vault secure` moves the 32-byte master key

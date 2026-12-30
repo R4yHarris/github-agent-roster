@@ -229,8 +229,9 @@ Next:
   it does not start an Ask or change the queue. It includes bare and explicit
   Asks, plans and clarification resumes, even when they end early. A separate
   `/question`, `/btw`, explicit workspace command, or merely adding an Ask to
-  the queue does not replace it. These controls are available while idle;
-  `/status` remains available during a seat.
+  the queue does not replace it. While running, `/ask --last [--json]` only
+  shows an Ask recorded for this run, up to 16,384 bytes. If unavailable,
+  wait until idle. Turn selection and reuse remain idle-only.
 - `--json` emits `{"text":"..."}`, or `{"text":null}` if no Ask has been
   submitted. Inspection is read-only and redacts known secrets; it does not
   change the stored Ask.
@@ -302,7 +303,7 @@ Next:
 /steer clear
 
 /queue TEXT
-/queue list [--json]
+/queue list [--brief|--json]
 /queue show N
 /queue edit N TEXT
 /queue duplicate N
@@ -322,14 +323,18 @@ Next:
   Allowed Files.
 - `list` is chronological; `show` prints the complete bounded entry. `edit`
   preserves position; `duplicate` appends a copy; `drop` removes one entry.
-- Live steering supports `list` (counts), `show N` and `clear`. Live queue
-  controls include `list [--json]`, `show N`, `pause` and `resume`. The head
+- Live steering supports `list [--json]`, `show N` and `clear`. Text shows
+  counts and numbered redacted notes from one snapshot. Inspection never
+  drains pending notes. Live queue controls include `list [--brief|--json]`,
+  `show N`, `pause` and `resume`. `--brief` reports count, readiness, a
+  single-line redacted preview of the next Ask (120 characters) and the
+  last outcome, without printing the entire backlog. The head
   already executing is not in the pending list. Pausing affects automatic
   draining, not the current run. Edit/drop/recall controls require idle input.
 - While idle, `/queue steer N` and `/steer queue N` move one literal entry
   to the other list's tail. The source is removed only after successful
   validation and insertion. Neither command starts work.
-- Queue JSON works live and idle; steering JSON is idle-only. Queue JSON is
+- Queue and steering JSON work live and idle. Queue JSON is
   `{"paused":false,"readiness":"ready","asks":[{"position":1,"text":"..."}],"lastOutcome":null}`;
   steering JSON is `{"notes":[{"position":1,"text":"..."}]}`.
 - `/queue recall N` validates the entry but does not execute it. In an attached
@@ -385,9 +390,9 @@ Next:
 ### Agents and processes
 
 ```text
-/agents [status|tree] [--json]
+/agents [status|tree|list] [--json]
 /agents show N [--json]
-/processes
+/processes [status|tree|list] [--json]
 /processes show N [--json]
 ```
 
@@ -400,6 +405,12 @@ Next:
   `phase`, `step`, `elapsed`, `worktreeSource` (observed or last),
   `lastSeat`, `queue:{count,paused,readiness,lastOutcome}`, `steering`, and
   `children`. Child rows expose only `issue`, `wave`, `seat`, `state` and `model`.
+- Idle `list` reads Git registrations, not individual child files. It returns
+  at most 32 ordinary linked issue worktrees in numeric order, excluding the
+  main checkout and attempts. Missing but registered paths can be prunable.
+  JSON includes `authority: git-registration-only`, `total`, `truncated`,
+  `children` (`issue`, `branch`, `worktree`, `gitLocked`, `prunable`) and
+  `hint`. No registrations is a valid empty list. Use `tree` while running.
 - `show N` selects only a registered ordinary `agents/N` or `issue-N` linked
   worktree (not `-aK` attempts). It reports registration, Git lock and dirty
   state, known artifact names, review/check verdicts, and bounded local log
@@ -426,6 +437,7 @@ Next:
 
 ```text
 /settings [status|path|explain KEY|set KEY VALUE] [--json]
+/settings list [GROUP|KEY] [--json]
 /settings assist [REQUEST]
 /settings propose KEY VALUE
 ```
@@ -434,6 +446,13 @@ Next:
   status bar, debug, verbosity, permission mode, OpenShell state, queue and
   steering. `--json` emits those safe values; `path` shows the private config
   path. It never prints keys or PEM contents.
+- `list` is an offline directory built from the native configuration and
+  fleet schemas plus session controls. Filter by `seat`, `fleet`, `start`,
+  `profiles` or an exact field. Each row has `key`, `access` and `guidance`,
+  never a configured value. `approval` means a one-time proposal, `dedicated`
+  routes to a specific control, `operator` stays under manual configuration,
+  `fixed` is an invariant and `read-only` is derived. Model guidance can
+  select a directory entry, not supply a command for the shell to execute.
 - `/settings explain KEY [--json]` inspects one safe key without changing
   session state or private config. It shows `key`, `canonicalKey`, `value`,
   `type`, `scope`, `setter`, `permission`, `permissionRequired` and `note`.
@@ -446,7 +465,7 @@ Next:
   Unknown or protected keys are refused without echoing the input. It does not
   probe a model or hardware.
 - Safe setters are `effort`, `context.budget`/`seat.context_chars`,
-  process-only `statusbar`/`debug`, and explicit OpenShell fields:
+  process-only `statusbar`/`debug`/`notify`, and explicit OpenShell fields:
   `openshell.enabled`, `runtime_path`, `prover_path`, `gateway_url` and
   `sandbox_image`. OpenShell changes ask for a scoped Tool approval; a rule
   may decide it, but no blanket bypass exists. Explain reports that requirement
@@ -461,11 +480,18 @@ Next:
   model. The card shows origin, old/new value, scope and destination. Each
   proposal needs a new attached-terminal decision (deny or allow once).
   Deny rules prevail; stored allows cannot substitute for consent.
-- Session: `profile ID`, `model ID`, `statusbar`, `debug`, `verbosity`.
+- Session: `profile ID`, `model ID`, `statusbar`, `debug`, `verbosity`,
+  `notify off|attention|all`. A direct `/notify` change remains local;
+  a proposal always needs approval.
   A profile pins its model and endpoint and turns off automatic routing.
   `/fleet list` shows declared hardware and concurrency, not utilization.
   `hardware ID:SKU` changes a private fleet declaration without moving the
-  endpoint. Re-select the profile to use that metadata in this session.
+  endpoint. Use `/settings propose fleet.concurrency local-gpu:2` to edit
+  one named profile. `fleet.context_max` (tokens) and
+  `fleet.request_timeout_ms` use the same `ID:N` syntax. Values are positive
+  integers. These edits neither probe the endpoint nor move credentials.
+  Re-select the profile to refresh the active session's metadata. Fleet
+  explanations show the active source, not arbitrary saved profiles.
   In the shell, `/fleet use`, `/fleet hardware` and the profile selection in
   `/remediate` share the proposal gate.
   Probes, discovery and private fleet edits require a fresh decision too.
@@ -475,7 +501,14 @@ Next:
   rather than overwriting the newer version.
 - Private configuration: `effort`, `context.budget`, `openshell.enabled`,
   `llm.request_timeout_ms`, `llm.max_requests`, `planner.turn_budget`,
-  `seat.turn_budget`, `seat.max_attempts` and `seat.task_timeout_ms`.
+  `seat.turn_budget`, `seat.max_attempts`, `seat.task_timeout_ms`,
+  `llm.context_max` (tokens; 0 unknown), `seat.scope_expansion` (0-16),
+  `seat.evidence_workspace` (boolean), `start.base` (`trunk` or `current`)
+  and `start.sync` (`fetch` or `offline`). `offline` cannot prove freshness.
+  An environment override blocks editing the affected start or timeout
+  value. With an active fleet profile, use its limits instead of the base
+  LLM context or timeout. Fleet, start, scope, evidence and token-capacity
+  proposals require passkey verification when configured.
   An attempts cap does not opt a run into retries. These are future limits,
   not changes to work already in progress.
 - `/model --save`, `/fleet`, `/identity`, `/vault` and `/permissions` remain

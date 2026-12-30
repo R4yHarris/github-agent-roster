@@ -98,6 +98,8 @@ pub(in crate::shell) fn model_read_only_command(command: &str) -> bool {
             | "/processes --json"
             | "/settings"
             | "/settings status"
+            | "/settings list"
+            | "/settings list --json"
             | "/settings path"
             | "/settings --json"
             | "/settings status --json"

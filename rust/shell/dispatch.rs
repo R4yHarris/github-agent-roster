@@ -66,7 +66,7 @@ fn is_queue_status(text: &str) -> bool {
         .unwrap_or((body, ""));
     match name {
         "status" => matches!(args.trim(), "" | "--offline"),
-        "queue" | "qs" => matches!(args.trim(), "" | "list" | "list --json"),
+        "queue" | "qs" => matches!(args.trim(), "" | "list" | "list --json" | "list --brief"),
         _ => false,
     }
 }

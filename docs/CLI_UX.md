@@ -18,7 +18,10 @@ drafts and plans are not verified code changes.
   Recognized local copies bypass issue intake. For private paths prefer the
   explicit `/copyrepo` command rather than relying on prose recognition.
 
-Interactive startup lists up to eight saved shell sessions, newest first.
+Interactive startup shows offline GitHub App readiness, passkey guidance
+when required, and up to eight saved shell sessions, newest first.
+Use `/auth status` to check credential sources and vault storage without
+displaying passwords. `/update --check` refreshes the cached update warning.
 Each numbered row starts with the Ask, then shows a short ID, UTC time,
 last state, turn count, observed child count and workspace name.
 An empty list is valid: `No saved sessions. Start with an Ask or /help.`
@@ -47,14 +50,19 @@ pending, the shell reports a heartbeat at 10 seconds, again at 20 and 30
 seconds, then every 30 seconds, with `/status`, `/steer` and `/stop` available.
 The rail returns to `idle` after a completed read-only action; a pending
 clarification or approval shows `waiting`, and a ready plan stays `plan`.
-During work, `/queue list [--json]`, `/queue show N`, `/queue pause|resume`
+During work, compare `/ask --last` (the current run's recorded Ask),
+`/steer list [--json]` (pending guidance) and `/queue list --brief` (the next
+separate Ask). These inspections never consume work. `/queue list [--json]`,
+`/queue show N`, `/queue pause|resume`
 and `/agents tree` or `/processes --json` remain available. Use `/stop` to
 cancel the current run, not the queue. While idle, use `/queue move 2 1` and
 `/queue run` to control order. `/queue edit N TEXT`, `/queue duplicate N`
 and `/queue recall N` manage entries without starting them; Shift+Left recalls
 the first entry only when the editor is empty. `/agents tree` shows observed
-native seats and child waves; `/agents show N [--json]` inspects a registered
-issue worktree without resuming it. `/settings` shows effective safe settings.
+native seats and child waves; while idle use `/agents list` to find registered
+issue numbers, then `/agents show N [--json]` to inspect one without resuming
+it. `/settings` shows effective safe settings. Use `/settings list fleet`
+for model source controls or `/settings list` for all setup routes.
 `/settings explain KEY [--json]` reports its value, type, scope, dedicated
 setter and permission requirement without changing it. `/settings assist`
 shows offline setup guidance; append a nonsecret request for a single
