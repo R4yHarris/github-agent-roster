@@ -1106,11 +1106,15 @@ async fn saved_sessions_list_empty_and_resume_context_without_restarting_seats()
     let mut second = ShellSession::new(&root, &root, &env, false)?;
     second.session_persistence = true;
     assert_ne!(second.permission_store.session_id(), id);
+    let startup = second.startup_sessions()?;
+    assert!(startup.contains("1. Complete the Rust migration"));
+    assert!(startup.contains("children: 1 | rust-backend-migration-2"));
+    assert!(startup.contains("/session resume 1"));
+    let preview = second.dispatch_line("/session show 1").await?;
     assert!(
-        second
-            .startup_sessions()?
-            .contains("Complete the Rust migration")
+        matches!(preview, ShellAction::Continue(text) if text.contains("#42 wave:2") && text.contains(&id))
     );
+    assert_ne!(second.session_id, id);
     let listed = second.dispatch_line("/sessions --json").await?;
     let ShellAction::Continue(listed) = listed else {
         return Err("missing session list".into());
@@ -1143,6 +1147,13 @@ async fn saved_sessions_list_empty_and_resume_context_without_restarting_seats()
         Value::string("prior session"),
     )?;
     domain::put(&mut second.display, "checklist", Value::string("1/2"))?;
+    second.agent_phase(5, "previous workspace")?;
+    domain::put(&mut second.display, "contextUsed", Value::Number(17.0))?;
+    domain::put(
+        &mut second.display,
+        "lastQueueOutcome",
+        Value::string("previous Ask"),
+    )?;
     second.note_failure(&crate::Error::new("Error", "prior session failure"));
     let resumed = second
         .dispatch_line(&format!("/session resume {}", &id[..8]))
@@ -1152,9 +1163,13 @@ async fn saved_sessions_list_empty_and_resume_context_without_restarting_seats()
         ShellAction::Continue("{\"checklist\":null}\n".to_owned())
     );
     assert_eq!(second.display.get("checklist"), Some(&Value::Null));
+    assert_eq!(second.display.get("agentStep"), Some(&Value::Null));
+    assert_eq!(second.display.get("agentPhase"), Some(&Value::Null));
+    assert_eq!(second.display.get("contextUsed"), Some(&Value::Null));
+    assert!(second.display.get("lastQueueOutcome").is_none());
     assert!(second.last_failure.is_none() && !second.failure_hint_pending);
     assert!(
-        matches!(resumed, ShellAction::Continue(text) if text.contains("No process or seat was restarted"))
+        matches!(resumed, ShellAction::Continue(text) if text.contains("No process or seat was restarted") && text.contains("/agents tree"))
     );
     assert_eq!(second.session_id, id);
     assert_ne!(second.permission_store.session_id(), id);
@@ -1184,6 +1199,54 @@ async fn saved_sessions_list_empty_and_resume_context_without_restarting_seats()
         .dispatch_line(&format!("/resume session {}", &id[..8]))
         .await?;
     assert!(matches!(alias, ShellAction::Continue(text) if text.contains("Resumed session")));
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn numbered_sessions_follow_the_printed_list_not_later_writes()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = std::env::temp_dir().join(format!("roster-session-order-{}", files::nonce()?));
+    files::create_private_directories(&root)?;
+    let env = Value::object(vec![
+        (
+            "ROSTER_MACHINE_HOME",
+            Value::string(&root.display().to_string()),
+        ),
+        ("API_KEY", Value::string("private-example")),
+    ]);
+    let mut first = ShellSession::new(&root, &root, &env, false)?;
+    first.session_persistence = true;
+    let mut user = ShellSession::new(&root, &root, &env, false)?;
+    assert!(user.startup_sessions()?.contains("No saved sessions"));
+    first.note_session_ask(&format!("First {}private-example", "x".repeat(106)));
+    assert!(user.dispatch_line("/session resume 1").await.is_err());
+    let startup = user.startup_sessions()?;
+    assert!(startup.contains("1. First ") && !startup.contains("private"));
+    assert!(!user.saved_session("1")?.title.contains("private"));
+    let mut newer = first.saved_session("latest")?;
+    newer.id = files::nonce()?;
+    newer.title = "Second Ask".to_owned();
+    newer.last_ask = Some(newer.title.clone());
+    newer.updated_at += 1000;
+    first.session_store.save(&newer)?;
+    let json = user.dispatch_line("/sessions --json").await?;
+    assert!(matches!(json, ShellAction::Continue(text) if text.contains(&newer.id)));
+    assert!(user.dispatch_line("/session show 0").await.is_err());
+    assert!(user.dispatch_line("/session resume 2").await.is_err());
+    user.dispatch_line("/session resume 1").await?;
+    assert_eq!(user.session_id, first.session_id);
+    let refreshed = user.dispatch_line("/sessions").await?;
+    assert!(
+        matches!(refreshed, ShellAction::Continue(text) if text.contains("1. Second Ask") && text.contains("2. [current] First"))
+    );
+    user.dispatch_line("/queue Keep this work").await?;
+    assert!(user.dispatch_line("/session resume 1").await.is_err());
+    assert_eq!(user.session_id, first.session_id);
+    user.dispatch_line("/queue clear").await?;
+    user.dispatch_line("/resume session 1").await?;
+    assert_eq!(user.session_id, newer.id);
+    assert_eq!(user.last_ask_text.as_deref(), Some("Second Ask"));
     fs::remove_dir_all(root)?;
     Ok(())
 }

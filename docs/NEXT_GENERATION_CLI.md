@@ -260,10 +260,13 @@ Next:
   Local copy/Git/worktree approvals, automatic exact grants, model results and
   failures are recorded; explicit `/git` or `/fs` commands do not replace the
   last Ask. `/history` remains separate persisted safe command history.
-- Startup lists up to eight saved sessions, newest first; an empty list is
-  valid. `/sessions` lists 20; `/session show ID` inspects one; `/session
-  resume ID` restores conversation, workspace and observed child rows. IDs
-  accept unique 8+ hexadecimal prefixes or `latest`. Resume does not restart
+- Startup lists up to eight numbered sessions, newest first; an empty list is
+  valid. `/session show 1` inspects the first entry; `/session resume 1`
+  restores conversation, workspace and observed child rows. `/sessions`
+  refreshes the numbers with up to 20 entries. A new save or JSON inspection
+  cannot retarget a printed number. Unique 8+ hexadecimal ID prefixes and
+  `latest` also work. Switching clears the previous session's agent phase,
+  check progress, usage display and queue outcome. Resume does not restart
   processes/seats, restore permissions or replay queued Asks. Prior
   process-only sessions are not backfilled. `/agents tree` and `/agents show N`
   use the restored repository/worktree context when available.
@@ -278,9 +281,10 @@ Next:
   `lastResult`, `turnCount` and bounded `turns`. It is idle-only and read-only.
   A directory passed to a file-read tool returns a recoverable `list_dir`
   hint; it does not abort the Ask or overwrite the preserved alias.
-- Normal model progress names the actual phase and tool action: choosing a
-  plan of action, reading evidence, checking permission for Cargo tests,
-  reviewing a check result or writing a named plan/task file. Steering notes
+- Normal progress separates model decisions (`Step`), tool operations and
+  permission checks (`Action`), and project check outcomes (`Result`).
+  Planning distinguishes directory, file, search and Git inspection, skipped
+  requests and continuation after a response limit. Steering notes
   apply to the next shell model decision or native coder turn; they do not
   interrupt an in-flight response or change TASK/Allowed Files.
 - Product trace: FEATURE_SPEC 5.4 (worktrees and recovery), 5.7 (human

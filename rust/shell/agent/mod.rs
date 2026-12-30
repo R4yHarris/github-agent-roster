@@ -56,34 +56,33 @@ impl ShellSession {
     }
 
     pub(super) fn agent_phase(&mut self, step: usize, phase: &str) -> Result<(), crate::Error> {
+        self.report_activity(Some(step), phase)
+    }
+
+    fn report_activity(&mut self, step: Option<usize>, phase: &str) -> Result<(), crate::Error> {
+        use crate::json::Value;
+
         let phase = self.redact_text(&crate::shell::strip_vt_only(phase))?;
-        crate::domain::put(
-            &mut self.display,
-            "agentStep",
-            crate::json::Value::Number(step as f64),
-        )?;
-        crate::domain::put(
-            &mut self.display,
-            "agentPhase",
-            crate::json::Value::string(&phase),
-        )?;
+        let phase = crate::shell::diagnosis::single_line(&phase, 512);
+        let update = |display: &mut Value| {
+            if let Some(step) = step {
+                crate::domain::put(display, "agentStep", Value::Number(step as f64))?;
+            }
+            crate::domain::put(display, "agentPhase", Value::string(&phase))
+        };
+        update(&mut self.display)?;
         if let Some(reader) = &self.live_reader {
             let mut display = reader
                 .display
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
-            crate::domain::put(
-                &mut display,
-                "agentStep",
-                crate::json::Value::Number(step as f64),
-            )?;
-            crate::domain::put(
-                &mut display,
-                "agentPhase",
-                crate::json::Value::string(&phase),
-            )?;
+            update(&mut display)?;
         }
-        self.agent_progress(&format!("Step {step}: {phase}"));
+        if let Some(step) = step {
+            self.agent_progress(&format!("Step {step}: {phase}"));
+        } else {
+            self.agent_progress(&phase);
+        }
         Ok(())
     }
 }

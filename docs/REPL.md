@@ -33,9 +33,19 @@ cannot duplicate the beginning of a sentence in the middle of the line; any
 other printed line ends it, so the next delta starts a fresh line. Model
 prompts and file bodies are never printed, and the streamed text never reaches
 the run log, the debug log or a commit trailer.
-Shell model decisions, including an unscoped Ask in a Git checkout, print
-their actual planning phase and tool actions. They show a heartbeat at 10,
-20 and 30 seconds, then every 30 seconds while waiting for a model response;
+During a shell Ask, `Step` describes the current model decision. `Action`
+identifies a tool operation under that step, not a new decision or proof
+of success. `Result` reports a project check's exit status or inability to
+finish. For example:
+
+```text
+Step 2: Planning only: reviewing the directory listing to choose files to inspect
+Action: Reading file D:\example\README.md
+Step 3: Planning only: checking the file against the Ask to propose changes and tests
+```
+
+While waiting for the model, the shell repeats the phase at 10,
+20 and 30 seconds, then every 30 seconds;
 `/status`, `/steer` and `/stop` remain available. Planning-only Asks may read
 repository evidence and propose a first bounded slice, but cannot start code
 delivery or publication. A completed planning-only response is not a claim
@@ -259,7 +269,7 @@ Without a configured endpoint the stub does not implement or claim delivery.
 | `/steer [TEXT\|list [--json]\|show N\|edit N TEXT\|queue N\|drop N\|clear]` | Queue scoped guidance for the next shell model decision or coder turn. Does not interrupt an in-flight model response or change TASK or Allowed Files. `list`, `show` and `clear` work live; edit/drop and moving a note to the queue require idle input. |
 | `/status [N] [--offline]` | With no number, show cached issue, branch, seat, state, model, host, effort, last finish reason, last test name, review, queue readiness and last attempt. Current and previously run issue snapshots use no model/GitHub request. An uncached explicit issue uses the existing status reader; `--offline` prohibits GitHub. |
 | `/todos [--json]` | Inspect the last observed coder acceptance checks during or after work. Shows done/total and numbered, redacted checks, not the Ask queue or a review verdict. Returns `{"checklist":null}` when no checklist is tracked. |
-| `/session [status\|list\|show ID\|resume ID] [--json]` | Inspect the current session, list or show saved sessions, or restore conversation/workspace context without restarting a process or seat. IDs accept a unique 8+ hexadecimal prefix or `latest`. `/history` remains separate persisted command history. |
+| `/session [status\|list\|show ID\|resume ID] [--json]` | Inspect the current session, list or show saved sessions, or restore conversation/workspace context without restarting a process or seat. Use a displayed number, unique 8+ hexadecimal ID prefix or `latest`. `/history` remains separate persisted command history. |
 | `/sessions [--json]` | List up to 20 saved shell sessions, newest first. Interactive startup shows up to eight and treats an empty list as valid. |
 | `/agents [status\|tree\|show N] [--json]` | Read the native sequential topology, active seat, queue/steering counts, queue readiness/outcome and observed child issue waves. `show N` inspects only a registered ordinary issue worktree; `/processes` is an alias. No OS PID list, spawn or resume is started. |
 | `/tools [--json]` | List the native tools a model may call, each with its access class, whether a planning-only Ask may use it and its permission gate, then the fixed boundaries (deny rules win; no settings, permission, identity, vault, policy, workflow or publication changes). Calls no model and grants nothing. |
@@ -312,10 +322,15 @@ Without a configured endpoint the stub does not implement or claim delivery.
 | `/quit` or `/q` or `exit` | Exit with status 0. Ctrl+C cancels an active run; a second interrupt or idle Ctrl+C exits with status 130. |
 
 Interactive startup lists up to eight saved shell sessions. An empty list is
-valid and prints `No saved sessions. Start with an Ask or /help.` `/sessions`
-lists up to 20; `/session show ID [--json]` inspects one; `/session resume ID`
-restores context only. `--json` is supported for status, list and show, not
-resume. Saved sessions do not restore permissions, queued Asks or running seats.
+valid and prints `No saved sessions. Start with an Ask or /help.` Otherwise
+use `/session show 1` to inspect the first Ask and its full workspace path,
+then `/session resume 1` (or `/resume session 1`) to restore context.
+The numbers refer to the last printed list, even if another terminal saves
+work. `/sessions` or `/session list` refreshes up to 20 rows. JSON inspection
+does not renumber them. Use `latest` for the most recently saved record.
+`--json` is supported for status, list and show, not resume. Saved sessions
+do not restore permissions, queued Asks or running seats. `/agents tree`
+shows saved child observations, not proof that those processes are running.
 
 ## Keys and history
 
@@ -326,8 +341,9 @@ are **separate Asks** (16 pending, 4096 bytes each). The live input prompt is
 Inspect counts with
 `/status` and measurements with `/usage`. Live `/agents tree` and
 `/processes --json` include phase, step, elapsed time, worktree source and
-observed child waves. `/agents show N` requires idle input. Manage queue
-order while idle.
+observed child waves. While no native seat is active, live `/status` and
+`/agents tree` label the work `shell orchestrator`. `/agents show N`
+requires idle input. Manage queue order while idle.
 
 Use `/todos` at either prompt to see what the coder still needs to do.
 `pending` means open, `in progress` means active, `done` counts toward the

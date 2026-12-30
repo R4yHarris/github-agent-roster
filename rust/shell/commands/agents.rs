@@ -999,9 +999,15 @@ impl AgentSnapshot<'_> {
         } else {
             "Worktree"
         };
+        let active_label = if !active {
+            "none"
+        } else if live && seat == "-" {
+            "shell orchestrator"
+        } else {
+            &seat
+        };
         let mut out = format!(
-            "Agents (native sequential seats)\nTopology: planner -> coder -> reviewer\nActive: {} | {state}\nPhase: {step}{phase} | Elapsed: {elapsed}\nLast measured seat: {last_seat}\nModel: {model}\n{worktree_label}: {worktree}\nQueue: {}/16 ({}) | Steering: {} pending\nChildren: {} observed\n",
-            if active { seat.as_str() } else { "none" },
+            "Agents (native sequential seats)\nTopology: planner -> coder -> reviewer\nActive: {active_label} | {state}\nPhase: {step}{phase} | Elapsed: {elapsed}\nLast measured seat: {last_seat}\nModel: {model}\n{worktree_label}: {worktree}\nQueue: {}/16 ({}) | Steering: {} pending\nChildren: {} observed\n",
             self.queue_count,
             self.queue_readiness,
             self.steering,

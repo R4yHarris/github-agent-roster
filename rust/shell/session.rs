@@ -205,6 +205,7 @@ pub struct ShellSession {
     pub(super) session_created_at: u64,
     pub(super) session_persistence: bool,
     pub(super) session_store: SessionStore,
+    listed_session_ids: Vec<String>,
     pub loaded_context_hint_dirs: std::collections::BTreeSet<PathBuf>,
     pub auto_route_mode: String,
     pub last_route_summary: Option<String>,
@@ -352,6 +353,7 @@ impl ShellSession {
             session_created_at,
             session_persistence: false,
             session_store,
+            listed_session_ids: Vec::new(),
             loaded_context_hint_dirs: std::collections::BTreeSet::new(),
             auto_route_mode: "auto".to_owned(),
             last_route_summary: None,
@@ -457,15 +459,9 @@ impl ShellSession {
                     .find(|turn| !turn.user.starts_with('!'))
                     .map(|turn| turn.user.as_str())
             })
-            .map(|text| {
-                safe_session_text(text)
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ")
-                    .chars()
-                    .take(120)
-                    .collect::<String>()
-            })
+            .map(|text| self.redact_text(&safe_session_text(text)))
+            .transpose()?
+            .map(|text| crate::shell::diagnosis::single_line(&text, 120))
             .filter(|title| !title.is_empty())
             .or_else(|| self.active_workspace_name())
             .unwrap_or_else(|| "Workspace session".to_owned());
@@ -548,13 +544,35 @@ impl ShellSession {
         self.session_store.list(limit)
     }
 
-    pub(super) fn startup_sessions(&self) -> Result<String, Error> {
-        let list = self.saved_sessions(8)?;
-        let mut output = crate::shell::sessions::format_sessions(&list.records, &self.session_id);
+    pub(super) fn startup_sessions(&mut self) -> Result<String, Error> {
+        self.display_sessions(self.saved_sessions(8)?)
+    }
+
+    pub(super) fn display_sessions(&mut self, list: SessionList) -> Result<String, Error> {
+        let mut output = self.format_sessions(&list.records)?;
         for warning in list.warnings {
             output.push_str(&format!("Session history warning: {warning}\n"));
         }
-        self.redact_text(&output)
+        let output = self.redact_text(&output)?;
+        self.listed_session_ids = list.records.into_iter().map(|record| record.id).collect();
+        Ok(output)
+    }
+
+    pub(super) fn saved_session(&self, selector: &str) -> Result<SessionRecord, Error> {
+        if selector.len() <= 2 && selector.bytes().all(|byte| byte.is_ascii_digit()) {
+            let id = selector
+                .parse::<usize>()
+                .ok()
+                .and_then(|number| number.checked_sub(1))
+                .and_then(|index| self.listed_session_ids.get(index))
+                .ok_or_else(|| {
+                    Error::type_error(
+                        "No such session number. Use /sessions to list available sessions.",
+                    )
+                })?;
+            return self.session_store.resolve(id);
+        }
+        self.session_store.resolve(selector)
     }
 
     pub(super) fn resume_saved_session(
@@ -584,7 +602,7 @@ impl ShellSession {
             ));
         }
         self.persist_session()?;
-        let mut record = self.session_store.resolve(selector)?;
+        let mut record = self.saved_session(selector)?;
         if record.id == self.session_id {
             let cwd_ready = record.cwd.is_dir();
             return Ok((record, cwd_ready));
@@ -658,20 +676,28 @@ impl ShellSession {
                 .last_issue
                 .map_or(Value::Null, |number| Value::Number(number as f64)),
         )?;
-        domain::put(&mut self.display, "seat", Value::Null)?;
+        self.refresh_model_selection()?;
+        for field in [
+            "seat",
+            "lastMeasuredSeat",
+            "agentStep",
+            "agentPhase",
+            "lastTestName",
+            "worktree",
+            "review",
+        ] {
+            domain::put(&mut self.display, field, Value::Null)?;
+        }
+        domain::remove(&mut self.display, "lastQueueOutcome")?;
         domain::put(&mut self.display, "state", Value::string("idle"))?;
         domain::put(&mut self.display, "busy", Value::Boolean(false))?;
-        domain::put(&mut self.display, "startedAt", Value::Null)?;
-        domain::put(&mut self.display, "lastTestName", Value::Null)?;
-        domain::put(&mut self.display, "review", Value::Null)?;
         domain::put(&mut self.display, "waves", child_values(&record.children))?;
-        if let Some(branch) = record
+        let branch = record
             .workspace
             .as_ref()
             .and_then(|workspace| workspace.branch.as_deref())
-        {
-            domain::put(&mut self.display, "branch", Value::string(branch))?;
-        }
+            .unwrap_or("-");
+        domain::put(&mut self.display, "branch", Value::string(branch))?;
         self.persist_session()?;
         Ok((record, cwd_ready))
     }

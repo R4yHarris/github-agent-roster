@@ -273,7 +273,7 @@ impl LiveInput<'_> {
             };
             return self.safe(&format!(
                 "{} | {}{phase} | {} | {}\n",
-                clean_display(self.display.get("seat"), "-"),
+                clean_display(self.display.get("seat"), "shell orchestrator"),
                 clean_display(self.display.get("state"), "running"),
                 self.counts(),
                 live_queue_outcome(self.display, self.config),
@@ -681,6 +681,8 @@ mod tests {
             .route(line)
             .ok_or_else(|| "missing live response".into())
         };
+        assert!(inspect("/status")?.contains("shell orchestrator | running"));
+        assert!(inspect("/agents tree")?.contains("Active: shell orchestrator | running"));
         assert_eq!(inspect("/todos --json")?, "{\"checklist\":null}\n");
         let checks = Value::object(vec![
             ("done", Value::Number(1.0)),
