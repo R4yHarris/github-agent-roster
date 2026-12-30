@@ -1,7 +1,9 @@
 use crate::json::Value;
 use crate::shell::ask::{AskMode, WorkspacePlan};
 use crate::shell::banner::current_branch;
+use crate::shell::commands::NotifyMode;
 use crate::shell::configuration::endpoint_host;
+use crate::shell::diagnosis::FailureRecord;
 use crate::shell::permissions::PendingPermission;
 use crate::shell::permissions::rules::RuleStore;
 use crate::shell::permissions::store::PermissionStore;
@@ -161,6 +163,8 @@ pub struct ShellSession {
     pub config: Value,
     pub display: Value,
     pub statusbar: bool,
+    pub(super) notify: NotifyMode,
+    pub(super) last_line_work: bool,
     pub debug: crate::diagnostics::DebugLog,
     pub history: ShellHistory,
     pub ask_queue: Vec<String>,
@@ -210,6 +214,9 @@ pub struct ShellSession {
     pub(super) live_reader: Option<LiveRunInputGuard>,
     pub(super) blocked_tool: Option<Error>,
     pub queue_paused: bool,
+    pub(super) last_failure: Option<FailureRecord>,
+    pub(super) submitted_line: String,
+    pub(super) failure_hint_pending: bool,
 }
 
 impl ShellSession {
@@ -303,6 +310,8 @@ impl ShellSession {
             config: cfg.clone(),
             display,
             statusbar: true,
+            notify: NotifyMode::from_environment(environment),
+            last_line_work: false,
             debug,
             history,
             ask_queue: Vec::new(),
@@ -352,6 +361,9 @@ impl ShellSession {
             live_reader: None,
             blocked_tool: None,
             queue_paused: false,
+            last_failure: None,
+            submitted_line: String::new(),
+            failure_hint_pending: false,
         })
     }
 

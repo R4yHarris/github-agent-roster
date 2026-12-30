@@ -41,6 +41,15 @@ pub fn commands() -> &'static [CommandPage] {
             aliases: &[],
         },
         CommandPage {
+            name: "why",
+            group: "Session",
+            usage: "/why [--json]",
+            description: "Explain the last failure in this session: category, plain-language cause, redacted evidence and next steps. Read-only: no model call, network request or file write.",
+            example: "/why --json",
+            flags: &["--json: machine-readable failure report"],
+            aliases: &[],
+        },
+        CommandPage {
             name: "agents",
             group: "Session",
             usage: "/agents [status|tree|show N] [--json]",
@@ -59,6 +68,19 @@ pub fn commands() -> &'static [CommandPage] {
             description: "Show the last 20 stored safe commands or search the newest 20 safe matches.",
             example: "/history search /queue",
             flags: &[],
+            aliases: &[],
+        },
+        CommandPage {
+            name: "notify",
+            group: "Session",
+            usage: "/notify [status|attention|all|off|test] [--json]",
+            description: "Show or set this process's attention alert: one terminal bell after a work line fails, blocks or waits for your decision. all adds runs of 15 seconds or more that succeed. Silent while healthy, in piped runs and for read-only commands; the status rail text stays primary.",
+            example: "/notify all",
+            flags: &[
+                "--json: machine-readable status only",
+                "test: ring once now; needs stdin and stdout terminals",
+                "ROSTER_NOTIFY=off|attention|all sets the starting mode",
+            ],
             aliases: &[],
         },
         CommandPage {
@@ -253,6 +275,15 @@ pub fn commands() -> &'static [CommandPage] {
             description: "Write a filename-only repo map: top two directory levels plus TASK paths, capped at 80 lines. Coder reads require non-docs difficulty4+.",
             example: "/map",
             flags: &[],
+            aliases: &[],
+        },
+        CommandPage {
+            name: "tools",
+            group: "Session",
+            usage: "/tools [--json]",
+            description: "List the native tools a model can call, their access class and permission gate. Read-only; it grants nothing and calls no model.",
+            example: "/tools",
+            flags: &["--json: machine-readable tool and boundary list"],
             aliases: &[],
         },
         CommandPage {

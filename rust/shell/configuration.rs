@@ -92,6 +92,7 @@ pub(super) enum SettingKey {
     ContextBudget,
     Limit(&'static str),
     Statusbar,
+    Notify,
     Debug,
     Verbosity,
     PermissionMode,
@@ -123,6 +124,7 @@ impl SettingKey {
             "context" | "context-budget" | "context_budget" | "context.budget"
             | "context_chars" | "contextBudget" | "seat.context_chars" => Some(Self::ContextBudget),
             "statusbar" => Some(Self::Statusbar),
+            "notify" => Some(Self::Notify),
             "debug" => Some(Self::Debug),
             "verbosity" => Some(Self::Verbosity),
             "permissionMode" | "permission_mode" | "permissions.mode" => Some(Self::PermissionMode),
@@ -149,6 +151,7 @@ impl SettingKey {
             Self::ContextBudget => "contextBudget",
             Self::Limit(field) => field,
             Self::Statusbar => "statusbar",
+            Self::Notify => "notify",
             Self::Debug => "debug",
             Self::Verbosity => "verbosity",
             Self::PermissionMode => "permissionMode",
@@ -171,6 +174,7 @@ impl SettingKey {
             | Self::Host
             | Self::Hardware
             | Self::Effort
+            | Self::Notify
             | Self::Verbosity
             | Self::PermissionMode
             | Self::OpenShellRuntimePath
@@ -192,6 +196,7 @@ impl SettingKey {
             Self::Effort => "session via /effort; private config via /settings set",
             Self::ContextBudget | Self::Limit(_) => "private config (effective in this session)",
             Self::Statusbar
+            | Self::Notify
             | Self::Debug
             | Self::Verbosity
             | Self::PermissionMode
@@ -216,6 +221,7 @@ impl SettingKey {
             Self::Effort => Some("/effort l|m|h|x|none; /settings set effort VALUE"),
             Self::ContextBudget => Some("/settings set context.budget VALUE"),
             Self::Statusbar => Some("/statusbar on|off; /settings set statusbar VALUE"),
+            Self::Notify => Some("/notify off|attention|all; /settings set notify VALUE"),
             Self::Debug => Some("/debug on|off; /settings set debug VALUE"),
             Self::Verbosity => Some("/verbosity quiet|normal|verbose"),
             Self::PermissionMode => Some("/permissions mode prompt|read-only|accept-edits"),
@@ -277,6 +283,9 @@ impl SettingKey {
                 Some("Character pack budget, not measured model context tokens.")
             }
             Self::PermissionMode => Some("No blanket auto/YOLO; protected surfaces remain denied."),
+            Self::Notify => Some(
+                "One terminal bell when a work line fails, blocks or waits; ROSTER_NOTIFY sets the start value. The status rail text stays primary.",
+            ),
             Self::OpenShell
             | Self::OpenShellRuntimePath
             | Self::OpenShellProverPath
@@ -450,8 +459,16 @@ pub fn config_setting(
             value: ConfigSettingValue::Boolean(matches!(value, "on" | "true")),
         });
     }
+    if key == "notify" {
+        let mode = crate::shell::commands::NotifyMode::parse(value)
+            .ok_or_else(|| Error::type_error("Config notify must be off, attention or all."))?;
+        return Ok(ConfigSetting {
+            field: "notify",
+            value: ConfigSettingValue::Text(mode.label().to_owned()),
+        });
+    }
     Err(Error::type_error(
-        "Config set allows only effort, context budget, statusbar, and debug.",
+        "Config set allows only effort, context budget, statusbar, notify, and debug.",
     ))
 }
 

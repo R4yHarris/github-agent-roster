@@ -172,6 +172,7 @@ drives help and completion. The [shell guide](docs/REPL.md) covers the
 | `/help [GROUP\|COMMAND]` | `/` | **Working** | Show all command groups (`Session`, `Ask`, `Model`, `Board`, `Human`, `Settings`) or a detailed command page (`/help fleet`). |
 | `/status [N] [--offline]` | — | **Working** | Show current session state (`Issue`, `Branch`, `Seat`, `State`, `Model`, `Host`, `Effort`, `Review`, `Worktree`) or query issue `#N`. |
 | `/agents [status\|tree] [--json]` | `/processes` | **Working** | Show phase, elapsed time, observed sequential seats and child waves, queue/steering counts and observed or last worktree, including during work. No separate agent runtime or OS PID list. |
+| `/tools [--json]` | — | **Working** | List the 12 native model tools with access class, whether a planning-only Ask may call each, and the permission gate that applies, then the boundaries a model can never cross. Read-only; calls no model and grants nothing. |
 | `/history [search QUERY]` | — | **Working** | Display the last 20 secret-scrubbed commands or search the latest 20 safe matches, newest first. |
 | `/context` | — | **Working** | Show last seat context readout (`Seat`, `Provider`, `Model`, `Effort`, `Input`, `Output`, `Context max`, `Finish reason`, `Pack budget`). |
 | `/usage` | — | **Working** | Show token usage, cached tokens, tool calls, elapsed time, and thinking state. |
@@ -250,6 +251,8 @@ drives help and completion. The [shell guide](docs/REPL.md) covers the
 | Command | Aliases | Status | Description & Example |
 | --- | --- | --- | --- |
 | `/statusbar on\|off` | — | **Working** | Toggle the pinned status rail and rules for the current shell process. |
+| `/notify [status\|attention\|all\|off\|test] [--json]` | — | **Working** | Ring one terminal bell when a work line fails, blocks or waits for a decision (`all` also rings after a successful run of 15 s or more). Process-only; default `attention`, `ROSTER_NOTIFY` sets the start value. Silent in pipes, read-only commands and after cancellation. |
+| `/why [--json]` | — | **Working** | Explain the last failure of this session: category, redacted cause and evidence, and next steps that name real commands. No model call; the record is process-only. |
 | `/debug on\|off\|status` | — | **Working** | Toggle or inspect process-only debug JSONL logging (adds `*` and `thinking · max_tokens` detail to the rail). |
 | `/update [--check]` | — | **Working** | Check the source checkout or rebuild and replace the installed native executable. Restart the shell to use the new binary. |
 | `/auth status` | — | **Working** | Inspect credential availability without printing secrets. Presence does not grant permissions. |

@@ -864,6 +864,11 @@ pub(super) async fn settle_permission(session: &mut ShellSession) -> Result<bool
             session.active_workspace_name(),
         )?;
         eprintln!("Denied: {} ({})", decision.reason, decision.source);
+        session.note_failure_parts(
+            "PermissionDenied",
+            None,
+            &format!("Denied: {} ({})", decision.reason, decision.source),
+        );
         domain::put(&mut session.display, "state", Value::string("blocked"))?;
         return Ok(false);
     }
@@ -886,11 +891,17 @@ pub(super) async fn settle_permission(session: &mut ShellSession) -> Result<bool
                 "state",
                 Value::string(if answer.allows() { "passed" } else { "blocked" }),
             )?;
+            if answer.allows() {
+                session.note_work_success();
+            } else {
+                session.note_failure_parts("PermissionDenied", None, result.trim());
+            }
             Ok(answer.allows())
         }
         Err(e) => {
             domain::put(&mut session.display, "state", Value::string("failed"))?;
             eprintln!("Action failed: {}", session.redact_text(&e.message)?);
+            session.note_failure(&e);
             Ok(false)
         }
     };

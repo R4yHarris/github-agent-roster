@@ -1,6 +1,6 @@
 # Next-generation CLI feature matrix and exact UX
 
-Reviewed 2026-12-27. This document uses the tracked harness list in
+Reviewed 2026-12-27 and refreshed 2026-12-29. This document uses the tracked harness list in
 [HARNESS_COMPARISON.md](HARNESS_COMPARISON.md) and [FEATURE_SPEC.md](FEATURE_SPEC.md)
 section 2, then selects terminal patterns that fit Roster's GitHub board and
 sequential-seat boundaries. It is a feature/UX comparison, not a benchmark,
@@ -42,9 +42,127 @@ with Roster authority, safety or the one-runtime/one-board product.
 | Checkpoint and resume | Gemini distinguishes `/resume` chat browsing and `/restore` file restoration; Microsoft checkpoints retain executor state and pending messages. [Gemini](https://geminicli.com/docs/reference/commands/), [Microsoft](https://learn.microsoft.com/en-us/agent-framework/workflows/checkpoints) | **Working:** `/checkpoints` and issue `/resume` inspect native state. **Added:** `/session resume` restores saved shell conversation/workspace context without restarting a seat. **Deferred:** `/rewind`/`/undo` stay explicitly unavailable until native restore approval exists. **Rejected:** conflating chat resume, file rewind and GitHub board rollback. |
 | Replay and recovery | LangGraph replays from the functional entrypoint and restores completed task results; unfinished tasks may run again. OpenAI warns against starting another run on a paused session. [LangGraph](https://docs.langchain.com/oss/python/langgraph/functional-api), [OpenAI SDK](https://openai.github.io/openai-agents-python/sessions/) | **Adopted boundary:** reconcile uncertain GitHub mutations before retry; retain owned state and explicit failure. **Rejected:** exactly-once claims from queue durability alone. |
 | Terminal and automation | Codex offers scrollback/fullscreen choice; Claude can write fullscreen transcript to native scrollback; Cursor documents Ctrl+J/Option+Enter multiline fallback; Hermes supports `--query-file -`; Codex `exec --json` emits JSONL. [Codex](https://learn.chatgpt.com/docs/developer-commands?surface=cli), [Claude](https://code.claude.com/docs/en/interactive-mode), [Cursor](https://cursor.com/docs/cli/using), [Hermes](https://hermesagent.com/docs/user-guide/cli) | **Working/added:** primary screen and scrollback by default, multiline editor, Ctrl+J fallback, Shift+Left recall, and clean non-TTY output. **Rejected:** fullscreen-only UX or approval from pipes. |
-| Status and notification | Copilot distinguishes running, unread completion and questions with shapes; Hermes shows model/context/elapsed/background work and optional completion bell. [Copilot](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference), [Hermes](https://hermesagent.com/docs/user-guide/cli) | **Working:** rail, textual states, queue/steering badges, `/status`, `/usage`, `/agents`. **Rejected:** color-only state, noisy healthy-run bells, or fabricated usage. |
+| Status and notification | Copilot distinguishes running, unread completion and questions with shapes; Hermes shows model/context/elapsed/background work and optional completion bell. [Copilot](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference), [Hermes](https://hermesagent.com/docs/user-guide/cli) | **Working:** rail, textual states, queue/steering badges, `/status`, `/usage`, `/agents`. **Added:** `/notify` rings one bell when a run fails, blocks or waits, and `/why` explains the last failure. **Rejected:** color-only state, noisy healthy-run bells, or fabricated usage. |
 | Review and publication | Copilot exposes issue-to-PR and review surfaces; Roster requires independent reviewer and App publication. [Copilot](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference), [FEATURE_SPEC.md](FEATURE_SPEC.md) | **Working:** `/review`, `/publish` preview and GitHub board views. **Rejected:** human credential publication, automatic merge to production, or treating a transcript as a reviewed result. |
 | Open-source and framework references | OpenHands exposes grouped tool calls, process/workspace views and compact context; Cline documents JSON events and model controls; Microsoft exposes workflow visualization/checkpoints. [OpenHands](https://enyst.github.io/openhands-features/index.html), [OpenHands CLI](https://github.com/OpenHands/OpenHands-CLI/blob/main/README.md), [Cline](https://docs.cline.bot/cli/cli-reference), [Microsoft](https://learn.microsoft.com/en-us/agent-framework/workflows/) | **Adopted patterns:** grouped evidence, read-only process views, explicit model controls and machine-readable snapshots. **Rejected:** Cline blanket auto-approval defaults, a second board, or a general chatbot crew. |
+
+## 2026-12-29 cross-harness refresh
+
+A second pass compared Roster main against sixteen public terminal harnesses:
+Claude Code, Codex, Copilot CLI, Gemini CLI, Hermes, OpenCode, Cursor, Cline,
+OpenHands, Amp, Continue, Kiro, Droid, Aider, Goose and Crush. Counts are
+verified lower bounds from documentation opened on 2026-12-29, not market share.
+Cursor CLI specifics could not be verified and are not counted, and OpenHands
+documents its CLI as no longer actively maintained.
+
+| Pattern | Harnesses documenting it | Roster decision and status |
+| --- | --- | --- |
+| Headless JSON output | 11 or more | **Working:** `--json` on the read-only inspection commands that list it in the catalog; `/tools` and `/why` add it. **Rejected:** Cline's one-shot default auto-approval and OpenHands' always-approving headless mode; Roster fails closed without a terminal. **Deferred:** streamed JSONL run events until there is a stable event schema. |
+| MCP server management | 9 or more | **Deferred:** FEATURE_SPEC section 7 forbids network tool execution from the shell and policy is human-owned. `/tools` states the exact native tool set so absence is visible, not implied. |
+| File-change rewind | 8 or more | **Deferred:** `/checkpoints` inspects records; `/rewind` and `/undo` stay unavailable until restore runs behind the native tool boundary. Restoring files from the shell without that boundary would bypass containment. |
+| Plan mode before approval | 8 or more | **Working:** `/plan` previews without executing and `/question` is read-only. **Deferred:** editing or commenting on the plan before approval. |
+| Lifecycle hooks | 7 or more | **Rejected for now:** user hooks run arbitrary commands outside the permission gate and policy is human-owned. |
+| Failure diagnosis | 7 or more | **Working:** `/doctor` checks prerequisites. **Added:** `/why` explains the last failure with a category, redacted evidence and next steps that are real commands. |
+| `!` shell prefix | 5 or more | **Working:** `!COMMAND` is not sent to the model and runs one command only after an explicit permission decision. |
+| Instruction bootstrap (`/init`) | 5 or more | **Partial:** `roster init` exclusively creates `roster.config.example.yml` and `ROSTER-POLICY-NOTE.md`; it does not generate repository instructions with a model. |
+| Inspect edits in-terminal (`/diff`) | 4 or more | **Working:** filename-only Git diff in the issue worktree; no file bodies. These are post-edit views, not pre-apply review. |
+| Completion and attention alerts | 2 or more | **Added:** `/notify` rings one terminal bell when a run needs a human. Silence while healthy, per FEATURE_SPEC 5.7. |
+| Visible task checklist | 2 | **Deferred:** `TASK.md` and `/plan` are the durable record; a second checklist would duplicate it. |
+| Spend limits | 2 | **Partial:** `llm.max_requests` and the turn budgets cap work; there is no currency limit because endpoint prices are often unknown. |
+| Accessible pre-apply diff | 1 | **Partial:** every write is gated and named before it happens; a screen-reader diff view is not claimed. |
+
+### Tool visibility
+
+```text
+/tools
+/tools --json
+```
+
+`/tools` lists the native tools the shell model may call. Each text row has the
+tool name, whether it reads, executes or changes the workspace, whether a
+planning-only Ask may call it and which permission gate applies. `--json` adds
+a one-line purpose per tool, taken from the live tool definitions, and a test
+fails if a tool is added without a policy row, so the list cannot silently
+drift from what the model is offered. Both forms end with the boundaries: a
+deny rule always wins, a model cannot change settings, permissions, identity,
+vault, policy or workflows and cannot publish, and an unknown tool name is
+refused. The command calls no model, reads no workspace files and grants
+nothing. Any other argument prints `Use /tools [--json].`
+
+### Attention alerts
+
+```text
+/notify [status|attention|all|off|test] [--json]
+```
+
+- `attention` (default) writes one BEL (0x07) after the final output of a
+  submitted work line that ends `failed`, `blocked` or waiting on a permission,
+  secret or clarification. `all` also rings once after a successful run of 15
+  seconds or more. `off` never rings. FEATURE_SPEC 5.7 asks for notification on
+  a block and silence while healthy; quick successes never ring.
+- The status rail text (for example `local fail`) stays the primary signal. The
+  bell is an extra cue, and a terminal that mutes BEL loses nothing else.
+- It rings only when stdin and stdout are both terminals and no live steering
+  input is active. Pipes, `roster -p`, read-only commands such as `/status`,
+  `/help` and `/notify status`, and operator cancellations (Ctrl+C, `/stop`)
+  stay silent. Each queued Ask that drains rings for its own outcome.
+- A waiting line rings before the decision card. Nothing rings after the
+  operator decides, because they are already at the keyboard.
+- `ROSTER_NOTIFY=off|attention|all` sets the start value. The mode is process
+  only: it appears in `/settings`, `/settings --json` and `/settings explain
+  notify`, can be set with `/settings set notify MODE` or `/config set notify
+  MODE`, is never written to private configuration and cannot be proposed by a
+  model.
+- `/notify test` rings once on demand, even when the mode is off, and says so
+  when no bell was sent. `/notify status --json` returns `mode`, `channel`,
+  `interactive` and `events`. `--json` is valid only with the status form.
+
+Review-failed and PR-ready events from FEATURE_SPEC 5.7 are not wired; the
+shell has no such state today, and the `events` list is where they would be
+added.
+
+### Failure diagnosis
+
+```text
+/why
+/why --json
+```
+
+`/why` explains the last non-successful outcome of the current session without a
+model call, network request or file write. Text output is:
+
+```text
+Last failure: CATEGORY (ErrorName) 5 s ago
+Ask: the redacted line that failed
+Cause: a plain-language explanation
+Evidence: the redacted, bounded message
+Next:
+  1. a real Roster command to run
+```
+
+- Categories are Permission, Cancelled, Timeout, Model, Credential,
+  Configuration, Tool, Workspace, Usage and Internal. Each has one to three next
+  steps, and a test fails if a step names a command that is not in the catalog.
+- With no failure it prints `No failures recorded in this session.`
+  `--json` prints `{"failure":null}` or an object with `category`, `errorName`,
+  `errorCode`, `cause`, `evidence`, `ask`, `ageSeconds`, `resolved` and `next`.
+- A later successful work line sets `resolved` and the record stays, with
+  `A later Ask succeeded; this failure may be resolved.` in text output. `/why`
+  itself never replaces the record, but a later usage error, such as a typo,
+  does, because `/why` reports the latest outcome.
+- The Ask is redacted, collapsed to one line and capped at 160 characters;
+  evidence is capped at 400. Redaction runs again when rendering, so a secret
+  registered after the failure is still hidden. A line with an inline secret,
+  settings-assistance input, or one submitted while a secret or permission
+  prompt is pending records no Ask text.
+- After a failed line in an interactive terminal the shell prints one dim line,
+  `Run /why for the cause and next steps.`, plain under `NO_COLOR`. It is not
+  printed for usage errors, non-TTY runs or one-shot prompts.
+- The record is process-only and never saved with the session. While a run is
+  active, `/why` gives the same busy message as other idle-only commands.
+- Classification is by error code, typed error name, then message text, so a
+  reworded error can fall into the generic Internal category; the Evidence line
+  always shows the real message.
 
 ## Exact Roster UX
 
@@ -336,11 +454,20 @@ with Roster authority, safety or the one-runtime/one-board product.
 - Real Windows ConPTY: queue recall, Ctrl+J multiline input, last-Ask
   inspection/reuse, FIFO queue blockers and outcomes, registered child worktree
   inspection, settings explain JSON/text, and sensitive OpenShell setting denial.
+- Real Windows ConPTY for the 2026-12-29 increment: `/tools` text, JSON and
+  usage error; `/notify` bell counts (zero for healthy and read-only lines,
+  exactly one for failure, permission wait and model error, none when off or
+  piped); `/why` after a denial, a closed model endpoint, a redacted secret and
+  a usage error, including the dim hint and the `NO_COLOR` form.
 
 The initial matrix baseline passed 934 native tests on Windows; steering passed
 937 and queue lifecycle passed 944 in full local runs. Child visibility passed
 13 focused native tests and settings passed 20 focused native tests; each
 published increment also requires the full GitHub `tests` check. The identity,
-vault and update baseline passed 38 focused native tests. Windows runs used the
-bundled Rust LLD linker and `RUST_MIN_STACK=16777216`. This is not a live
-model/hardware, macOS/Linux terminal, or OS containment claim.
+vault and update baseline passed 38 focused native tests. The 2026-12-29
+increment passed 786 library tests and 228 integration tests (1,014 in total),
+with `cargo fmt --all -- --check` and strict clippy clean. Windows runs used the
+bundled Rust LLD linker and `RUST_MIN_STACK=16777216`. The ConPTY drives used a
+mocked passkey verifier and a loopback model, not Windows Hello or real
+hardware. This is not a live model/hardware, macOS/Linux terminal, or OS
+containment claim.

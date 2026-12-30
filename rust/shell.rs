@@ -6,6 +6,7 @@ mod chat;
 mod commands;
 mod configuration;
 mod delivery;
+mod diagnosis;
 mod dispatch;
 mod elevation;
 mod environment;

@@ -1,3 +1,4 @@
+use super::NotifyMode;
 use super::model::{hardware_label, public_label};
 use crate::json::Value;
 use crate::shell::configuration::{
@@ -45,6 +46,7 @@ Settings setup (offline; nothing changed)
   Limits        /settings propose KEY N: llm.max_requests, llm.request_timeout_ms,
                 planner.turn_budget, seat.turn_budget, seat.max_attempts, seat.task_timeout_ms
   Display       /statusbar on|off  |  /verbosity quiet|normal|verbose  |  /debug status
+  Alerts        /notify status|attention|all|off|test  (one bell; text stays on the rail)
   Work          /queue list  |  /steer list  |  /agents tree  |  /sessions
   Access        /permissions status  |  /directory list  |  /doctor openshell
   Credentials   /passkey status  |  /vault status  |  /identity status
@@ -104,6 +106,7 @@ impl ShellSession {
         let statusbar = effective.get("statusbar") == Some(&Value::Boolean(true));
         let debug = effective.get("debug") == Some(&Value::Boolean(true));
         let verbosity = clean_display(effective.get("verbosity"), "-");
+        let notify = clean_display(effective.get("notify"), "-");
         let permission_mode = clean_display(effective.get("permissionMode"), "-");
         let openshell = effective.get("openshell") == Some(&Value::Boolean(true));
         let queue = effective.get("queue");
@@ -117,7 +120,7 @@ impl ShellSession {
             .and_then(|value| domain::safe_integer(Some(value)))
             .unwrap_or(0);
         let out = format!(
-            "Settings (effective session values)\nModel: {model} | Profile: {profile} | Host: {host} | Hardware: {hardware} (declared)\nEffort: {effort} | Context budget: {context} characters\nStatus bar: {} | Debug: {} | Verbosity: {verbosity}\nPermission mode: {permission_mode} | OpenShell: {} (readiness is separate)\nQueue: {count}/16 ({}) | Steering: {steering} pending\nUse /settings explain KEY [--json] or /settings set KEY VALUE for safe fields; /model --save, /fleet, /permissions, /identity and /vault are dedicated controls.\nUse /settings propose KEY VALUE for one-time approval, e.g. /settings propose profile ID from /fleet list.\n",
+            "Settings (effective session values)\nModel: {model} | Profile: {profile} | Host: {host} | Hardware: {hardware} (declared)\nEffort: {effort} | Context budget: {context} characters\nStatus bar: {} | Debug: {} | Verbosity: {verbosity} | Notify: {notify}\nPermission mode: {permission_mode} | OpenShell: {} (readiness is separate)\nQueue: {count}/16 ({}) | Steering: {steering} pending\nUse /settings explain KEY [--json] or /settings set KEY VALUE for safe fields; /model --save, /fleet, /permissions, /identity and /vault are dedicated controls.\nUse /settings propose KEY VALUE for one-time approval, e.g. /settings propose profile ID from /fleet list.\n",
             if statusbar { "on" } else { "off" },
             if debug { "on" } else { "off" },
             if openshell { "enabled" } else { "disabled" },
@@ -231,6 +234,7 @@ impl ShellSession {
                 context.map_or(Value::Null, |value| Value::Number(value as f64)),
             ),
             ("statusbar", Value::Boolean(self.statusbar)),
+            ("notify", Value::string(self.notify.label())),
             ("debug", Value::Boolean(self.debug.enabled())),
             ("verbosity", Value::string(self.verbosity.label())),
             ("permissionMode", Value::string(&self.permission_mode)),
@@ -625,7 +629,7 @@ impl ShellSession {
             self.api_key_env().as_deref(),
         )?;
         let target = match setting.field {
-            "statusbar" | "debug" => None,
+            "statusbar" | "debug" | "notify" => None,
             _ => Some(self.config_target()?),
         };
         Ok(ConfigChange { setting, target })
@@ -705,6 +709,16 @@ impl ShellSession {
             }
             ""
         } else {
+            if setting.field == "notify" {
+                let ConfigSettingValue::Text(label) = &setting.value else {
+                    return Err(Error::type_error("Notify setting must be text."));
+                };
+                self.notify = NotifyMode::parse(label)
+                    .ok_or_else(|| Error::type_error("Unsupported notify mode."))?;
+                return Ok(ShellAction::Continue(
+                    "Config notify set for this process.\n".to_owned(),
+                ));
+            }
             let ConfigSettingValue::Boolean(enabled) = setting.value else {
                 return Err(Error::type_error("Session setting must be boolean."));
             };
@@ -1392,6 +1406,7 @@ mod tests {
             "effort",
             "contextBudget",
             "statusbar",
+            "notify",
             "debug",
             "verbosity",
             "permissionMode",
@@ -1544,6 +1559,7 @@ mod tests {
             "context_chars",
             "seat.context_chars",
             "statusbar",
+            "notify",
             "debug",
             "verbosity",
             "permissionMode",

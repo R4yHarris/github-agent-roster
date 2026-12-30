@@ -19,6 +19,7 @@ pub(super) fn ansi_paint(value: &str, color: &str, enabled: bool) -> String {
         "orange" => "\x1b[38;5;208m",
         "red" => "\x1b[91m",
         "green" => "\x1b[92m",
+        "dim" => "\x1b[2m",
         _ => return value.to_owned(),
     };
     format!("{code}{value}\x1b[0m")
