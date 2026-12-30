@@ -258,6 +258,7 @@ Without a configured endpoint the stub does not implement or claim delivery.
 | `/stop` | Request cancellation of the active seat and wait for cleanup, or cancel a pending plan handoff. |
 | `/steer [TEXT\|list [--json]\|show N\|edit N TEXT\|queue N\|drop N\|clear]` | Queue scoped guidance for the next shell model decision or coder turn. Does not interrupt an in-flight model response or change TASK or Allowed Files. `list`, `show` and `clear` work live; edit/drop and moving a note to the queue require idle input. |
 | `/status [N] [--offline]` | With no number, show cached issue, branch, seat, state, model, host, effort, last finish reason, last test name, review, queue readiness and last attempt. Current and previously run issue snapshots use no model/GitHub request. An uncached explicit issue uses the existing status reader; `--offline` prohibits GitHub. |
+| `/todos [--json]` | Inspect the last observed coder acceptance checks during or after work. Shows done/total and numbered, redacted checks, not the Ask queue or a review verdict. Returns `{"checklist":null}` when no checklist is tracked. |
 | `/session [status\|list\|show ID\|resume ID] [--json]` | Inspect the current session, list or show saved sessions, or restore conversation/workspace context without restarting a process or seat. IDs accept a unique 8+ hexadecimal prefix or `latest`. `/history` remains separate persisted command history. |
 | `/sessions [--json]` | List up to 20 saved shell sessions, newest first. Interactive startup shows up to eight and treats an empty list as valid. |
 | `/agents [status\|tree\|show N] [--json]` | Read the native sequential topology, active seat, queue/steering counts, queue readiness/outcome and observed child issue waves. `show N` inspects only a registered ordinary issue worktree; `/processes` is an alias. No OS PID list, spawn or resume is started. |
@@ -327,6 +328,15 @@ Inspect counts with
 `/processes --json` include phase, step, elapsed time, worktree source and
 observed child waves. `/agents show N` requires idle input. Manage queue
 order while idle.
+
+Use `/todos` at either prompt to see what the coder still needs to do.
+`pending` means open, `in progress` means active, `done` counts toward the
+rail total, and `blocked` still needs resolution. With evidence tracking, an
+edit can invalidate a previous result and lower the count. Check `/status`
+for the independent review outcome. The snapshot clears on new work and
+when selecting another issue or saved session. Planning, a stub, or a
+single-file run without `seat.evidence_workspace` may have no checklist.
+
 After successful work, ready Asks run in order. Pauses, errors, pending
 decisions, clarification and secret input stop automatic draining. Inspecting
 status does not start a queued task. Use Enter to start a ready Ask or

@@ -77,6 +77,7 @@ async fn dispatch_work(
             .is_some_and(|outcome| domain::is_text(Some(outcome), "started"));
     session.cancellation = crate::cancel::CancellationSource::default();
     let source = session.cancellation.clone();
+    crate::shell::commands::clear_todos(&mut session.display)?;
     session.begin_phase("running")?;
     domain::put(&mut session.display, "seat", Value::Null)?;
     domain::put(&mut session.display, "worktree", Value::Null)?;
@@ -285,7 +286,7 @@ pub async fn start_repl_with_prompt(
             "Describe a task or use /help.  /question read-only  /plan preview  /status progress"
         );
         println!(
-            "During work: /steer NOTE  /queue ASK  /agents tree  /stop   |   /settings assist"
+            "During work: /steer NOTE  /queue ASK  /todos  /agents tree  /stop   |   /settings assist"
         );
     }
     let mut initial = initial.map(|text| format!("/ask {text}"));

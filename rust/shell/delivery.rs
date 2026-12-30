@@ -51,6 +51,14 @@ impl ShellSession {
     }
 
     pub(super) async fn run_in_worktree(&mut self, root: &Path) -> Result<LocalDelivery, Error> {
+        crate::shell::commands::clear_todos(&mut self.display)?;
+        if let Some(reader) = &self.live_reader {
+            let mut display = reader
+                .display
+                .lock()
+                .map_err(|_| Error::new("Error", "Cannot update live status"))?;
+            crate::shell::commands::clear_todos(&mut display)?;
+        }
         let Some(ask_file) = self.last_ask_file.clone() else {
             return Err(Error::new(
                 "Error",

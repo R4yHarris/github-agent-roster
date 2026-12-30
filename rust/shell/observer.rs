@@ -183,6 +183,14 @@ impl crate::llm::control::Observer for ShellLiveObserver<'_> {
         if let Some(worktree) = event.get("worktree").and_then(Value::as_string) {
             domain::put(self.display, "worktree", Value::String(worktree.clone()))?;
         }
+        let mut needs_repaint = false;
+        if seat == "coder"
+            && let Some(snapshot) = event.get("acceptance")
+        {
+            let previous_count = self.display.get("checklist").cloned();
+            crate::shell::commands::observe_todos(self.display, snapshot)?;
+            needs_repaint = previous_count.as_ref() != self.display.get("checklist");
+        }
         match kind.as_str() {
             "seat" => {
                 let status = clean_display(event.get("status"), "");
@@ -284,6 +292,7 @@ impl crate::llm::control::Observer for ShellLiveObserver<'_> {
             if !self.verbosity.shows(&skind) {
                 continue;
             }
+            needs_repaint = false;
             match skind.as_str() {
                 "phase" => {
                     self.stream_acc.clear();
@@ -410,6 +419,9 @@ impl crate::llm::control::Observer for ShellLiveObserver<'_> {
                 }
                 _ => {}
             }
+        }
+        if needs_repaint && self.busy_display.is_some() && self.statusbar {
+            self.repaint_rail();
         }
         Ok(())
     }

@@ -61,12 +61,43 @@ async fn observed_checklist_closure_is_revoked_by_new_source_and_needs_current_r
         );
         assert_eq!(fixture.read("docs/guide.md")?, "# Final current guide\n");
         assert_eq!(transport.requests.len(), 7);
+        let mut progress = Vec::new();
+        for event in &events.0 {
+            let Some(snapshot) = event.get("acceptance") else {
+                continue;
+            };
+            assert_eq!(snapshot.get("total"), Some(&Value::Number(1.0)));
+            let row = snapshot
+                .get("items")
+                .and_then(domain::items)
+                .and_then(|rows| rows.first())
+                .ok_or_else(|| Error::type_error("Missing observed acceptance item"))?;
+            assert!(domain::is_text(
+                row.get("check"),
+                "The guide explains the current requested outcome."
+            ));
+            assert!(row.get("evidence").is_none() && row.get("evidenceRef").is_none());
+            progress.push(domain::safe_integer(snapshot.get("done")));
+        }
+        progress.dedup();
+        assert_eq!(progress, [0, 1, 0, 1].map(Some));
         let capsule = coder
             .capsule()
             .ok_or_else(|| Error::type_error("Current observed continuation missing"))?;
         assert_eq!(capsule.get("version"), Some(&Value::Number(2.0)));
         assert_eq!(capsule.get("outcome"), Some(&Value::string("verified")));
         assert!(capsule.json().contains("\"evidenceRef\":3"));
+        let restored = execution::continuity::Workspace::new(
+            &boundary,
+            &config(true, true, 16)?,
+            execution::continuity::CapsuleVersion::NativeV2,
+            Some(capsule),
+            &evidence::Projection::default(),
+        )?;
+        assert_eq!(
+            restored.checklist_snapshot()?.get("done"),
+            Some(&Value::Number(1.0))
+        );
         assert!(
             coder
                 .result()
@@ -194,6 +225,11 @@ async fn explicit_readme_status_gets_one_real_model_correction_not_a_determinist
             fixture.read("README.md")?,
             "# Consumer\n\n## Status\nExperimental and subject to change.\n"
         );
+        assert!(events.0.iter().all(|event| {
+            event
+                .get("acceptance")
+                .is_none_or(|value| *value == Value::Null)
+        }));
         assert_eq!(
             events
                 .0

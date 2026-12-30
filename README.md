@@ -171,6 +171,7 @@ drives help and completion. The [shell guide](docs/REPL.md) covers the
 | --- | --- | --- | --- |
 | `/help [GROUP\|COMMAND]` | `/` | **Working** | Show all command groups (`Session`, `Ask`, `Model`, `Board`, `Human`, `Settings`) or a detailed command page (`/help fleet`). |
 | `/status [N] [--offline]` | — | **Working** | Show current session state (`Issue`, `Branch`, `Seat`, `State`, `Model`, `Host`, `Effort`, `Review`, `Worktree`) or query issue `#N`. |
+| `/todos [--json]` | — | **Working** | See the coder's last observed acceptance checks at `steer>` or `roster>`. The rail shows done/total. An edit can reopen a check; even all checks done is not a review verdict. |
 | `/agents [status\|tree] [--json]` | `/processes` | **Working** | Show phase, elapsed time, observed sequential seats and child waves, queue/steering counts and observed or last worktree, including during work. No separate agent runtime or OS PID list. |
 | `/tools [--json]` | — | **Working** | List the 12 native model tools with access class, whether a planning-only Ask may call each, and the permission gate that applies, then the boundaries a model can never cross. Read-only; calls no model and grants nothing. |
 | `/history [search QUERY]` | — | **Working** | Display the last 20 secret-scrubbed commands or search the latest 20 safe matches, newest first. |

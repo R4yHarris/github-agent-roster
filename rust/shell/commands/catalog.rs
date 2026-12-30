@@ -41,6 +41,15 @@ pub fn commands() -> &'static [CommandPage] {
             aliases: &[],
         },
         CommandPage {
+            name: "todos",
+            group: "Session",
+            usage: "/todos [--json]",
+            description: "Show the latest observed coder acceptance checklist, even while running. Read-only progress, not a review verdict or a queue.",
+            example: "/todos",
+            flags: &["--json: return a checklist or null when no checks are tracked"],
+            aliases: &[],
+        },
+        CommandPage {
             name: "why",
             group: "Session",
             usage: "/why [--json]",
