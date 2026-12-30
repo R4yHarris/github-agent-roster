@@ -303,10 +303,10 @@ impl LineEditor {
         self.chars.iter().collect()
     }
 
-    pub(in crate::shell) fn set_queue_draft(&mut self, text: &str) -> Result<(), Error> {
+    pub(in crate::shell) fn set_draft(&mut self, text: &str) -> Result<(), Error> {
         if self.secret_mode || text.len() > 4096 {
             return Err(Error::type_error(
-                "Queue recall requires a nonsecret editor and an Ask of at most 4096 bytes.",
+                "Draft recall requires a nonsecret editor and an Ask of at most 4096 bytes.",
             ));
         }
         self.chars = text.chars().collect();
@@ -1172,7 +1172,7 @@ mod tests {
             editor.feed_bytes(&mut pending, b"\x1b[1;2D"),
             EditorStep::Submit("/queue recall 1".to_owned())
         );
-        editor.set_queue_draft("Queued Ask\nSecond line")?;
+        editor.set_draft("Queued Ask\nSecond line")?;
         assert_eq!(editor.text(), "Queued Ask\nSecond line");
         assert_eq!(editor.cursor(), "Queued Ask\nSecond line".chars().count());
         let _ = editor.feed_bytes(&mut pending, b"\x1b[1;2D");
@@ -1182,7 +1182,7 @@ mod tests {
             "Queued Ask\nSecond line".chars().count() - 1
         );
         let mut secret = LineEditor::new(Vec::new(), true);
-        assert!(secret.set_queue_draft("not allowed").is_err());
+        assert!(secret.set_draft("not allowed").is_err());
         assert_eq!(
             secret.feed_bytes(&mut pending, b"\x1b[1;2D"),
             EditorStep::Continue { changed: false }

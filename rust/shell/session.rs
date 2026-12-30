@@ -22,6 +22,7 @@ pub enum ShellAction {
     Redraw,
     PromptSecret(String),
     RecallQueue { position: usize, text: String },
+    EditPlan(String),
     Exit,
 }
 

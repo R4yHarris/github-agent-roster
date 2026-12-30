@@ -293,6 +293,7 @@ pub async fn start_repl_with_prompt(
     let mut prefill = None;
     let mut current_prompt = String::from("roster> ");
     loop {
+        let editing_plan = session.editing_plan();
         let cols = terminal_columns();
         if !session.tray_visible {
             let now_ms = std::time::SystemTime::now()
@@ -320,6 +321,8 @@ pub async fn start_repl_with_prompt(
             );
             let prompt = if session.pending_secret.is_some() {
                 "Secret (input hidden, /cancel to abort): ".to_owned()
+            } else if editing_plan {
+                "plan> ".to_owned()
             } else {
                 prompt
             };
@@ -381,7 +384,7 @@ pub async fn start_repl_with_prompt(
         let started = std::time::Instant::now();
         match submit_line(&mut session, &trimmed_line, true).await {
             Ok((ShellAction::Continue(out), work)) => {
-                completed_work = work;
+                completed_work = work && !editing_plan;
                 if !out.is_empty() {
                     if session.tray_visible {
                         let _ = stdout.write_all(b"\r\x1b[2K");
@@ -414,6 +417,19 @@ pub async fn start_repl_with_prompt(
                     }
                     session.tray_visible = false;
                 }
+            }
+            Ok((ShellAction::EditPlan(text), _)) => {
+                if !std::io::stdin().is_terminal() || !stdout.is_terminal() {
+                    return Err(Error::type_error(
+                        "Plan editing requires an interactive terminal. No plan accepted.",
+                    ));
+                }
+                prefill = Some(text);
+                session.tray_visible = false;
+                stdout
+                    .write_all(b"Edit the Ask. Enter previews again; Ctrl+C then Enter cancels. No work started.\n")
+                    .and_then(|()| stdout.flush())
+                    .map_err(|e| Error::new("Error", e.to_string()))?;
             }
             Ok((ShellAction::RecallQueue { position, text }, _)) => {
                 if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {

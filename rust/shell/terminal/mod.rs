@@ -135,7 +135,7 @@ pub(super) fn read_interactive_line_with_options(
             let mut prev_cursor_row = 0_usize;
             let mut pending = Vec::new();
             if let Some(text) = draft {
-                editor.set_queue_draft(text)?;
+                editor.set_draft(text)?;
                 repaint_editor_line(stdout, prompt_str, &editor, &mut prev_cursor_row, cols)?;
             }
             loop {
@@ -227,6 +227,11 @@ pub(super) fn read_interactive_line_with_options(
                 }
             }
         }
+    }
+    if draft.is_some() {
+        return Err(Error::type_error(
+            "Cannot open the interactive draft editor. No draft submitted.",
+        ));
     }
     if secret_mode {
         return Err(Error::type_error(

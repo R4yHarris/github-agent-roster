@@ -28,6 +28,8 @@ pub(super) enum AskMode {
 pub(super) enum WorkspacePlan {
     File(String),
     Inventory(String),
+    Delivery(String),
+    Editing,
 }
 
 enum AskTranslation {
@@ -203,21 +205,21 @@ impl ShellSession {
             return Ok(plan_summary);
         }
         if mode == AskMode::Plan {
-            self.workspace_plan = if inventory {
-                Some(WorkspacePlan::Inventory(request.text))
+            self.workspace_plan = Some(if inventory {
+                WorkspacePlan::Inventory(request.text)
             } else if !has_git
                 && !request.requirements.explicit
                 && request.requirements.files.len() == 1
                 && is_direct_file_creation_request(&request.text)
             {
-                Some(WorkspacePlan::File(request.text))
+                WorkspacePlan::File(request.text)
             } else {
-                None
-            };
+                WorkspacePlan::Delivery(request.text)
+            });
             self.pending_confirm = true;
             domain::put(&mut self.display, "state", Value::string("planning"))?;
             return Ok(format!(
-                "{plan_summary}Plan ready. Press Enter to accept and continue, or /stop to keep the plan without coding.\n"
+                "{plan_summary}Plan ready. Press Enter to accept and continue, /plan --edit to revise the Ask, or /stop to keep the plan without coding.\n"
             ));
         }
         if self.live_output && self.has_configured_endpoint() && self.last_ask_file.is_some() {
@@ -246,6 +248,10 @@ impl ShellSession {
         self.workspace_plan = None;
     }
 
+    pub(super) fn editing_plan(&self) -> bool {
+        matches!(self.workspace_plan, Some(WorkspacePlan::Editing))
+    }
+
     pub(super) async fn accept_plan(&mut self) -> Result<String, Error> {
         self.pending_confirm = false;
         match self.workspace_plan.take() {
@@ -256,7 +262,10 @@ impl ShellSession {
             Some(WorkspacePlan::Inventory(text)) => {
                 self.execute_workspace_inventory(&text, true).await
             }
-            None => self.execute_local_ask_delivery().await,
+            Some(WorkspacePlan::Delivery(_)) => self.execute_local_ask_delivery().await,
+            Some(WorkspacePlan::Editing) | None => {
+                Err(Error::type_error("No pending plan. Use /plan TEXT first."))
+            }
         }
     }
 
